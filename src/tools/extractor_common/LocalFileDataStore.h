@@ -20,6 +20,7 @@
 
 #include "Define.h"
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -43,12 +44,12 @@ class LocalFileDataStore
 
         // Sets the root directory where custom files are located (typically the "Custom" subfolder of the input path).
         void SetCustomPath(std::string const& path) { m_customPath = path; }
-        std::string const& GetCustomPath() const { return m_customPath; }
+        std::string GetCustomFilePath(std::string_view relativePath) const;
 
         // Loads "listfile.csv" from the custom path and fills the FileDataId -> name maps.
         // Format of each line: <FileDataId>;<path/to/file.ext>
         //   m_fileDataToName maps FileDataId -> full relative path (e.g. "world/maps/mymap/mymap.wdt")
-        //   m_validFiles    holds the plain file names (basename) for vmap4_extractor lookups.
+        //   m_validFiles    holds the lowercase file names (basename) for vmap4_extractor lookups.
         void LoadFileDataIDsToLocalStorage();
 
         std::unordered_map<uint32, std::string> const& GetFileDataToName() const { return m_fileDataToName; }

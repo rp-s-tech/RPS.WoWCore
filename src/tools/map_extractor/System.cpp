@@ -308,7 +308,7 @@ void ReadMapDBC()
     {
         // In custom mode the Map.db2 is read from the local Custom\DBFilesClient\ folder
         // so that custom maps declared there are picked up.
-        std::string mapPath = Trinity::StringFormat("{}\\DBFilesClient\\Map.db2", sLocalFileDataStore->GetCustomPath());
+        std::string mapPath = sLocalFileDataStore->GetCustomFilePath("DBFilesClient/Map.db2");
         DB2FileSystemSource source(mapPath);
         if (source.IsOpen())
         {

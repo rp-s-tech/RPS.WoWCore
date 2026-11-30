@@ -17,7 +17,7 @@
 
 #include "cascfile.h"
 #include "LocalFileDataStore.h"
-#include "StringFormat.h"
+#include "Util.h"
 #include <CascLib.h>
 #include <cstdio>
 #include <fstream>
@@ -33,13 +33,16 @@ CASCFile::CASCFile(std::shared_ptr<CASC::Storage const> casc, const char* filena
     if (sLocalFileDataStore->IsCustomMode())
     {
         auto const& validFiles = sLocalFileDataStore->GetValidFiles();
-        std::string filenameStr(filename);
-        std::size_t basePos = filenameStr.find_last_of("\\/");
-        std::string baseName = basePos != std::string::npos ? filenameStr.substr(basePos + 1) : filenameStr;
+        std::string lowerName(filename);
+        strToLower(lowerName);
+        std::size_t basePos = lowerName.find_last_of("\\/");
+        std::string baseName = basePos != std::string::npos ? lowerName.substr(basePos + 1) : lowerName;
         if (validFiles.find(baseName) != validFiles.end())
         {
-            std::string localPath = Trinity::StringFormat("{}\\{}", sLocalFileDataStore->GetCustomPath(), filename);
-            std::ifstream file(localPath, std::ios::binary | std::ios::ate);
+            auto const mode = std::ios::binary | std::ios::ate;
+            std::ifstream file(sLocalFileDataStore->GetCustomFilePath(filename), mode);
+            if (!file && lowerName != filename)
+                file.open(sLocalFileDataStore->GetCustomFilePath(lowerName), mode);
             if (file)
             {
                 init(file, filename);
@@ -74,7 +77,7 @@ CASCFile::CASCFile(std::shared_ptr<CASC::Storage const> casc, uint32 fileDataId,
         auto it = fileDataToName.find(fileDataId);
         if (it != fileDataToName.end())
         {
-            std::string localPath = Trinity::StringFormat("{}\\{}", sLocalFileDataStore->GetCustomPath(), it->second);
+            std::string localPath = sLocalFileDataStore->GetCustomFilePath(it->second);
             std::ifstream file(localPath, std::ios::binary | std::ios::ate);
             if (file)
             {

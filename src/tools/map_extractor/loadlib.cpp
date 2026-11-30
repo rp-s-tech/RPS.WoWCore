@@ -17,7 +17,6 @@
 
 #include "loadlib.h"
 #include "LocalFileDataStore.h"
-#include "StringFormat.h"
 #include <CascLib.h>
 #include <algorithm>
 #include <fstream>
@@ -95,7 +94,7 @@ bool ChunkedFile::loadFile(std::string const& fileName, bool log)
     if (!sLocalFileDataStore->IsCustomMode())
         return false;
 
-    std::string fullPath = Trinity::StringFormat("{}\\{}", sLocalFileDataStore->GetCustomPath(), fileName);
+    std::string fullPath = sLocalFileDataStore->GetCustomFilePath(fileName);
     std::ifstream file(fullPath, std::ios::binary | std::ios::ate);
     if (!file)
         return false;

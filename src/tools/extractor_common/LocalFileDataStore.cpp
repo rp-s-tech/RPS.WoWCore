@@ -16,7 +16,9 @@
  */
 
 #include "LocalFileDataStore.h"
-#include "StringFormat.h"
+#include "Util.h"
+#include <algorithm>
+#include <filesystem>
 #include <fstream>
 
 LocalFileDataStore* LocalFileDataStore::getInstance()
@@ -26,13 +28,20 @@ LocalFileDataStore* LocalFileDataStore::getInstance()
     return &instance;
 }
 
+std::string LocalFileDataStore::GetCustomFilePath(std::string_view relativePath) const
+{
+    std::string path(relativePath);
+    std::ranges::replace(path, '\\', '/');
+    return (std::filesystem::path(m_customPath) / std::filesystem::path(path).relative_path()).string();
+}
+
 void LocalFileDataStore::LoadFileDataIDsToLocalStorage()
 {
     // Keep maps empty in non-custom mode so lookups always miss and fall back to CASC.
     if (!IsCustomMode())
         return;
 
-    std::string listfilePath = Trinity::StringFormat("{}\\listfile.csv", m_customPath);
+    std::string listfilePath = GetCustomFilePath("listfile.csv");
     std::ifstream fileDataMap(listfilePath);
     if (!fileDataMap)
     {
@@ -43,6 +52,8 @@ void LocalFileDataStore::LoadFileDataIDsToLocalStorage()
     std::string line;
     while (std::getline(fileDataMap, line))
     {
+        if (line.ends_with('\r'))
+            line.pop_back();
         if (line.empty())
             continue;
 
@@ -66,13 +77,14 @@ void LocalFileDataStore::LoadFileDataIDsToLocalStorage()
             continue;
 
         std::string fileName = filePath;
-        if (auto slashPos = filePath.rfind("/"); slashPos != std::string::npos)
+        if (auto slashPos = filePath.find_last_of("/\\"); slashPos != std::string::npos)
             fileName = filePath.substr(slashPos + 1);
         // Store the full relative path so the map extractor can locate the
         // file under <customPath>\<relativePath>.
         m_fileDataToName.emplace(fileData, filePath);
-        // vmap4_extractor matches by plain file name (basename).
-        m_validFiles.insert(fileName);
+        // CASC file names are case-insensitive.
+        strToLower(fileName);
+        m_validFiles.insert(std::move(fileName));
     }
 
     printf("Custom listfile '%s' loaded (" SZFMTD " entries).\n", listfilePath.c_str(), m_fileDataToName.size());
