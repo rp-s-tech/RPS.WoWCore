@@ -33,6 +33,8 @@ class CASCFile
     CASCFile(const CASCFile &f) = delete;
     CASCFile& operator=(const CASCFile &f) = delete;
 
+    bool OpenCustomFile(uint32 fileDataId, char const* description);
+
 public:
     CASCFile(std::shared_ptr<CASC::Storage const> casc, const char* filename, bool warnNoExist = true);    // filenames are not case sensitive
     CASCFile(std::shared_ptr<CASC::Storage const> casc, uint32 fileDataId, std::string const& description, bool warnNoExist = true);

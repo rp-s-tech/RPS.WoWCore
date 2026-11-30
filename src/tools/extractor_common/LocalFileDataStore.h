@@ -19,6 +19,7 @@
 #define LocalFileDataStore_h__
 
 #include "Define.h"
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -45,6 +46,7 @@ class LocalFileDataStore
         // Sets the root directory where custom files are located (typically the "Custom" subfolder of the input path).
         void SetCustomPath(std::string const& path) { m_customPath = path; }
         std::string GetCustomFilePath(std::string_view relativePath) const;
+        std::ifstream OpenCustomFile(uint32 fileDataId, std::ios::openmode mode = std::ios::binary) const;
 
         // Loads "listfile.csv" from the custom path and fills the FileDataId -> name maps.
         // Format of each line: <FileDataId>;<path/to/file.ext>

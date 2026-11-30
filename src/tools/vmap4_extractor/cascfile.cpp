@@ -17,6 +17,7 @@
 
 #include "cascfile.h"
 #include "LocalFileDataStore.h"
+#include "StringConvert.h"
 #include "Util.h"
 #include <CascLib.h>
 #include <cstdio>
@@ -32,6 +33,12 @@ CASCFile::CASCFile(std::shared_ptr<CASC::Storage const> casc, const char* filena
     // try to read it from the local Custom\ folder first (relative path matches the listfile).
     if (sLocalFileDataStore->IsCustomMode())
     {
+        // Map placements and WMO groups encode FileDataIDs as FILEXXXXXXXX.xxx.
+        std::string_view name(filename);
+        if (name.size() == 16 && StringEqualI(name.substr(0, 4), "FILE") && StringEqualI(name.substr(12), ".xxx"))
+            if (Optional<uint32> fileDataId = Trinity::StringTo<uint32>(name.substr(4, 8), 16); fileDataId && OpenCustomFile(*fileDataId, filename))
+                return;
+
         auto const& validFiles = sLocalFileDataStore->GetValidFiles();
         std::string lowerName(filename);
         strToLower(lowerName);
@@ -69,23 +76,8 @@ CASCFile::CASCFile(std::shared_ptr<CASC::Storage const> casc, uint32 fileDataId,
     pointer(0),
     size(0)
 {
-    // In custom mode, if the fileDataId is mapped in the custom listfile,
-    // try to read the corresponding file from the local Custom\ folder first.
-    if (sLocalFileDataStore->IsCustomMode())
-    {
-        auto const& fileDataToName = sLocalFileDataStore->GetFileDataToName();
-        auto it = fileDataToName.find(fileDataId);
-        if (it != fileDataToName.end())
-        {
-            std::string localPath = sLocalFileDataStore->GetCustomFilePath(it->second);
-            std::ifstream file(localPath, std::ios::binary | std::ios::ate);
-            if (file)
-            {
-                init(file, description.c_str());
-                return;
-            }
-        }
-    }
+    if (OpenCustomFile(fileDataId, description.c_str()))
+        return;
 
     std::unique_ptr<CASC::File> file(casc->OpenFile(fileDataId, CASC_LOCALE_ALL_WOW, false));
     if (!file)
@@ -97,6 +89,16 @@ CASCFile::CASCFile(std::shared_ptr<CASC::Storage const> casc, uint32 fileDataId,
     }
 
     init(file.get(), description.c_str());
+}
+
+bool CASCFile::OpenCustomFile(uint32 fileDataId, char const* description)
+{
+    std::ifstream file = sLocalFileDataStore->OpenCustomFile(fileDataId, std::ios::binary | std::ios::ate);
+    if (!file.is_open())
+        return false;
+
+    init(file, description);
+    return true;
 }
 
 void CASCFile::init(CASC::File* file, const char* description)

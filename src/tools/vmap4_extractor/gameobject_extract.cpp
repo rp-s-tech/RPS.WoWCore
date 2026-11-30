@@ -19,6 +19,7 @@
 #include "DB2CascFileSource.h"
 #include "Errors.h"
 #include "ExtractorDB2LoadInfo.h"
+#include "LocalFileDataStore.h"
 #include "Memory.h"
 #include "StringConvert.h"
 #include "model.h"
@@ -70,10 +71,13 @@ ExtractedModelData const* ExtractSingleModel(std::string& fname)
 
 extern std::shared_ptr<CASC::Storage> CascStorage;
 
-bool GetHeaderMagic(std::string const& fileName, std::array<char, 4>* magic)
+bool GetHeaderMagic(uint32 fileDataId, std::array<char, 4>* magic)
 {
     *magic = { };
-    std::unique_ptr<CASC::File> file(CascStorage->OpenFile(fileName.c_str(), CASC_LOCALE_ALL_WOW));
+    if (std::ifstream file = sLocalFileDataStore->OpenCustomFile(fileDataId); file.is_open())
+        return bool(file.read(magic->data(), magic->size()));
+
+    std::unique_ptr<CASC::File> file(CascStorage->OpenFile(fileDataId, CASC_LOCALE_ALL_WOW));
     if (!file)
         return false;
 
@@ -127,7 +131,7 @@ void ExtractGameobjectModels()
         std::string fileName = Trinity::StringFormat("FILE{:08X}.xxx", fileId);
         bool result = false;
         std::array<char, 4> headerRaw;
-        if (!GetHeaderMagic(fileName, &headerRaw))
+        if (!GetHeaderMagic(fileId, &headerRaw))
             continue;
 
         std::string_view header(headerRaw.data(), headerRaw.size());

@@ -19,7 +19,6 @@
 #include "Util.h"
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
 
 LocalFileDataStore* LocalFileDataStore::getInstance()
 {
@@ -33,6 +32,18 @@ std::string LocalFileDataStore::GetCustomFilePath(std::string_view relativePath)
     std::string path(relativePath);
     std::ranges::replace(path, '\\', '/');
     return (std::filesystem::path(m_customPath) / std::filesystem::path(path).relative_path()).string();
+}
+
+std::ifstream LocalFileDataStore::OpenCustomFile(uint32 fileDataId, std::ios::openmode mode) const
+{
+    if (!IsCustomMode())
+        return {};
+
+    auto fileName = m_fileDataToName.find(fileDataId);
+    if (fileName == m_fileDataToName.end())
+        return {};
+
+    return std::ifstream(GetCustomFilePath(fileName->second), mode);
 }
 
 void LocalFileDataStore::LoadFileDataIDsToLocalStorage()
