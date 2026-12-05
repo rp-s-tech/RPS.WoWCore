@@ -33,6 +33,7 @@
 #include "DisableMgr.h"
 #include "GameObject.h"
 #include "GameObjectAIFactory.h"
+#include "GameObjectSettingsPolicy.h"
 #include "GameTables.h"
 #include "GameTime.h"
 #include "GossipDef.h"
@@ -7981,6 +7982,10 @@ void ObjectMgr::LoadGameObjectTemplate()
                 break;
         }
     } while (result->NextRow());
+
+    // Roleplay: world settings own the click of templates that do nothing by themselves
+    for (auto& [entry, got] : _gameObjectTemplateStore)
+        got.IsEmptyForWorldSettings = GameObjectSettingsPolicy::IsEmptyTemplate(got.type, got.raw.data, got.ScriptId != 0 || !got.AIName.empty());
 
     TC_LOG_INFO("server.loading", ">> Loaded {} game object templates in {} ms", _gameObjectTemplateStore.size(), GetMSTimeDiffToNow(oldMSTime));
 }

@@ -4614,10 +4614,21 @@ Eluna.ReloadSecurityLevel = 3
 #        Description: Controls the id from which dressnpc outfits & custom npc creature_template entries will be added.
 #        Default:     OutfitIdStart = 200001
 #                     CreatureTemplateIdStart = 400000
+#
+#    Roleplay.WorldSettings.GameObjectTypes
+#        Description: Comma separated gameobject types (GameobjectTypes ids) a player may configure
+#                     in the world settings mode (.worldsettings): 5 = generic (decor), 10 = goober,
+#                     0 = door, 1 = button.
+#                     Applied on startup and on .reload config. An empty list disables the menu.
+#                     The highlight of gameobjects that are already loaded follows the list after a restart.
+#                     Типы гошек через запятую, которые игрок может настраивать в режиме настройки
+#                     мира (.worldsettings). Пустой список отключает меню настройки.
+#        Default:     "5,10"
 
 Roleplay.GameEvents.Enabled = 0
 Roleplay.CustomNpc.OutfitIdStart = 200001
 Roleplay.CustomNpc.CreatureTemplateIdStart = 400000
+Roleplay.WorldSettings.GameObjectTypes = "5,10"
 
 #
 #####################################################################################################

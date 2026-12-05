@@ -22,6 +22,8 @@ void AddSC_NobleNextMasterCommands();
 void AddSC_NobleNextMasterScripts();
 void AddSC_NobleNextReloadHotfixItemCommands();
 void AddSC_NobleNextPersistenceCommands();
+void AddSC_NobleNextWorldSettingsCommands();
+void AddSC_NobleNextWorldSettingsScripts();
 
 void AddSC_NobleNextScripts()
 {
@@ -45,4 +47,6 @@ void AddSC_NobleNextScripts()
     AddSC_NobleNextMasterScripts();
     AddSC_NobleNextReloadHotfixItemCommands();
     AddSC_NobleNextPersistenceCommands();
+    AddSC_NobleNextWorldSettingsCommands();
+    AddSC_NobleNextWorldSettingsScripts();
 }

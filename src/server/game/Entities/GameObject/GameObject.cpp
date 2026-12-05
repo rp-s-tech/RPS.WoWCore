@@ -31,6 +31,8 @@
 #include "GameObjectAI.h"
 #include "GameObjectModel.h"
 #include "GameObjectPackets.h"
+#include "GameObjectSettingsAdapter.h"
+#include "GameObjectSettingsMgr.h"
 #include "NPCPackets.h"
 #include "GameTime.h"
 #include "GossipDef.h"
@@ -89,7 +91,7 @@ WorldPacket GameObjectTemplate::BuildQueryData(LocaleConstant loc) const
     queryTemp.Allow = true;
     WorldPackets::Query::GameObjectStats& stats = queryTemp.Stats;
 
-    stats.Type = type;
+    stats.Type = GetTypeForClient();
     stats.DisplayID = displayId;
 
     stats.Name[0] = name;
@@ -959,6 +961,7 @@ void GameObject::AddToWorld()
         }
 
         EnableCollision(toggledState);
+        GameObjectSettingsAdapter::OnAddToWorld(this);
         WorldObject::AddToWorld();
 
 #ifdef ELUNA
@@ -2210,11 +2213,7 @@ bool GameObject::LoadFromDB(ObjectGuid::LowType spawnId, Map* map, bool addToMap
     WorldDatabase.CommitTransaction(trans);
     sRoleplayPhaseMgr.ClearPersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId);
 
-    if (RoleplayDatabasePreparedStatement* roleplayStmt = RoleplayDatabase.GetPreparedStatement(Roleplay_DEL_GAMEOBJECTEXTRA))
-    {
-        roleplayStmt->setUInt64(0, spawnId);
-        RoleplayDatabase.Execute(roleplayStmt);
-    }
+    sGameObjectSettingsMgr.OnSpawnDeleted(spawnId);
 
     return true;
 }
@@ -2712,6 +2711,9 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
             playerUser->RemoveAurasByType(SPELL_AURA_MOUNTED);
 
         playerUser->PlayerTalkClass->ClearMenus();
+
+        if (GameObjectSettingsAdapter::HandleUse(playerUser, this))
+            return;
 
 #ifdef ELUNA
         if (Eluna* e = GetEluna())

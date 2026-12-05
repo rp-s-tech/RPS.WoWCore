@@ -30,9 +30,12 @@ enum RoleplayDatabaseStatements
     // SELECTS
     Roleplay_SEL_CREATUREEXTRA,
     Roleplay_SEL_CREATUREEXTRA_TEMPLATE,
+    Roleplay_SEL_GAMEOBJECTEXTRA,
     Roleplay_SEL_GAMEOBJECTEXTRA_BY_CREATOR,
-    Roleplay_SEL_GAMEOBJECTEXTRA_BY_GUID,
     Roleplay_SEL_GAMEOBJECTEXTRA_BY_BNET,
+    Roleplay_SEL_GAMEOBJECTNOTES,
+    Roleplay_SEL_GAMEOBJECTNOTE,
+    Roleplay_SEL_GAMEOBJECTNOTE_COUNT,
     Roleplay_SEL_SERVER_SETTINGS,
     Roleplay_SEL_RP_PHASES,
     Roleplay_SEL_RP_PHASE_MEMBERS,
@@ -48,6 +51,7 @@ enum RoleplayDatabaseStatements
     // DELETIONS
     Roleplay_DEL_CREATUREEXTRA,
     Roleplay_DEL_GAMEOBJECTEXTRA,
+    Roleplay_DEL_GAMEOBJECTNOTE,
     Roleplay_DEL_CUSTOMNPC,
     Roleplay_DEL_CUSTOMNPCOWNER,
     Roleplay_DEL_SERVER_SETTINGS,
@@ -69,6 +73,7 @@ enum RoleplayDatabaseStatements
     // REPLACES
     Roleplay_REP_CREATUREEXTRA,
     Roleplay_REP_GAMEOBJECTEXTRA,
+    Roleplay_REP_GAMEOBJECTNOTE,
     Roleplay_REP_CUSTOMNPCDATA,
     Roleplay_REP_CUSTOMNPCOWNER,
     Roleplay_REP_SERVER_SETTINGS,

@@ -55,6 +55,7 @@
 #include "DisableMgr.h"
 #include "GameEventMgr.h"
 #include "GameObjectModel.h"
+#include "GameObjectSettingsAdapter.h"
 #include "GameTables.h"
 #include "GameTime.h"
 #include "GarrisonMgr.h"
@@ -1631,6 +1632,9 @@ bool World::SetInitialWorldSettings()
     // mappings only after both creature and gameobject spawn stores are available.
     TC_LOG_INFO("server.loading", "Validating RP phase persistent spawn mappings...");
     sRoleplayPhaseMgr.Reload();
+
+    TC_LOG_INFO("server.loading", "Loading gameobject settings...");
+    GameObjectSettingsAdapter::Load();
 
     TC_LOG_INFO("server.loading", "Loading Spawn Group Data...");
     sObjectMgr->LoadSpawnGroups();

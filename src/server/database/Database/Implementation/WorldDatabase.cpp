@@ -95,6 +95,15 @@ void WorldDatabaseConnection::DoPrepareStatements()
     PrepareStatement(WORLD_SEL_NEAREST_CREATURE, "SELECT guid, id, SQRT(POW(position_x - ?, 2) + POW(position_y - ?, 2) + POW(position_z - ?, 2)) AS distance FROM creature WHERE map = ? ORDER BY distance LIMIT 1", CONNECTION_SYNCH);
     PrepareStatement(WORLD_SEL_NEAREST_CREATURES, "SELECT guid, id, SQRT(POW(position_x - ?, 2) + POW(position_y - ?, 2) + POW(position_z - ?, 2)) AS distance FROM creature WHERE map = ? AND (POW(position_x - ?, 2) + POW(position_y - ?, 2) + POW(position_z - ?, 2)) <= ? ORDER BY distance DESC LIMIT ?", CONNECTION_SYNCH);
 
+    // Gameobject settings: teleports. Written synchronously, each write is confirmed by reading the row back.
+    PrepareStatement(WORLD_SEL_GAMEOBJECT_TELEPORTS, "SELECT guid, map, position_x, position_y, position_z, orientation, phase, server_phase_id FROM gameobject_teleport", CONNECTION_SYNCH);
+    PrepareStatement(WORLD_SEL_GAMEOBJECT_TELEPORT, "SELECT guid, map, position_x, position_y, position_z, orientation, phase, server_phase_id FROM gameobject_teleport WHERE guid = ?", CONNECTION_SYNCH);
+    PrepareStatement(WORLD_SEL_GAMEOBJECT_TELEPORT_COUNT, "SELECT COUNT(*) FROM gameobject_teleport WHERE guid = ?", CONNECTION_SYNCH);
+    PrepareStatement(WORLD_REP_GAMEOBJECT_TELEPORT, "REPLACE INTO gameobject_teleport (guid, entry, map, position_x, position_y, position_z, orientation, user, phase, server_phase_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", CONNECTION_SYNCH);
+    PrepareStatement(WORLD_DEL_GAMEOBJECT_TELEPORT, "DELETE FROM gameobject_teleport WHERE guid = ?", CONNECTION_SYNCH);
+    // Startup only: tells a spawn the core skipped at load from a spawn that is gone.
+    PrepareStatement(WORLD_SEL_GAMEOBJECT_SPAWN_COUNT, "SELECT COUNT(*) FROM gameobject WHERE guid = ?", CONNECTION_SYNCH);
+
     // Custom NPC Stuff
     PrepareStatement(WORLD_REP_CREATURE_TEMPLATE, "REPLACE INTO creature_template (entry, name, subname, RequiredExpansion, faction, unit_class, type, movementId) VALUES (?, ?, ?, 0, 35, 1, 7, 100)", CONNECTION_ASYNC);
     PrepareStatement(WORLD_REP_CREATURE_TEMPLATE_MODEL, "REPLACE INTO creature_template_model (CreatureId, Idx, CreatureDisplayId, DisplayScale, Probability) VALUES (?, ?, ?, ?, 1)", CONNECTION_ASYNC);

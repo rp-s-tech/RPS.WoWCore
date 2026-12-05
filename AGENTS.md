@@ -13,6 +13,7 @@ This file is self-contained: do not go above this repository folder unless the u
 
 ## Structure
 - `src/server/game/RolePlay/` - RP subsystem: custom NPC, phases, visibility, terrain presets.
+- `src/server/game/RolePlay/GameObjectSettings*`, `GameObjectNoteText.*` - world settings (`.worldsettings`): author of every placed gameobject, one behaviour per spawn (teleport or note), per-viewer click state of decor. `Policy` and `NoteText` are pure rules, `Mgr` is the cache behind `IGameObjectSettingsStorage`, only `Adapter` touches `Player` / `GameObject`. Unit tests: `tests/game/GameObjectSettings*.cpp`, `GameObjectNoteText.cpp`. Scripts and command: `src/server/scripts/Custom/NobleNext/WorldSettings/`; Lua windows: `NobleNextLua/Modules/WorldSettings/`.
 - `src/server/game/LuaEngine/` - Eluna engine.
 - `src/server/scripts/Custom/` - **our C++ scripts**: `NobleNext/` (GM commands: Army, Battle, Gob*, Master, Pet, Phase, Time, Waypoints, Weather), `Poi/`, `RolePlayFunction/`; loader is `custom_script_loader.cpp`.
 - `src/server/scripts/CoreExtended/`, `DarkmoonIsland/` - custom zones and mini-games.
@@ -25,6 +26,10 @@ This file is self-contained: do not go above this repository folder unless the u
 
 ## Gotchas
 - GM chat commands (`.weather`, `.poi*`, `.wp*`, `.pet*`, `.gob tele`...) are C++ here; Lua only provides AIO UI/bootstrap.
+- A click on any gameobject goes through `GameObjectSettingsAdapter::HandleUse` first (`GameObject::Use`, before Eluna and the AI): a teleport or a note set on the spawn replaces the default action, a script included.
+- "Empty" templates (a Generic with all data 0; a Goober without lock, quest, spell and other action fields; no ScriptName / AIName) have their click decided per viewer in `ViewerDependentValues.h`: inert decor, usable when the spawn has a behaviour, highlighted for its author in the mode. Clients are told an empty Generic is a Goober (type 10 in the query packet and in `TypeID`), the server keeps type 5. After changing which templates are empty, bump `world.version.cache_id` once: clients cache templates.
+- An Eluna hook bound to the entry of an empty Goober does not make it clickable: a player-placed spawn stays inert until it gets a behaviour. Give such a template a data field (e.g. `gossipID`) or a ScriptName.
+- World settings state changes (author, teleport, note) and their Lua methods `Player:WorldSettings*` are for the world thread only: they update the live gameobject on its map.
 - Don't touch Housing (native core Housing, `Housing`-named files) - someone else's work.
 - Docs came from another developer's environment: stale file names possible. Code is the source of truth; verify before relying.
 - Never import `system_databases` from dumps; never read `bkp-now/`.

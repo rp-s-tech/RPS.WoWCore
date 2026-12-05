@@ -16,6 +16,7 @@
 #include "NPCPackets.h"
 #include "PartyPackets.h"
 #include "CreatureOutfit.h"
+#include "GameObjectSettingsAdapter.h"
 #include "ObjectMgr.h"
 #include "RolePlay.h"
 #include "RoleplayPhaseMgr.h"
@@ -4814,6 +4815,144 @@ namespace LuaPlayer
         return 1;
     }
 
+    /**
+     * Returns the GameObject spawn the [Player] picked by a click in the world settings mode (`.worldsettings`).
+     *
+     * `behavior` is "none", "teleport" or "note". With "teleport" the destination is in
+     * `teleport = { map, x, y, z }`, with "note" the stored note is in `noteTitle` (may be empty) and
+     * `noteText` (bars are not doubled).
+     *
+     * @return table state : { guid, entry, name, behavior, teleport, noteTitle, noteText }, or nil when nothing is picked or the mode is off
+     */
+    int WorldSettingsGetState(Eluna* E, Player* player)
+    {
+        Optional<GameObjectSettingsAdapter::SelectedSpawn> const selected = GameObjectSettingsAdapter::GetSelectedSpawn(player);
+        if (!selected)
+        {
+            E->Push();
+            return 1;
+        }
+
+        lua_createtable(E->L, 0, 7);
+        int tbl = lua_gettop(E->L);
+
+        E->Push("guid");
+        E->Push(static_cast<unsigned long long>(selected->SpawnId));
+        lua_rawset(E->L, tbl);
+
+        E->Push("entry");
+        E->Push(selected->Entry);
+        lua_rawset(E->L, tbl);
+
+        E->Push("name");
+        E->Push(selected->Name);
+        lua_rawset(E->L, tbl);
+
+        E->Push("behavior");
+        E->Push(selected->Note ? "note" : selected->Teleport ? "teleport" : "none");
+        lua_rawset(E->L, tbl);
+
+        if (selected->Teleport)
+        {
+            E->Push("teleport");
+            lua_createtable(E->L, 0, 4);
+            int destination = lua_gettop(E->L);
+
+            E->Push("map");
+            E->Push(selected->Teleport->MapId);
+            lua_rawset(E->L, destination);
+
+            E->Push("x");
+            E->Push(selected->Teleport->X);
+            lua_rawset(E->L, destination);
+
+            E->Push("y");
+            E->Push(selected->Teleport->Y);
+            lua_rawset(E->L, destination);
+
+            E->Push("z");
+            E->Push(selected->Teleport->Z);
+            lua_rawset(E->L, destination);
+
+            lua_rawset(E->L, tbl);
+        }
+
+        if (selected->Note)
+        {
+            E->Push("noteTitle");
+            E->Push(selected->Note->Title);
+            lua_rawset(E->L, tbl);
+
+            E->Push("noteText");
+            E->Push(selected->Note->Text);
+            lua_rawset(E->L, tbl);
+        }
+
+        return 1;
+    }
+
+    // Pushes `ok, errorCode` of a world settings action; errorCode is nil on success.
+    static int PushWorldSettingsResult(Eluna* E, GameObjectSettingsPolicy::ActionResult result)
+    {
+        E->Push(result == GameObjectSettingsPolicy::ActionResult::Ok);
+        if (char const* errorCode = GameObjectSettingsAdapter::GetErrorCode(result))
+            E->Push(errorCode);
+        else
+            E->Push();
+        return 2;
+    }
+
+    /**
+     * Makes the GameObject spawn the [Player] picked in the world settings mode a teleport
+     * to the spot and the RP phase where the [Player] stands.
+     * World state only (AIO handlers run there): the gameobject is updated on its map.
+     *
+     * Error codes: NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, BAD_PLACE, DB_ERROR.
+     *
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int WorldSettingsSetTeleportHere(Eluna* E, Player* player)
+    {
+        return PushWorldSettingsResult(E, GameObjectSettingsAdapter::SetTeleportHere(player));
+    }
+
+    /**
+     * Makes the GameObject spawn the [Player] picked in the world settings mode show a note on a click.
+     * The core cleans and checks both: a title of 0 to 64 characters in one line and a text of 1 to 1000
+     * characters are stored. A note without a title is shown as "Записка".
+     * World state only (AIO handlers run there): the gameobject is updated on its map.
+     *
+     * Error codes: NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, TITLE_TOO_LONG, TITLE_INVALID,
+     * TEXT_EMPTY, TEXT_TOO_LONG, TEXT_INVALID, DB_ERROR.
+     *
+     * @param string title
+     * @param string text
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int WorldSettingsSetNote(Eluna* E, Player* player)
+    {
+        std::string const title = E->CHECKVAL<std::string>(2);
+        std::string const text = E->CHECKVAL<std::string>(3);
+        return PushWorldSettingsResult(E, GameObjectSettingsAdapter::SetNote(player, title, text));
+    }
+
+    /**
+     * Removes the behaviour of the GameObject spawn the [Player] picked in the world settings mode:
+     * a click runs its default action again.
+     * World state only (AIO handlers run there): the gameobject is updated on its map.
+     *
+     * Error codes: NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, DB_ERROR.
+     *
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int WorldSettingsClear(Eluna* E, Player* player)
+    {
+        return PushWorldSettingsResult(E, GameObjectSettingsAdapter::ClearBehavior(player));
+    }
+
     ElunaRegister<Player> PlayerMethods[] =
     {
         // Getters
@@ -5090,6 +5229,10 @@ namespace LuaPlayer
         { "GetCustomNpcFaceChoicesById", &LuaPlayer::GetCustomNpcFaceChoicesById },
         { "GetCustomNpcModelList", &LuaPlayer::GetCustomNpcModelList },
         { "GetOwnedGameObjectList", &LuaPlayer::GetOwnedGameObjectList },
+        { "WorldSettingsGetState", &LuaPlayer::WorldSettingsGetState },
+        { "WorldSettingsSetTeleportHere", &LuaPlayer::WorldSettingsSetTeleportHere },
+        { "WorldSettingsSetNote", &LuaPlayer::WorldSettingsSetNote },
+        { "WorldSettingsClear", &LuaPlayer::WorldSettingsClear },
 
         // Not implemented methods
         { "GetHonorStoredKills", METHOD_REG_NONE }, // classic only
