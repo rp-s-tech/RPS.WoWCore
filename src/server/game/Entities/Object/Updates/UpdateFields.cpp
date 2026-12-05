@@ -7208,7 +7208,7 @@ void GameObjectData::WriteCreate(EnumFlag<UpdateFieldFlag> fieldVisibilityFlags,
     data << float(ParentRotation->w);
     data << int32(FactionTemplate);
     data << int8(ViewerDependentValue<StateTag>::GetValue(this, receiver, owner));
-    data << int8(TypeID);
+    data << int8(owner->GetGOInfo()->GetTypeForClient());
     data << uint8(PercentHealth);
     data << uint32(ArtKit);
     data << uint32(EnableDoodadSets.size());
@@ -7356,7 +7356,7 @@ void GameObjectData::WriteUpdate(Mask const& changesMask, ByteBuffer& data, Play
         }
         if (changesMask[17])
         {
-            data << int8(TypeID);
+            data << int8(owner->GetGOInfo()->GetTypeForClient());
         }
         if (changesMask[18])
         {

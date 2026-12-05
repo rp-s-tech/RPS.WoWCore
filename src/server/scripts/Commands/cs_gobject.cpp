@@ -33,6 +33,8 @@ EndScriptData */
 #include "GameEventMgr.h"
 #include "GameObject.h"
 #include "GameObjectAI.h"
+#include "GameObjectNoteText.h"
+#include "GameObjectSettingsMgr.h"
 #include "GameTime.h"
 #include "Language.h"
 #include "Log.h"
@@ -90,15 +92,9 @@ class gobject_commandscript : public CommandScript
 
     static std::string ResolveOwnerAccountLabel(ObjectGuid::LowType spawnGuid)
     {
-        RoleplayDatabasePreparedStatement* stmt = RoleplayDatabase.GetPreparedStatement(Roleplay_SEL_GAMEOBJECTEXTRA_BY_GUID);
-        stmt->setUInt64(0, spawnGuid);
-        PreparedQueryResult result = RoleplayDatabase.Query(stmt);
-        if (!result)
-            return "none";
-
-        Field* fields = result->Fetch();
-        uint32 const bnetId = fields[0].GetUInt32();
-        uint64 const creatorPlayer = fields[1].GetUInt64();
+        GameObjectAuthor const author = sGameObjectSettingsMgr.GetAuthor(spawnGuid);
+        uint32 const bnetId = author.BnetAccountId;
+        uint64 const creatorPlayer = author.PlayerGuid;
 
         std::string name;
         if (creatorPlayer)
@@ -137,6 +133,12 @@ class gobject_commandscript : public CommandScript
         handler->PSendSysMessage("%s", RoleplayCommandPhaseGuard::FormatPhaseTag(
             RoleplayCommandPhaseGuard::GetSpawnPhaseId(player, RoleplayPhaseSpawnType::GameObject, guidLow)).c_str());
         handler->PSendSysMessage("Owner account: %s", ResolveOwnerAccountLabel(guidLow).c_str());
+        if (Optional<GameObjectTeleport> const teleport = sGameObjectSettingsMgr.GetTeleport(guidLow))
+            handler->PSendSysMessage("Поведение: телепорт (карта %u, X: %.2f Y: %.2f Z: %.2f)",
+                teleport->MapId, teleport->X, teleport->Y, teleport->Z);
+        if (Optional<GameObjectNote> const note = sGameObjectSettingsMgr.GetNote(guidLow))
+            handler->PSendSysMessage("Поведение: записка «%s»: «%s»", GameObjectNoteText::EscapeForDisplay(note->Title).c_str(),
+                GameObjectNoteText::EscapeForDisplay(GameObjectNoteText::Preview(note->Text, 80)).c_str());
 
         if (GameObject* target = handler->GetObjectFromPlayerMapByDbGuid(guidLow))
         {
@@ -333,6 +335,7 @@ public:
         // fill the gameobject data and save to the db
         object->SaveToDB(map->GetId(), { map->GetDifficultyID() });
         ObjectGuid::LowType spawnId = object->GetSpawnId();
+        sGameObjectSettingsMgr.RecordAuthor(spawnId, { player->GetSession()->GetBattlenetAccountId(), player->GetGUID().GetCounter() });
         uint64 const phaseId = activePhaseId;
         if (phaseId && !sRoleplayPhaseMgr.AssignPersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId, map->GetId(), phaseId))
         {
@@ -359,14 +362,6 @@ public:
 
         player->SetLastTargetedGO(spawnId);
         player->SetLastTargetedGO2(spawnId);
-
-        if (RoleplayDatabasePreparedStatement* extraStmt = RoleplayDatabase.GetPreparedStatement(Roleplay_REP_GAMEOBJECTEXTRA))
-        {
-            extraStmt->setUInt64(0, spawnId);
-            extraStmt->setUInt32(1, player->GetSession()->GetBattlenetAccountId());
-            extraStmt->setUInt64(2, player->GetGUID().GetCounter());
-            RoleplayDatabase.Execute(extraStmt);
-        }
 
         handler->PSendSysMessage(LANG_GAMEOBJECT_ADD, *objectId, objectInfo->name.c_str(), std::to_string(spawnId).c_str(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
         return true;

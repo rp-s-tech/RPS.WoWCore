@@ -24,6 +24,7 @@
 #include "MapObject.h"
 #include "SharedDefines.h"
 #include "TaskScheduler.h"
+#include <atomic>
 
 class GameObject;
 class GameObjectAI;
@@ -460,6 +461,11 @@ class TC_GAME_API GameObject : public WorldObject, public GridObject<GameObject>
 
         void UpdateDynamicFlagsForNearbyPlayers();
 
+        // Roleplay world settings: packed GameObjectSettings::SpawnClickFacts of the spawn. Atomic: settings
+        // change on the world thread, map threads read the facts for every viewer of the gameobject.
+        uint64 GetWorldSettingsClickFacts() const { return m_worldSettingsClickFacts.load(std::memory_order_relaxed); }
+        void SetWorldSettingsClickFacts(uint64 facts) { m_worldSettingsClickFacts.store(facts, std::memory_order_relaxed); }
+
         void HandleCustomTypeCommand(GameObjectTypeBase::CustomCommand const& command) const;
 
         UF::UpdateField<UF::GameObjectData, int32(WowCS::EntityFragment::CGObject), TYPEID_GAMEOBJECT> m_gameObjectData;
@@ -566,6 +572,8 @@ class TC_GAME_API GameObject : public WorldObject, public GridObject<GameObject>
         };
 
         std::unique_ptr<std::unordered_map<ObjectGuid, PerPlayerState>> m_perPlayerState;
+
+        std::atomic<uint64> m_worldSettingsClickFacts = 0;
 
         std::unordered_map<ObjectGuid, PerPlayerState>& GetOrCreatePerPlayerStates();
 

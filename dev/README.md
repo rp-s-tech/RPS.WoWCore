@@ -49,8 +49,7 @@ RPS.WoWCore/
     bnetserver.exe, worldserver.exe, *.pdb
     bnetserver.conf, worldserver.conf     создаёт make conf
     libmysql.dll, libssl*, libcrypto*     кладёт make dlls
-    lua_scripts/NobleNextLua     ссылка (junction) на репозиторий NobleNextLua
-    lua_scripts/AIO/             кладёшь сама
+    lua_scripts/NobleNextLua     ссылка (junction) на репозиторий NobleNextLua, AIO лежит внутри него
 ```
 
 Данные клиента лежат отдельно, вне репозитория. По умолчанию это папка `wow-data` рядом с репозиторием, путь задаётся в `DATA_DIR` в `dev/local.mk`:
@@ -178,7 +177,7 @@ Docker и сайт не обязательны: базы могут жить в 
 
 1. Извлечь данные клиента. Экстракторы собираются вместе с ядром и лежат в папке запуска: `mapextractor.exe`, `vmap4extractor.exe`, `vmap4assembler.exe`, `mmaps_generator.exe`. Их запускают из папки клиента. Результат (`dbc gt cameras maps vmaps mmaps`) нужно сложить в `DATA_DIR`.
 
-2. Положить AIO в `build/dev/bin/RelWithDebInfo/lua_scripts/AIO/`. Без AIO не будет интерфейса RP-аддонов, но сервер запустится.
+2. Проверить, что в `build/dev/bin/RelWithDebInfo/lua_scripts/` нет отдельной папки `AIO`. Серверный AIO уже лежит в репозитории NobleNextLua, в папке `AIO_Server`, и грузится оттуда. Вторая копия в `lua_scripts/AIO/` загрузится первой и сломает окна RP-аддонов: старые копии не понимают retail-клиент. Если такая папка есть - убрать её из `lua_scripts`.
 
 3. Взять клиент нужной версии. Реалм ждёт клиент **12.1.5.70448**: это `gamebuild` в `wow_auth.realmlist`. Клиент другой сборки не пустят.
 

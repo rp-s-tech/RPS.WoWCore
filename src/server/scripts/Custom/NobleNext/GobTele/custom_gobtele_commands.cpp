@@ -1,17 +1,24 @@
 /*
- * NobleNext — .gobject tele / .gobject teleport (set GO gossip teleport destination).
+ * NobleNext — .gobject tele / .gobject teleport (set GO teleport destination).
  *
  * Nested under vanilla `gobject` so `.gob …` is no longer ambiguous with a
  * top-level `.gobtele` (both names start with "gob").
+ *
+ * The teleport itself lives in GameObjectSettingsMgr and runs from GameObject::Use.
+ * This command is the staff way to set it: staff rights, the RP phase of the gameobject
+ * and the list of gameobject types are checked here, the author of the gameobject is not.
  */
 
-#include "noble_next_gobtele_handler.h"
 #include "noble_next_staff.h"
 
 #include "Chat.h"
 #include "ChatCommand.h"
+#include "GameObjectData.h"
+#include "GameObjectSettingsAdapter.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
+#include "RoleplayCommandPhaseGuard.h"
 
 namespace RoleplayCore::NobleNext
 {
@@ -38,25 +45,55 @@ namespace RoleplayCore::NobleNext
             return commandTable;
         }
 
-        static bool HandleGobTele(ChatHandler* handler, uint32 goGuidLow)
+        static bool HandleGobTele(ChatHandler* handler, ObjectGuid::LowType spawnId)
         {
             Player* player = handler->GetPlayer();
             if (!player || !HasStaffPermission(player))
                 return false;
 
-            if (player->GetMapId() == GobTeleHandler::HousingMapId)
+            if (player->GetMapId() == GameObjectSettingsPolicy::HousingMapId)
             {
                 handler->SendSysMessage(
                     "Нельзя создать общий GobTele в Housing Map 2783: нужен PrivateHome record.");
                 return false;
             }
 
-            if (!GobTeleHandler::Instance().SetTeleportDestination(player, goGuidLow))
+            auto fail = [handler](char const* text)
+            {
+                handler->SendSysMessage(text);
+                handler->SetSentErrorMessage(true);
+                return false;
+            };
+
+            GameObjectData const* spawn = sObjectMgr->GetGameObjectData(spawnId);
+            GameObjectTemplate const* info = spawn ? sObjectMgr->GetGameObjectTemplate(spawn->id) : nullptr;
+            if (!info)
+                return fail("Серверный объект с таким GUID не найден.");
+
+            // The guard reports its refusal itself.
+            if (!RoleplayCommandPhaseGuard::AllowsViewerSpawnMutation(player, handler,
+                RoleplayPhaseSpawnType::GameObject, spawnId, false, "gobject_teleport_set"))
             {
                 handler->SetSentErrorMessage(true);
                 return false;
             }
-            return true;
+
+            if (info->type != GAMEOBJECT_TYPE_DOOR && info->type != GAMEOBJECT_TYPE_BUTTON
+                && info->type != GAMEOBJECT_TYPE_GOOBER && info->type != GAMEOBJECT_TYPE_QUESTGIVER)
+                return fail("Нужен объект с взаимодействием: дверь, кнопка, активируемый объект или источник заданий.");
+
+            switch (GameObjectSettingsAdapter::SetTeleportAsStaff(player, spawnId))
+            {
+                case GameObjectSettingsPolicy::ActionResult::Ok:
+                    handler->SendSysMessage("Телепорт сохранён.");
+                    return true;
+                case GameObjectSettingsPolicy::ActionResult::BadPlace:
+                    return fail("Для этой карты нельзя создать общий телепорт.");
+                case GameObjectSettingsPolicy::ActionResult::HasNote:
+                    return fail("На объекте записка автора, телепорт её не заменяет. Автор может убрать записку в режиме настройки мира.");
+                default:
+                    return fail("Ошибка БД: телепорт не сохранён.");
+            }
         }
     };
 }

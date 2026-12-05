@@ -5,6 +5,7 @@
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
 #include "GameObject.h"
+#include "GameObjectSettingsMgr.h"
 #include "Map.h"
 #include "MapManager.h"
 #include "ObjectAccessor.h"
@@ -278,6 +279,8 @@ bool Begin(ChatHandler* h, WorldObject* object, RoleplayPhaseSpawnType type, boo
         clone->SetDBPhase(source->GetDBPhase());
         clone->SaveToDB(key.MapId, {});
         job->SpawnId = clone->GetSpawnId();
+        // Abort() before activation removes the author with the staging row (GameObject::DeleteFromDB).
+        sGameObjectSettingsMgr.RecordAuthor(job->SpawnId, { h->GetSession()->GetBattlenetAccountId(), job->Author.GetCounter() });
         sObjectMgr->NewOrExistGameObjectData(job->SpawnId).visibility = source->GetVisibilityRange();
     }
     Pending[key] = job;

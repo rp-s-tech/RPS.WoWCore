@@ -26,9 +26,19 @@ void RoleplayDatabaseConnection::DoPrepareStatements()
     // SELECTS
     PrepareStatement(Roleplay_SEL_CREATUREEXTRA, "SELECT guid, scale, id_creator_bnet, id_creator_player, id_modifier_bnet, id_modifier_player, UNIX_TIMESTAMP(created), UNIX_TIMESTAMP(modified), phaseMask, displayLock, displayId, nativeDisplayId, genderLock, gender, swim, gravity, fly FROM creature_extra", CONNECTION_SYNCH);
     PrepareStatement(Roleplay_SEL_CREATUREEXTRA_TEMPLATE, "SELECT id_entry, disabled FROM creature_template_extra", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_SEL_GAMEOBJECTEXTRA, "SELECT guid, id_creator_bnet, id_creator_player FROM gameobject_extra", CONNECTION_SYNCH);
     PrepareStatement(Roleplay_SEL_GAMEOBJECTEXTRA_BY_CREATOR, "SELECT guid FROM gameobject_extra WHERE id_creator_player = ?", CONNECTION_SYNCH);
-    PrepareStatement(Roleplay_SEL_GAMEOBJECTEXTRA_BY_GUID, "SELECT id_creator_bnet, id_creator_player FROM gameobject_extra WHERE guid = ?", CONNECTION_SYNCH);
     PrepareStatement(Roleplay_SEL_GAMEOBJECTEXTRA_BY_BNET, "SELECT guid FROM gameobject_extra WHERE id_creator_bnet = ?", CONNECTION_SYNCH);
+    // Gameobject settings: notes. Written synchronously, each write is confirmed by reading the row back.
+    PrepareStatement(Roleplay_SEL_GAMEOBJECTNOTES, "SELECT guid, title, text FROM gameobject_note", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_SEL_GAMEOBJECTNOTE, "SELECT title, text FROM gameobject_note WHERE guid = ?", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_SEL_GAMEOBJECTNOTE_COUNT, "SELECT COUNT(*) FROM gameobject_note WHERE guid = ?", CONNECTION_SYNCH);
+    // Gameobject collections: stocks of an account and the spawns placed from them. Written synchronously, each write is confirmed by reading the rows back.
+    PrepareStatement(Roleplay_SEL_GAMEOBJECT_COLLECTIONS, "SELECT bnet_account_id, entry, quantity, favorite FROM gameobject_collection", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_SEL_GAMEOBJECT_COLLECTION, "SELECT quantity, favorite FROM gameobject_collection WHERE bnet_account_id = ? AND entry = ?", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_SEL_GAMEOBJECT_COLLECTION_SPAWNS, "SELECT guid, bnet_account_id, entry FROM gameobject_collection_spawn", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_SEL_GAMEOBJECT_COLLECTION_SPAWN, "SELECT bnet_account_id, entry FROM gameobject_collection_spawn WHERE guid = ?", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_SEL_GAMEOBJECT_COLLECTION_SPAWN_COUNT, "SELECT COUNT(*) FROM gameobject_collection_spawn WHERE guid = ?", CONNECTION_SYNCH);
     PrepareStatement(Roleplay_SEL_SERVER_SETTINGS, "SELECT setting_name, setting_value FROM server_settings WHERE setting_name IN ('static_hour', 'static_minute', 'time_freezed')", CONNECTION_SYNCH);
     // PreparedStatementTask represents a successful zero-row SELECT as nullptr.
     // Add a NULL sentinel so snapshot loaders can distinguish an empty table
@@ -47,6 +57,8 @@ void RoleplayDatabaseConnection::DoPrepareStatements()
     // DELETIONS
     PrepareStatement(Roleplay_DEL_CREATUREEXTRA, "DELETE FROM creature_extra WHERE guid = ?", CONNECTION_ASYNC);
     PrepareStatement(Roleplay_DEL_GAMEOBJECTEXTRA, "DELETE FROM gameobject_extra WHERE guid = ?", CONNECTION_ASYNC);
+    PrepareStatement(Roleplay_DEL_GAMEOBJECTNOTE, "DELETE FROM gameobject_note WHERE guid = ?", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_DEL_GAMEOBJECT_COLLECTION_SPAWN, "DELETE FROM gameobject_collection_spawn WHERE guid = ?", CONNECTION_SYNCH);
     PrepareStatement(Roleplay_DEL_CUSTOMNPC, "DELETE FROM custom_npcs WHERE `Key` = ?", CONNECTION_ASYNC);
     PrepareStatement(Roleplay_DEL_CUSTOMNPCOWNER, "DELETE FROM custom_npc_owners WHERE `Key` = ?", CONNECTION_ASYNC);
     PrepareStatement(Roleplay_DEL_SERVER_SETTINGS, "DELETE FROM server_settings WHERE setting_name IN ('static_hour', 'static_minute', 'time_freezed')", CONNECTION_ASYNC);
@@ -69,6 +81,9 @@ void RoleplayDatabaseConnection::DoPrepareStatements()
     PrepareStatement(Roleplay_REP_CREATUREEXTRA, "REPLACE INTO creature_extra (guid, scale, id_creator_bnet, id_creator_player, id_modifier_bnet, id_modifier_player, created, modified, phaseMask, displayLock, displayId, nativeDisplayId, genderLock, gender, swim, gravity, fly) VALUES (?, ?, ?, ?, ?, ?, from_unixtime(?), from_unixtime(?), ?, ?, ?, ?, ?, ?, ?, ?, ?)", CONNECTION_ASYNC);
     // CONNECTION_BOTH: GobBlueprint CommitRoleplay uses DirectCommitTransaction (sync).
     PrepareStatement(Roleplay_REP_GAMEOBJECTEXTRA, "REPLACE INTO gameobject_extra (guid, id_creator_bnet, id_creator_player, created, modified) VALUES (?, ?, ?, NOW(), NOW())", CONNECTION_BOTH);
+    PrepareStatement(Roleplay_REP_GAMEOBJECTNOTE, "INSERT INTO gameobject_note (guid, title, text, set_by_bnet, set_by_player, created, modified) VALUES (?, ?, ?, ?, ?, NOW(), NOW()) ON DUPLICATE KEY UPDATE title = VALUES(title), text = VALUES(text), set_by_bnet = VALUES(set_by_bnet), set_by_player = VALUES(set_by_player), modified = NOW()", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_REP_GAMEOBJECT_COLLECTION, "INSERT INTO gameobject_collection (bnet_account_id, entry, quantity, favorite, modified) VALUES (?, ?, ?, ?, NOW()) ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), favorite = VALUES(favorite), modified = NOW()", CONNECTION_SYNCH);
+    PrepareStatement(Roleplay_REP_GAMEOBJECT_COLLECTION_SPAWN, "REPLACE INTO gameobject_collection_spawn (guid, bnet_account_id, entry, created) VALUES (?, ?, ?, NOW())", CONNECTION_SYNCH);
     PrepareStatement(Roleplay_REP_CUSTOMNPCDATA, "REPLACE INTO custom_npcs (`Key`, Entry) VALUES (?, ?)", CONNECTION_ASYNC);
     PrepareStatement(Roleplay_REP_CUSTOMNPCOWNER, "INSERT INTO custom_npc_owners (`Key`, owner_bnet_account_id, owner_alias, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW()) ON DUPLICATE KEY UPDATE owner_bnet_account_id = VALUES(owner_bnet_account_id), owner_alias = VALUES(owner_alias), updated_at = NOW()", CONNECTION_ASYNC);
     PrepareStatement(Roleplay_REP_SERVER_SETTINGS, "INSERT INTO server_settings (setting_name, setting_value) VALUES (?, ?)", CONNECTION_ASYNC);

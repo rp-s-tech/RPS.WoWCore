@@ -895,6 +895,9 @@ struct GameObjectTemplate
     uint32 ScriptId;
     std::string StringId;
     std::unique_ptr<WorldPacket[]> QueryData;
+    // Roleplay: the template has no action of its own (GameObjectSettingsPolicy::IsEmptyTemplate), set when
+    // templates are loaded. World settings decide per viewer whether such a gameobject can be clicked.
+    bool IsEmptyForWorldSettings = false;
 
     // helpers
     bool IsDespawnAtAction() const
@@ -1432,6 +1435,12 @@ struct GameObjectTemplate
             default:
                 return true;
         }
+    }
+
+    // Roleplay: clients are told an empty Generic is a Goober, the client never offers a click on a Generic.
+    uint32 GetTypeForClient() const
+    {
+        return IsEmptyForWorldSettings && type == GAMEOBJECT_TYPE_GENERIC ? uint32(GAMEOBJECT_TYPE_GOOBER) : type;
     }
 
     void InitializeQueryData();

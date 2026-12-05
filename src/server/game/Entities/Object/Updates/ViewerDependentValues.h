@@ -22,6 +22,7 @@
 #include "Creature.h"
 #include "DB2Stores.h"
 #include "GameObject.h"
+#include "GameObjectSettingsAdapter.h"
 #include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -150,6 +151,7 @@ public:
                             dynFlags &= ~GO_DYNFLAG_LO_ACTIVATE;
             }
 
+            GameObjectSettingsAdapter::ApplyClickState(dynFlags, gameObject, receiver);
             dynamicFlags = dynFlags;
         }
 

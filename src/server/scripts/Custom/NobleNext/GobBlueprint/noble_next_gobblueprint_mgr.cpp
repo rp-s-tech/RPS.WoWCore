@@ -12,6 +12,7 @@
 #include "DB2Stores.h"
 #include "GameObject.h"
 #include "GameObjectData.h"
+#include "GameObjectSettingsMgr.h"
 #include "Log.h"
 #include "Map.h"
 #include "MapManager.h"
@@ -1839,6 +1840,9 @@ bool GobBlueprintMgr::CommitRoleplay(SpawnJob& job)
     // Direct commit so we can compensate World immediately on failure.
     RoleplayDatabase.DirectCommitTransaction(trans);
 
+    for (StagedSpawn const& s : job.Staged)
+        sGameObjectSettingsMgr.OnAuthorSaved(s.SpawnId, { job.BnetAccountId, job.PlayerGuid.GetCounter() });
+
     if (job.PhaseId)
     {
         std::vector<uint64> spawnIds;
@@ -1875,9 +1879,7 @@ void GobBlueprintMgr::CompensateWorld(SpawnJob& job)
 
     for (StagedSpawn const& s : job.Staged)
     {
-        RoleplayDatabasePreparedStatement* stmt = RoleplayDatabase.GetPreparedStatement(Roleplay_DEL_GAMEOBJECTEXTRA);
-        stmt->setUInt64(0, s.SpawnId);
-        RoleplayDatabase.Execute(stmt);
+        sGameObjectSettingsMgr.OnSpawnDeleted(s.SpawnId);
         sObjectMgr->DeleteGameObjectData(s.SpawnId);
     }
 

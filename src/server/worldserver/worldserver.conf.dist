@@ -4614,10 +4614,48 @@ Eluna.ReloadSecurityLevel = 3
 #        Description: Controls the id from which dressnpc outfits & custom npc creature_template entries will be added.
 #        Default:     OutfitIdStart = 200001
 #                     CreatureTemplateIdStart = 400000
+#
+#    Roleplay.WorldSettings.GameObjectTypes
+#        Description: Comma separated gameobject types (GameobjectTypes ids) a player may configure
+#                     in the world settings mode (.worldsettings): 5 = generic (decor), 10 = goober,
+#                     0 = door, 1 = button.
+#                     Applied on startup and on .reload config. An empty list disables the menu.
+#                     The highlight of gameobjects that are already loaded follows the list after a restart.
+#                     Типы гошек через запятую, которые игрок может настраивать в режиме настройки
+#                     мира (.worldsettings). Пустой список отключает меню настройки.
+#        Default:     "5,10"
+#
+#    Roleplay.Collection.GameObjectTypes
+#        Description: Comma separated gameobject types (GameobjectTypes ids) a player may keep in the
+#                     gameobject collection (.collection), place in the world and take back:
+#                     5 = generic (decor), 7 = chair, 10 = goober, 19 = mailbox.
+#                     In the world settings mode the menu opens for own gameobjects of these types as
+#                     well; a teleport and a note stay with Roleplay.WorldSettings.GameObjectTypes.
+#                     Applied on startup and on .reload config. An empty list disables the collection.
+#                     Типы гошек через запятую, которые игрок может держать в коллекции (.collection),
+#                     ставить в мир и убирать обратно.
+#        Default:     "5,7,10,19"
+#
+#    Roleplay.Collection.MaxPlacedPerAccount
+#        Description: How many gameobjects placed from the collection one Battle.net account may have
+#                     in the world at a time. 0 forbids placing.
+#                     Сколько объектов из коллекции один Battle.net аккаунт может держать в мире.
+#        Default:     300
+#
+#    Roleplay.Collection.StarterSet
+#        Description: Gameobjects granted once to a Battle.net account that has no collection yet, on
+#                     login: "entry:count;entry:count". Entries of a type off the list above or
+#                     without a model are skipped. Empty on production.
+#                     Набор объектов, который один раз выдаётся аккаунту без коллекции.
+#        Default:     ""
 
 Roleplay.GameEvents.Enabled = 0
 Roleplay.CustomNpc.OutfitIdStart = 200001
 Roleplay.CustomNpc.CreatureTemplateIdStart = 400000
+Roleplay.WorldSettings.GameObjectTypes = "5,10"
+Roleplay.Collection.GameObjectTypes = "5,7,10,19"
+Roleplay.Collection.MaxPlacedPerAccount = 300
+Roleplay.Collection.StarterSet = ""
 
 #
 #####################################################################################################
