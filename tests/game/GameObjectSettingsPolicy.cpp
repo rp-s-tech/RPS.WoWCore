@@ -107,6 +107,52 @@ TEST_CASE("Click on a gameobject with a note shows the note outside the settings
     REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(8, true), Spawn(100, Goober), GooberOnly, 7, Behavior::Note) == UseDecision::DenyNotAuthor);
 }
 
+TEST_CASE("Settings mode opens the menu for the author of a gameobject of a collection type", "[GameObjectSettings][policy]")
+{
+    constexpr uint32 Chair = GAMEOBJECT_TYPE_CHAIR;
+    GameObjectSettingsPolicy::TypeSet const chairs = GameObjectSettingsPolicy::ParseAllowedTypes("7");
+
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(7, true), Spawn(100, Chair), GooberOnly, 7, Behavior::None, chairs) == UseDecision::OpenMenu);
+    // Without the collection list a chair is none of the mode's business.
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(7, true), Spawn(100, Chair), GooberOnly, 7, Behavior::None) == UseDecision::DefaultAction);
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(7, false), Spawn(100, Chair), GooberOnly, 7, Behavior::None, chairs) == UseDecision::DefaultAction);
+
+    // A staff teleport on the chair does not run for its author in the mode, like on decor.
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(7, true), Spawn(100, Chair), GooberOnly, 7, Behavior::Teleport, chairs) == UseDecision::OpenMenu);
+}
+
+TEST_CASE("Gameobject of a collection type works as usual for everyone but its author", "[GameObjectSettings][policy]")
+{
+    // A chair has an action of its own: the mode must not take the chairs of the world away.
+    constexpr uint32 Chair = GAMEOBJECT_TYPE_CHAIR;
+    GameObjectSettingsPolicy::TypeSet const chairs = GameObjectSettingsPolicy::ParseAllowedTypes("7");
+
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(8, true), Spawn(100, Chair), GooberOnly, 7, Behavior::None, chairs) == UseDecision::DefaultAction);
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(8, true), Spawn(100, Chair), GooberOnly, 7, Behavior::Teleport, chairs) == UseDecision::Teleport);
+    // Placed by the game data, and a temporary one.
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(7, true), Spawn(100, Chair), GooberOnly, 0, Behavior::None, chairs) == UseDecision::DefaultAction);
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(0, true), Spawn(100, Chair), GooberOnly, 0, Behavior::None, chairs) == UseDecision::DefaultAction);
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(7, true), Spawn(0, Chair), GooberOnly, 7, Behavior::None, chairs) == UseDecision::DefaultAction);
+
+    // A type in both lists follows the rules of the settings mode: someone else is told off.
+    GameObjectSettingsPolicy::TypeSet const goobers = GameObjectSettingsPolicy::ParseAllowedTypes("10");
+    REQUIRE(GameObjectSettingsPolicy::DecideUse(Actor(8, true), Spawn(100, Goober), GooberOnly, 7, Behavior::None, goobers) == UseDecision::DenyNotAuthor);
+}
+
+TEST_CASE("Menu action is checked against the type list of the action", "[GameObjectSettings][policy]")
+{
+    using GameObjectSettingsPolicy::ActionResult;
+
+    constexpr uint32 Chair = GAMEOBJECT_TYPE_CHAIR;
+    GameObjectSettingsPolicy::TypeSet const chairs = GameObjectSettingsPolicy::ParseAllowedTypes("7");
+
+    // The menu is open on the chair, yet a teleport or a note asks for the types of the settings mode.
+    REQUIRE(GameObjectSettingsPolicy::CheckMenuAction(Actor(7, true), Spawn(100, Chair), GooberOnly, 7, 100) == ActionResult::TypeNotAllowed);
+    // Moving it or taking it back asks for the types of the collection.
+    REQUIRE(GameObjectSettingsPolicy::CheckMenuAction(Actor(7, true), Spawn(100, Chair), chairs, 7, 100) == ActionResult::Ok);
+    REQUIRE(GameObjectSettingsPolicy::CheckMenuAction(Actor(8, true), Spawn(100, Chair), chairs, 7, 100) == ActionResult::NotAuthor);
+}
+
 TEST_CASE("Configurable gameobject type list is parsed from a comma separated string", "[GameObjectSettings][policy]")
 {
     GameObjectSettingsPolicy::TypeSet const types = GameObjectSettingsPolicy::ParseAllowedTypes("10, 0,1");

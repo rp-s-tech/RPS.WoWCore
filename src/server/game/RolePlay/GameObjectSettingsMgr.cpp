@@ -150,6 +150,18 @@ void GameObjectSettingsMgr::SetAllowedTypes(GameObjectSettingsPolicy::TypeSet co
     _allowedTypes = types;
 }
 
+void GameObjectSettingsMgr::SetCollectionTypes(GameObjectSettingsPolicy::TypeSet const& types)
+{
+    std::unique_lock lock(_lock);
+    _collectionTypes = types;
+}
+
+bool GameObjectSettingsMgr::CanSetBehavior(uint32 type) const
+{
+    std::shared_lock lock(_lock);
+    return GameObjectSettingsPolicy::IsTypeAllowed(_allowedTypes, type);
+}
+
 GameObjectSettingsPolicy::UseDecision GameObjectSettingsMgr::DecideUse(GameObjectSettings::ActorFacts const& actor,
     GameObjectSettings::SpawnFacts const& spawn)
 {
@@ -158,7 +170,7 @@ GameObjectSettingsPolicy::UseDecision GameObjectSettingsMgr::DecideUse(GameObjec
     auto decide = [&]
     {
         return GameObjectSettingsPolicy::DecideUse(actor, spawn, _allowedTypes,
-            GetAuthorBnetAccountId(spawn.SpawnId), GetBehavior(spawn.SpawnId));
+            GetAuthorBnetAccountId(spawn.SpawnId), GetBehavior(spawn.SpawnId), _collectionTypes);
     };
 
     // Only a click that opens a window changes state: every other click in the world stays on the shared lock.
@@ -181,6 +193,12 @@ GameObjectSettingsPolicy::UseDecision GameObjectSettingsMgr::DecideUse(GameObjec
         QueueUiEvent(UiEventKind::Note, actor.PlayerGuid, spawn.SpawnId);
 
     return decision;
+}
+
+void GameObjectSettingsMgr::SelectSpawn(ObjectGuid::LowType playerGuid, ObjectGuid::LowType spawnId)
+{
+    std::unique_lock lock(_lock);
+    _selectedSpawns[playerGuid] = spawnId;
 }
 
 ObjectGuid::LowType GameObjectSettingsMgr::GetSelectedSpawn(GameObjectSettings::ActorFacts const& actor) const
@@ -227,7 +245,9 @@ GameObjectSettings::SpawnClickFacts GameObjectSettingsMgr::GetClickFacts(ObjectG
         return {};
 
     std::shared_lock lock(_lock);
-    return { GetAuthorBnetAccountId(spawnId), GetBehavior(spawnId) != Behavior::None, GameObjectSettingsPolicy::IsTypeAllowed(_allowedTypes, type) };
+    // The author of decor a collection may hold sees it highlighted as well: the menu moves it and takes it back.
+    return { GetAuthorBnetAccountId(spawnId), GetBehavior(spawnId) != Behavior::None,
+        GameObjectSettingsPolicy::IsTypeAllowed(_allowedTypes, type) || GameObjectSettingsPolicy::IsTypeAllowed(_collectionTypes, type) };
 }
 
 void GameObjectSettingsMgr::SetSpawnChangedHandler(std::function<void(ObjectGuid::LowType)> handler)

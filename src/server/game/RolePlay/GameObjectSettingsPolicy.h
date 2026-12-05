@@ -62,11 +62,17 @@ namespace GameObjectSettingsPolicy
     TC_GAME_API TypeSet ParseAllowedTypes(std::string_view list);
 
     // authorBnetAccountId 0 means the author is unknown.
+    // `collectionTypes` are the types a gameobject collection may hold (chairs, mailboxes): in the mode their
+    // author gets the menu too, to move the spawn or take it back, while for everyone else, and for
+    // spawns nobody authored, such a gameobject works as usual.
     TC_GAME_API UseDecision DecideUse(GameObjectSettings::ActorFacts const& actor, GameObjectSettings::SpawnFacts const& spawn,
-        TypeSet const& allowedTypes, uint32 authorBnetAccountId, GameObjectSettings::Behavior behavior);
+        TypeSet const& allowedTypes, uint32 authorBnetAccountId, GameObjectSettings::Behavior behavior,
+        TypeSet const& collectionTypes = TypeSet());
 
     // An action from the settings menu on the spawn the actor selected (selectedSpawnId, 0 for none).
     // Being the author is enough: neither a GM level nor a role in an RP phase is asked for.
+    // `allowedTypes` is the list of the action: a teleport or a note asks for the types of the settings
+    // mode, an action of the gameobject collection for the types of the collection.
     TC_GAME_API ActionResult CheckMenuAction(GameObjectSettings::ActorFacts const& actor, GameObjectSettings::SpawnFacts const& spawn,
         TypeSet const& allowedTypes, uint32 authorBnetAccountId, ObjectGuid::LowType selectedSpawnId);
 

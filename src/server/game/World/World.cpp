@@ -55,6 +55,7 @@
 #include "DisableMgr.h"
 #include "GameEventMgr.h"
 #include "GameObjectModel.h"
+#include "GameObjectCollectionAdapter.h"
 #include "GameObjectSettingsAdapter.h"
 #include "GameTables.h"
 #include "GameTime.h"
@@ -1635,6 +1636,9 @@ bool World::SetInitialWorldSettings()
 
     TC_LOG_INFO("server.loading", "Loading gameobject settings...");
     GameObjectSettingsAdapter::Load();
+
+    TC_LOG_INFO("server.loading", "Loading gameobject collections...");
+    GameObjectCollectionAdapter::Load();
 
     TC_LOG_INFO("server.loading", "Loading Spawn Group Data...");
     sObjectMgr->LoadSpawnGroups();

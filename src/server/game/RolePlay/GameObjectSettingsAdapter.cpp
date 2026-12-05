@@ -1,6 +1,7 @@
 #include "GameObjectSettingsAdapter.h"
 #include "Chat.h"
 #include "GameObject.h"
+#include "GameObjectCollectionAdapter.h"
 #include "GameObjectData.h"
 #include "GameObjectNoteText.h"
 #include "GameObjectSettingsMgr.h"
@@ -14,6 +15,8 @@
 #include "SpellMgr.h"
 #include "UpdateData.h"
 #include "WorldSession.h"
+
+#include <atomic>
 
 namespace
 {
@@ -264,6 +267,20 @@ namespace GameObjectSettingsAdapter
         return false;
     }
 
+    void HandleMailboxClick(Player* player, GameObject const* mailbox, MailboxSignal signal)
+    {
+        // Set by the first reported use: from then on a late mail list request would open the menu a
+        // second time, seconds after the click.
+        static std::atomic<bool> useReported = false;
+        if (signal == MailboxSignal::ReportedUse)
+            useReported = true;
+        else if (useReported)
+            return;
+
+        if (IsModeActive(player))
+            HandleUse(player, mailbox);
+    }
+
     Optional<SelectedSpawn> GetSelectedSpawn(Player const* player)
     {
         ObjectGuid::LowType const spawnId = sGameObjectSettingsMgr.GetSelectedSpawn(GatherActorFacts(player));
@@ -284,6 +301,8 @@ namespace GameObjectSettingsAdapter
         selected.Name = GetLocalizedName(player, *info);
         selected.Teleport = sGameObjectSettingsMgr.GetTeleport(spawnId);
         selected.Note = sGameObjectSettingsMgr.GetNote(spawnId);
+        selected.CanSetBehavior = sGameObjectSettingsMgr.CanSetBehavior(info->type);
+        selected.CanPickUp = GameObjectCollectionAdapter::CanPickUp(info->type);
         return selected;
     }
 

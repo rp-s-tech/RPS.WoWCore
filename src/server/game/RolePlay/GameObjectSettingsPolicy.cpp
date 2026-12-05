@@ -41,10 +41,16 @@ namespace GameObjectSettingsPolicy
     }
 
     UseDecision DecideUse(GameObjectSettings::ActorFacts const& actor, GameObjectSettings::SpawnFacts const& spawn,
-        TypeSet const& allowedTypes, uint32 authorBnetAccountId, GameObjectSettings::Behavior behavior)
+        TypeSet const& allowedTypes, uint32 authorBnetAccountId, GameObjectSettings::Behavior behavior,
+        TypeSet const& collectionTypes /*= TypeSet()*/)
     {
+        // A type only the collection covers has an action of its own (a chair, a mailbox): the mode
+        // takes the click from its author alone.
+        bool const configurable = IsTypeAllowed(allowedTypes, spawn.Type)
+            || (IsTypeAllowed(collectionTypes, spawn.Type) && spawn.SpawnId && IsAuthor(actor, authorBnetAccountId));
+
         // Outside the mode, and on types the mode does not cover, the click works as if the mode did not exist.
-        if (!actor.ModeActive || !IsTypeAllowed(allowedTypes, spawn.Type))
+        if (!actor.ModeActive || !configurable)
         {
             switch (behavior)
             {

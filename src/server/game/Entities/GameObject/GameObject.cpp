@@ -29,6 +29,7 @@
 #include "G3DPosition.hpp"
 #include "GameEventSender.h"
 #include "GameObjectAI.h"
+#include "GameObjectCollectionMgr.h"
 #include "GameObjectModel.h"
 #include "GameObjectPackets.h"
 #include "GameObjectSettingsAdapter.h"
@@ -2214,6 +2215,8 @@ bool GameObject::LoadFromDB(ObjectGuid::LowType spawnId, Map* map, bool addToMap
     sRoleplayPhaseMgr.ClearPersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId);
 
     sGameObjectSettingsMgr.OnSpawnDeleted(spawnId);
+    // A gameobject placed from a collection goes back to it, whoever deleted the spawn.
+    sGameObjectCollectionMgr.OnSpawnDeleted(spawnId);
 
     return true;
 }

@@ -74,11 +74,23 @@ public:
     // Gameobject types the settings mode works on (config Roleplay.WorldSettings.GameObjectTypes).
     void SetAllowedTypes(GameObjectSettingsPolicy::TypeSet const& types);
 
+    // Gameobject types a collection may hold (config Roleplay.Collection.GameObjectTypes). In the mode their
+    // author gets the menu as well, to move the spawn or take it back; a teleport and a note stay with
+    // the types of SetAllowedTypes.
+    void SetCollectionTypes(GameObjectSettingsPolicy::TypeSet const& types);
+
+    // The type is one a teleport or a note can be set on.
+    bool CanSetBehavior(uint32 type) const;
+
     // A player's click on a gameobject. On OpenMenu the spawn becomes the player's selection and
     // the menu is queued; on ShowNote the note window is queued. One pending window of a kind per
     // player. No other decision changes state.
     GameObjectSettingsPolicy::UseDecision DecideUse(GameObjectSettings::ActorFacts const& actor,
         GameObjectSettings::SpawnFacts const& spawn);
+
+    // Makes the spawn the player's selection without a click: the player has just placed it.
+    // The caller answers for the player being its author.
+    void SelectSpawn(ObjectGuid::LowType playerGuid, ObjectGuid::LowType spawnId);
 
     // The spawn the player picked by a click in the settings mode. 0 when nothing is picked or the mode is off.
     ObjectGuid::LowType GetSelectedSpawn(GameObjectSettings::ActorFacts const& actor) const;
@@ -155,6 +167,7 @@ private:
     // when the id goes to a new gameobject, so it does not inherit them after the next restart.
     std::unordered_set<ObjectGuid::LowType> _undeletedSpawnIds;
     GameObjectSettingsPolicy::TypeSet _allowedTypes;
+    GameObjectSettingsPolicy::TypeSet _collectionTypes;
     std::unordered_map<ObjectGuid::LowType /*playerGuid*/, ObjectGuid::LowType /*spawnId*/> _selectedSpawns;
     std::unordered_map<ObjectGuid::LowType /*playerGuid*/, TimePoint> _modeToggles;
     std::deque<UiEvent> _uiEvents;

@@ -21,6 +21,7 @@
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
+#include "GameObjectSettingsAdapter.h"
 #include "GossipDef.h"
 #include "GameTime.h"
 #include "Guild.h"
@@ -576,6 +577,11 @@ void WorldSession::HandleGetMailList(WorldPackets::Mail::MailGetList& getList)
         return;
 
     Player* player = _player;
+
+    // A click on a mailbox in the world settings mode may open its menu; the list is answered all the same.
+    if (getList.Mailbox.IsGameObject() && GameObjectSettingsAdapter::IsModeActive(player))
+        if (GameObject const* mailbox = player->GetGameObjectIfCanInteractWith(getList.Mailbox, GAMEOBJECT_TYPE_MAILBOX))
+            GameObjectSettingsAdapter::HandleMailboxClick(player, mailbox, GameObjectSettingsAdapter::MailboxSignal::MailListRequest);
 
     WorldPackets::Mail::MailListResult response;
     time_t curTime = GameTime::GetGameTime();

@@ -16,6 +16,7 @@
 #include "NPCPackets.h"
 #include "PartyPackets.h"
 #include "CreatureOutfit.h"
+#include "GameObjectCollectionAdapter.h"
 #include "GameObjectSettingsAdapter.h"
 #include "ObjectMgr.h"
 #include "RolePlay.h"
@@ -4821,8 +4822,10 @@ namespace LuaPlayer
      * `behavior` is "none", "teleport" or "note". With "teleport" the destination is in
      * `teleport = { map, x, y, z }`, with "note" the stored note is in `noteTitle` (may be empty) and
      * `noteText` (bars are not doubled).
+     * `canSetBehavior` tells whether the type of the spawn takes a teleport or a note, `canPickUp` whether
+     * the spawn can be moved and taken into the gameobject collection (`Player:Collection*`).
      *
-     * @return table state : { guid, entry, name, behavior, teleport, noteTitle, noteText }, or nil when nothing is picked or the mode is off
+     * @return table state : { guid, entry, name, behavior, teleport, noteTitle, noteText, canSetBehavior, canPickUp }, or nil when nothing is picked or the mode is off
      */
     int WorldSettingsGetState(Eluna* E, Player* player)
     {
@@ -4833,11 +4836,19 @@ namespace LuaPlayer
             return 1;
         }
 
-        lua_createtable(E->L, 0, 7);
+        lua_createtable(E->L, 0, 9);
         int tbl = lua_gettop(E->L);
 
         E->Push("guid");
         E->Push(static_cast<unsigned long long>(selected->SpawnId));
+        lua_rawset(E->L, tbl);
+
+        E->Push("canSetBehavior");
+        E->Push(selected->CanSetBehavior);
+        lua_rawset(E->L, tbl);
+
+        E->Push("canPickUp");
+        E->Push(selected->CanPickUp);
         lua_rawset(E->L, tbl);
 
         E->Push("entry");
@@ -4951,6 +4962,301 @@ namespace LuaPlayer
     int WorldSettingsClear(Eluna* E, Player* player)
     {
         return PushWorldSettingsResult(E, GameObjectSettingsAdapter::ClearBehavior(player));
+    }
+
+    // Pushes `ok, errorCode` of a gameobject collection action; errorCode is nil on success.
+    static int PushCollectionResult(Eluna* E, GameObjectCollectionPolicy::Result result)
+    {
+        E->Push(result == GameObjectCollectionPolicy::Result::Ok);
+        if (char const* errorCode = GameObjectCollectionPolicy::GetErrorCode(result))
+            E->Push(errorCode);
+        else
+            E->Push();
+        return 2;
+    }
+
+    /**
+     * Returns the gameobject collection of the [Player]'s Battle.net account (`.collection`): what is stored
+     * and what is placed in the world from it.
+     *
+     * `items` come favorites first, then by name, at most 500. `name` is the gameobject name in the [Player]'s
+     * locale, `fileDataId` the model of the template (GameObjectDisplayInfo.FileDataID, 0 when it has none),
+     * `stored` how many are in the collection, `placed` how many stand in the world, `favorite` whether
+     * the [Player] starred it (`CollectionSetFavorite`).
+     * World state only.
+     *
+     * @return table state : { items = { { entry, name, fileDataId, stored, placed, favorite }, ... }, placedTotal, placedLimit }
+     */
+    int CollectionGetState(Eluna* E, Player* player)
+    {
+        GameObjectCollectionAdapter::StateView const state = GameObjectCollectionAdapter::GetState(player);
+
+        lua_createtable(E->L, 0, 3);
+        int tbl = lua_gettop(E->L);
+
+        E->Push("items");
+        lua_createtable(E->L, int(state.Items.size()), 0);
+        int items = lua_gettop(E->L);
+        int index = 0;
+        for (GameObjectCollectionAdapter::ItemView const& item : state.Items)
+        {
+            lua_createtable(E->L, 0, 6);
+            int row = lua_gettop(E->L);
+
+            E->Push("entry");
+            E->Push(item.Entry);
+            lua_rawset(E->L, row);
+
+            E->Push("favorite");
+            E->Push(item.Favorite);
+            lua_rawset(E->L, row);
+
+            E->Push("name");
+            E->Push(item.Name);
+            lua_rawset(E->L, row);
+
+            E->Push("fileDataId");
+            E->Push(item.FileDataId);
+            lua_rawset(E->L, row);
+
+            E->Push("stored");
+            E->Push(item.Stored);
+            lua_rawset(E->L, row);
+
+            E->Push("placed");
+            E->Push(item.Placed);
+            lua_rawset(E->L, row);
+
+            lua_rawseti(E->L, items, ++index);
+        }
+        lua_rawset(E->L, tbl);
+
+        E->Push("placedTotal");
+        E->Push(state.PlacedTotal);
+        lua_rawset(E->L, tbl);
+
+        E->Push("placedLimit");
+        E->Push(state.PlacedLimit);
+        lua_rawset(E->L, tbl);
+
+        return 1;
+    }
+
+    /**
+     * Stars or unstars a GameObject template in the collection of the [Player]'s Battle.net account. Works for
+     * an entry the account has a row for, stored or all placed. Granting, placing and picking up keep the star.
+     * World state only.
+     *
+     * Error codes: NOT_OWNED, DB_ERROR.
+     *
+     * @param uint32 entry
+     * @param bool favorite
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionSetFavorite(Eluna* E, Player* player)
+    {
+        uint32 const entry = E->CHECKVAL<uint32>(2);
+        bool const favorite = E->CHECKVAL<bool>(3);
+        return PushCollectionResult(E, GameObjectCollectionAdapter::SetFavorite(player, entry, favorite));
+    }
+
+    /**
+     * Returns the GameObject spawn the [Player] is editing: the one picked in the world settings mode, or
+     * just placed from the collection. Angles are in degrees. `fromCollection` tells a spawn placed from
+     * a collection from one placed by a staff command or a blueprint.
+     * World state only.
+     *
+     * @return table selected : { entry, name, x, y, z, yaw, pitch, roll, scale, fromCollection }, or nil when nothing is picked, the mode is off or the [Player] is not the author
+     */
+    int CollectionGetSelected(Eluna* E, Player* player)
+    {
+        Optional<GameObjectCollectionAdapter::SelectedView> const selected = GameObjectCollectionAdapter::GetSelected(player);
+        if (!selected)
+        {
+            E->Push();
+            return 1;
+        }
+
+        lua_createtable(E->L, 0, 10);
+        int tbl = lua_gettop(E->L);
+
+        E->Push("entry");
+        E->Push(selected->Entry);
+        lua_rawset(E->L, tbl);
+
+        E->Push("name");
+        E->Push(selected->Name);
+        lua_rawset(E->L, tbl);
+
+        E->Push("x");
+        E->Push(selected->X);
+        lua_rawset(E->L, tbl);
+
+        E->Push("y");
+        E->Push(selected->Y);
+        lua_rawset(E->L, tbl);
+
+        E->Push("z");
+        E->Push(selected->Z);
+        lua_rawset(E->L, tbl);
+
+        E->Push("yaw");
+        E->Push(selected->Yaw);
+        lua_rawset(E->L, tbl);
+
+        E->Push("pitch");
+        E->Push(selected->Pitch);
+        lua_rawset(E->L, tbl);
+
+        E->Push("roll");
+        E->Push(selected->Roll);
+        lua_rawset(E->L, tbl);
+
+        E->Push("scale");
+        E->Push(selected->Scale);
+        lua_rawset(E->L, tbl);
+
+        E->Push("fromCollection");
+        E->Push(selected->FromCollection);
+        lua_rawset(E->L, tbl);
+
+        return 1;
+    }
+
+    /**
+     * Remembers that the next click of the [Player] with the reticle spell 1500021 places a GameObject of
+     * `entry` from the collection. The choice is used once and waits 60 seconds.
+     * World state only.
+     *
+     * Error codes: TYPE_NOT_ALLOWED, NO_MODEL, NOT_OWNED, BAD_VALUE.
+     *
+     * @param uint32 entry
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionPrepareNew(Eluna* E, Player* player)
+    {
+        uint32 const entry = E->CHECKVAL<uint32>(2);
+        return PushCollectionResult(E, GameObjectCollectionAdapter::PrepareNew(player, entry));
+    }
+
+    /**
+     * Remembers that the next click of the [Player] with the reticle spell 1500021 moves the GameObject
+     * spawn picked in the world settings mode. The choice is used once and waits 60 seconds.
+     * World state only.
+     *
+     * Error codes: NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED.
+     *
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionPrepareMove(Eluna* E, Player* player)
+    {
+        return PushCollectionResult(E, GameObjectCollectionAdapter::PrepareMove(player));
+    }
+
+    /**
+     * Sends the [Player] the model the reticle spell 1500021 draws at the cursor: of the GameObject
+     * template `entry`, or of the spawn picked in the world settings mode when `entry` is 0. Nothing is
+     * sent for an unknown template. The client draws the model it has when the aim starts, so call this
+     * before the reticle button is pressed.
+     *
+     * @param uint32 entry = 0
+     */
+    int CollectionShowReticleModel(Eluna* E, Player* player)
+    {
+        uint32 const entry = E->CHECKVAL<uint32>(2, 0);
+        GameObjectCollectionAdapter::ShowReticleModel(player, entry);
+        return 0;
+    }
+
+    /**
+     * Moves the GameObject spawn the [Player] picked in the world settings mode by one step, relative to
+     * where the [Player] looks. The spawn stays within 40 yards of the [Player].
+     * World state only (AIO handlers run there): the gameobject is updated on its map.
+     *
+     * Error codes: TOO_FAST, NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, BAD_PLACE, BAD_VALUE, TOO_FAR, DB_ERROR.
+     *
+     * @param string direction : "F", "B", "L", "R", "UP" or "DOWN"
+     * @param float step : 0.01 to 5 yards
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionNudge(Eluna* E, Player* player)
+    {
+        std::string const direction = E->CHECKVAL<std::string>(2);
+        float const step = E->CHECKVAL<float>(3);
+        return PushCollectionResult(E, GameObjectCollectionAdapter::Nudge(player, direction, step));
+    }
+
+    /**
+     * Turns the GameObject spawn the [Player] picked in the world settings mode: the angles are added
+     * to its current yaw, pitch and roll.
+     * World state only (AIO handlers run there): the gameobject is updated on its map.
+     *
+     * Error codes: TOO_FAST, NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, BAD_PLACE, BAD_VALUE, DB_ERROR.
+     *
+     * @param float yaw : degrees, -180 to 180
+     * @param float pitch : degrees, -180 to 180
+     * @param float roll : degrees, -180 to 180
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionRotate(Eluna* E, Player* player)
+    {
+        float const yaw = E->CHECKVAL<float>(2);
+        float const pitch = E->CHECKVAL<float>(3);
+        float const roll = E->CHECKVAL<float>(4);
+        return PushCollectionResult(E, GameObjectCollectionAdapter::Rotate(player, yaw, pitch, roll));
+    }
+
+    /**
+     * Puts the GameObject spawn the [Player] picked in the world settings mode upright: pitch and roll
+     * become 0, the yaw stays.
+     * World state only (AIO handlers run there): the gameobject is updated on its map.
+     *
+     * Error codes: TOO_FAST, NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, BAD_PLACE, DB_ERROR.
+     *
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionResetRotation(Eluna* E, Player* player)
+    {
+        return PushCollectionResult(E, GameObjectCollectionAdapter::ResetRotation(player));
+    }
+
+    /**
+     * Sets the scale of the GameObject spawn the [Player] picked in the world settings mode.
+     * World state only (AIO handlers run there): the gameobject is updated on its map.
+     *
+     * Error codes: TOO_FAST, NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, BAD_PLACE, BAD_VALUE, DB_ERROR.
+     *
+     * @param float scale : 0.1 to 3
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionSetScale(Eluna* E, Player* player)
+    {
+        float const scale = E->CHECKVAL<float>(2);
+        return PushCollectionResult(E, GameObjectCollectionAdapter::SetScale(player, scale));
+    }
+
+    /**
+     * Takes the GameObject spawn the [Player] picked in the world settings mode into the collection of
+     * the [Player]'s Battle.net account: the spawn is deleted, with its teleport or note, and one
+     * gameobject of its entry is added. Works on any own spawn of a collection type, placed from the
+     * collection or not. Afterwards nothing is selected.
+     * World state only (AIO handlers run there): the gameobject is removed from its map.
+     *
+     * Error codes: TOO_FAST, NO_MODE, NO_TARGET, NOT_AUTHOR, TYPE_NOT_ALLOWED, DB_ERROR.
+     *
+     * @return bool ok
+     * @return string errorCode : nil on success
+     */
+    int CollectionPickUp(Eluna* E, Player* player)
+    {
+        return PushCollectionResult(E, GameObjectCollectionAdapter::PickUp(player));
     }
 
     ElunaRegister<Player> PlayerMethods[] =
@@ -5233,6 +5539,17 @@ namespace LuaPlayer
         { "WorldSettingsSetTeleportHere", &LuaPlayer::WorldSettingsSetTeleportHere },
         { "WorldSettingsSetNote", &LuaPlayer::WorldSettingsSetNote },
         { "WorldSettingsClear", &LuaPlayer::WorldSettingsClear },
+        { "CollectionGetState", &LuaPlayer::CollectionGetState },
+        { "CollectionGetSelected", &LuaPlayer::CollectionGetSelected },
+        { "CollectionSetFavorite", &LuaPlayer::CollectionSetFavorite },
+        { "CollectionPrepareNew", &LuaPlayer::CollectionPrepareNew },
+        { "CollectionPrepareMove", &LuaPlayer::CollectionPrepareMove },
+        { "CollectionShowReticleModel", &LuaPlayer::CollectionShowReticleModel },
+        { "CollectionNudge", &LuaPlayer::CollectionNudge },
+        { "CollectionRotate", &LuaPlayer::CollectionRotate },
+        { "CollectionResetRotation", &LuaPlayer::CollectionResetRotation },
+        { "CollectionSetScale", &LuaPlayer::CollectionSetScale },
+        { "CollectionPickUp", &LuaPlayer::CollectionPickUp },
 
         // Not implemented methods
         { "GetHonorStoredKills", METHOD_REG_NONE }, // classic only

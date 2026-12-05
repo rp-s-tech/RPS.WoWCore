@@ -26,6 +26,7 @@
 #include "GameObject.h"
 #include "GameObjectAI.h"
 #include "GameObjectPackets.h"
+#include "GameObjectSettingsAdapter.h"
 #include "Guild.h"
 #include "GuildMgr.h"
 #include "Item.h"
@@ -222,6 +223,10 @@ void WorldSession::HandleGameobjectReportUse(WorldPackets::GameObject::GameObjRe
 
     if (GameObject* go = GetPlayer()->GetGameObjectIfCanInteractWith(packet.Guid))
     {
+        // A mailbox gets no use packet: the client opens mail by itself.
+        if (go->GetGoType() == GAMEOBJECT_TYPE_MAILBOX)
+            GameObjectSettingsAdapter::HandleMailboxClick(_player, go, GameObjectSettingsAdapter::MailboxSignal::ReportedUse);
+
 #ifdef ELUNA
         if (Eluna* e = GetPlayer()->GetEluna())
             if (e->OnGameObjectUse(_player, go))

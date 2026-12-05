@@ -30,6 +30,10 @@ namespace GameObjectSettingsAdapter
         Optional<GameObjectTeleport> Teleport;
         // The note as stored, not escaped for display.
         Optional<GameObjectNote> Note;
+        // The type takes a teleport or a note (Roleplay.WorldSettings.GameObjectTypes).
+        bool CanSetBehavior = false;
+        // The spawn can be moved and taken into the gameobject collection (Roleplay.Collection.GameObjectTypes).
+        bool CanPickUp = false;
     };
 
     // What the note window of a gameobject shows, ready for a client: bars are doubled
@@ -71,6 +75,19 @@ namespace GameObjectSettingsAdapter
     // A player's click, straight from GameObject::Use (may run on a map thread).
     // Returns true when the default action of the gameobject must not run.
     TC_GAME_API bool HandleUse(Player* player, GameObject const* go);
+
+    // How the server learns of a click on a mailbox. The client opens mail by itself, reports the use and
+    // asks for the mail list, and it throttles that request for seconds.
+    enum class MailboxSignal
+    {
+        ReportedUse,
+        MailListRequest
+    };
+
+    // In the world settings mode the author of a mailbox gets its menu on every click, and the mail window
+    // stays open. The mail list request opens the menu only while no client has reported a mailbox use.
+    // May run on a map thread.
+    TC_GAME_API void HandleMailboxClick(Player* player, GameObject const* mailbox, MailboxSignal signal);
 
     // Empty when the player has no selected gameobject, the mode is off or the spawn is gone.
     TC_GAME_API Optional<SelectedSpawn> GetSelectedSpawn(Player const* player);

@@ -94,6 +94,7 @@ using GameObjectSettingsPolicy::UseDecision;
 constexpr uint32 GameAccountId = 900;
 constexpr uint32 GooberEntry = 188673;
 constexpr uint32 DoorEntry = 190000;
+constexpr uint32 ChairEntry = 180000;
 
 GameObjectSettings::ActorFacts Actor(ObjectGuid::LowType playerGuid, uint32 bnetAccountId, bool modeActive = true)
 {
@@ -120,6 +121,15 @@ GameObjectSettings::SpawnFacts Door(ObjectGuid::LowType spawnId)
     spawn.SpawnId = spawnId;
     spawn.Entry = DoorEntry;
     spawn.Type = GAMEOBJECT_TYPE_DOOR;
+    return spawn;
+}
+
+GameObjectSettings::SpawnFacts Chair(ObjectGuid::LowType spawnId)
+{
+    GameObjectSettings::SpawnFacts spawn;
+    spawn.SpawnId = spawnId;
+    spawn.Entry = ChairEntry;
+    spawn.Type = GAMEOBJECT_TYPE_CHAIR;
     return spawn;
 }
 
@@ -1330,4 +1340,93 @@ TEST_CASE("Behaviour that could not be deleted at startup does not pass to a new
     std::size_t const writes = storage.TeleportWrites + storage.NoteWrites;
     mgr.RecordAuthor(100, { 8, 50 });
     REQUIRE(storage.TeleportWrites + storage.NoteWrites == writes);
+}
+
+TEST_CASE("In the settings mode the menu opens for an own chair, but a teleport or a note on it is refused", "[GameObjectSettings][collection]")
+{
+    FakeStorage storage;
+    GameObjectSettingsMgr mgr(storage);
+    mgr.SetAllowedTypes(GameObjectSettingsPolicy::ParseAllowedTypes("5,10"));
+    mgr.SetCollectionTypes(GameObjectSettingsPolicy::ParseAllowedTypes("5,7,10,19"));
+    mgr.RecordAuthor(100, { 7, 42 });
+    GameObjectSettings::ActorFacts const author = Actor(42, 7);
+
+    REQUIRE(mgr.DecideUse(author, Chair(100)) == UseDecision::OpenMenu);
+
+    REQUIRE(mgr.GetSelectedSpawn(author) == 100);
+    std::vector<GameObjectSettingsMgr::UiEvent> const events = mgr.DrainUiEvents();
+    REQUIRE(events.size() == 1);
+    REQUIRE(events[0].Kind == GameObjectSettingsMgr::UiEventKind::Menu);
+    REQUIRE(events[0].SpawnId == 100);
+
+    // The menu of a chair moves it and takes it back; behaviours stay with the types of the settings mode.
+    REQUIRE(mgr.SetTeleport(author, Chair(100), Place(0, 10.5f)) == ActionResult::TypeNotAllowed);
+    REQUIRE(mgr.SetNote(author, Chair(100), "", "text") == ActionResult::TypeNotAllowed);
+    REQUIRE(mgr.Clear(author, Chair(100)) == ActionResult::TypeNotAllowed);
+    REQUIRE_FALSE(mgr.GetTeleport(100));
+    REQUIRE_FALSE(mgr.GetNote(100));
+    REQUIRE(storage.TeleportWrites == 0);
+    REQUIRE(storage.NoteWrites == 0);
+
+    REQUIRE_FALSE(mgr.CanSetBehavior(GAMEOBJECT_TYPE_CHAIR));
+    REQUIRE(mgr.CanSetBehavior(GAMEOBJECT_TYPE_GOOBER));
+    REQUIRE(mgr.CanSetBehavior(GAMEOBJECT_TYPE_GENERIC));
+}
+
+TEST_CASE("Chair of someone else, or of nobody, works as usual in the settings mode", "[GameObjectSettings][collection]")
+{
+    FakeStorage storage;
+    GameObjectSettingsMgr mgr(storage);
+    AllowGoobers(mgr);
+    mgr.SetCollectionTypes(GameObjectSettingsPolicy::ParseAllowedTypes("7"));
+    mgr.RecordAuthor(100, { 7, 42 });
+
+    REQUIRE(mgr.DecideUse(Actor(50, 8), Chair(100)) == UseDecision::DefaultAction);
+    REQUIRE(mgr.DecideUse(Actor(42, 7), Chair(101)) == UseDecision::DefaultAction);
+    REQUIRE(mgr.DecideUse(Actor(42, 7, false), Chair(100)) == UseDecision::DefaultAction);
+
+    REQUIRE(mgr.GetSelectedSpawn(Actor(50, 8)) == 0);
+    REQUIRE(mgr.GetSelectedSpawn(Actor(42, 7)) == 0);
+    REQUIRE(mgr.DrainUiEvents().empty());
+}
+
+TEST_CASE("Decor of a collection type is configurable for the click rule", "[GameObjectSettings][collection]")
+{
+    FakeStorage storage;
+    GameObjectSettingsMgr mgr(storage);
+    AllowGoobers(mgr);
+    mgr.RecordAuthor(100, { 7, 42 });
+    REQUIRE(mgr.GetClickFacts(100, GAMEOBJECT_TYPE_GENERIC) == GameObjectSettings::SpawnClickFacts{ 7, false, false });
+
+    mgr.SetCollectionTypes(GameObjectSettingsPolicy::ParseAllowedTypes("5"));
+
+    // The author sees it highlighted in the mode: the menu moves it and takes it back.
+    REQUIRE(mgr.GetClickFacts(100, GAMEOBJECT_TYPE_GENERIC) == GameObjectSettings::SpawnClickFacts{ 7, false, true });
+    REQUIRE(mgr.GetClickFacts(100, GAMEOBJECT_TYPE_GOOBER) == GameObjectSettings::SpawnClickFacts{ 7, false, true });
+    REQUIRE(mgr.GetClickFacts(100, GAMEOBJECT_TYPE_DOOR) == GameObjectSettings::SpawnClickFacts{ 7, false, false });
+}
+
+TEST_CASE("Spawn selected without a click is the player's selection", "[GameObjectSettings][collection]")
+{
+    // The player has just placed the spawn from the collection.
+    FakeStorage storage;
+    GameObjectSettingsMgr mgr(storage);
+    AllowGoobers(mgr);
+    mgr.RecordAuthor(100, { 7, 42 });
+    mgr.RecordAuthor(101, { 7, 42 });
+    REQUIRE(mgr.DecideUse(Actor(42, 7), Goober(101)) == UseDecision::OpenMenu);
+    mgr.DrainUiEvents();
+
+    mgr.SelectSpawn(42, 100);
+
+    REQUIRE(mgr.GetSelectedSpawn(Actor(42, 7)) == 100);
+    REQUIRE(mgr.GetSelectedSpawn(Actor(42, 7, false)) == 0);
+    // No window is queued: the caller opens what it needs.
+    REQUIRE(mgr.DrainUiEvents().empty());
+    // The menu actions work as after a click.
+    REQUIRE(mgr.SetTeleport(Actor(42, 7), Goober(100), Place(0, 10.5f)) == ActionResult::Ok);
+    REQUIRE(mgr.SetTeleport(Actor(42, 7), Goober(101), Place(0, 10.5f)) == ActionResult::NoTarget);
+
+    mgr.OnSpawnDeleted(100);
+    REQUIRE(mgr.GetSelectedSpawn(Actor(42, 7)) == 0);
 }
