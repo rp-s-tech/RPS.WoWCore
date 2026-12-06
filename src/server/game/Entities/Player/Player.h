@@ -35,6 +35,7 @@
 #include "PlayerTaxi.h"
 #include "QuestDef.h"
 #include "SceneMgr.h"
+#include "WhisperPolicy.h"
 #include <variant>
 
 struct AccessRequirement;
@@ -639,6 +640,8 @@ enum PlayerExtraFlags
     PLAYER_EXTRA_LEVEL_BOOSTED              = 0x0800,
 
     PLAYER_EXTRA_FLAG_FREE_TRANSMOG_CLAIMED = 0x1000,
+    PLAYER_EXTRA_WHISPER_GM_ONLY            = 0x2000,
+    PLAYER_EXTRA_WHISPER_MODE_LOCKED        = 0x4000,
 };
 
 // 2^n values
@@ -1329,7 +1332,12 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         bool IsDeveloper() const { return HasPlayerFlag(PLAYER_FLAGS_DEVELOPER); }
         void SetDeveloper(bool on) { if (on) SetPlayerFlag(PLAYER_FLAGS_DEVELOPER); else RemovePlayerFlag(PLAYER_FLAGS_DEVELOPER); }
         bool isAcceptWhispers() const { return (m_ExtraFlags & PLAYER_EXTRA_ACCEPT_WHISPERS) != 0; }
-        void SetAcceptWhispers(bool on) { if (on) m_ExtraFlags |= PLAYER_EXTRA_ACCEPT_WHISPERS; else m_ExtraFlags &= ~PLAYER_EXTRA_ACCEPT_WHISPERS; }
+        void SetAcceptWhispers(bool on) { SetWhisperMode(on ? WhisperMode::Open : WhisperMode::Closed); }
+        WhisperMode GetWhisperMode() const;
+        void SetWhisperMode(WhisperMode mode);
+        bool IsWhisperModeLocked() const { return (m_ExtraFlags & PLAYER_EXTRA_WHISPER_MODE_LOCKED) != 0; }
+        void SetWhisperModeLocked(bool locked);
+        bool CanReceiveWhisperFrom(Player const& sender);
         bool IsGameMaster() const { return (m_ExtraFlags & PLAYER_EXTRA_GM_ON) != 0; }
         bool IsGameMasterAcceptingWhispers() const { return IsGameMaster() && isAcceptWhispers(); }
         bool CanBeGameMaster() const;

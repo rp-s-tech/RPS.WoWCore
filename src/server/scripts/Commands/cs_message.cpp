@@ -47,6 +47,13 @@ public:
 
     std::span<ChatCommandBuilder const> GetCommands() const override
     {
+        static ChatCommandTable whisperCommands =
+        {
+            { "",     HandleWhispersCommand, rbac::RBAC_PERM_COMMAND_WHISPERS,      Console::No },
+            { "lock", HandleWhispersLock,    rbac::RBAC_PERM_COMMAND_WHISPERS_LOCK, Console::No },
+            { "gm",   HandleWhispersGM,      rbac::RBAC_PERM_COMMAND_WHISPERS_GM,   Console::No },
+        };
+
         static ChatCommandTable commandTable =
         {
             { "channel set ownership",  HandleChannelSetOwnership,      rbac::RBAC_PERM_COMMAND_CHANNEL_SET_OWNERSHIP,  Console::No },
@@ -56,7 +63,7 @@ public:
             { "gmannounce",             HandleGMAnnounceCommand,        rbac::RBAC_PERM_COMMAND_GMANNOUNCE,             Console::Yes },
             { "notify",                 HandleNotifyCommand,            rbac::RBAC_PERM_COMMAND_NOTIFY,                 Console::Yes },
             { "gmnotify",               HandleGMNotifyCommand,          rbac::RBAC_PERM_COMMAND_GMNOTIFY,               Console::Yes },
-            { "whispers",               HandleWhispersCommand,          rbac::RBAC_PERM_COMMAND_WHISPERS,               Console::No },
+            { "whispers",               whisperCommands },
         };
         return commandTable;
     }
@@ -202,7 +209,14 @@ public:
     {
         if (!operationArg)
         {
-            handler->PSendSysMessage(LANG_COMMAND_WHISPERACCEPTING, handler->GetSession()->GetPlayer()->isAcceptWhispers() ?  handler->GetTrinityString(LANG_ON) : handler->GetTrinityString(LANG_OFF));
+            Player const* player = handler->GetPlayer();
+            if (player->GetWhisperMode() == WhisperMode::GameMasters)
+                handler->SendSysMessage("Личные сообщения: только от ГМ.");
+            else
+                handler->PSendSysMessage(LANG_COMMAND_WHISPERACCEPTING, player->isAcceptWhispers() ?
+                    handler->GetTrinityString(LANG_ON) : handler->GetTrinityString(LANG_OFF));
+            if (player->IsWhisperModeLocked())
+                handler->SendSysMessage("Режим личных сообщений зафиксирован.");
             return true;
         }
 
@@ -248,6 +262,41 @@ public:
         handler->SendSysMessage(LANG_USE_BOL);
         handler->SetSentErrorMessage(true);
         return false;
+    }
+
+    static bool CanSetStaffWhisperMode(ChatHandler* handler)
+    {
+        WorldSession* session = handler->GetSession();
+        if (session->GetSecurity() > SEC_PLAYER && session->HasPermission(rbac::RBAC_PERM_CAN_FILTER_WHISPERS))
+            return true;
+
+        handler->SendSysMessage("Для этой команды требуется право ГМ фильтровать личные сообщения.");
+        handler->SetSentErrorMessage(true);
+        return false;
+    }
+
+    static bool HandleWhispersLock(ChatHandler* handler, Optional<bool> locked)
+    {
+        if (!CanSetStaffWhisperMode(handler))
+            return false;
+
+        Player* player = handler->GetPlayer();
+        bool const lock = locked ? *locked : !player->IsWhisperModeLocked();
+        player->SetWhisperModeLocked(lock);
+        handler->SendSysMessage(lock ? "Режим личных сообщений зафиксирован." : "Режим личных сообщений больше не зафиксирован.");
+        return true;
+    }
+
+    static bool HandleWhispersGM(ChatHandler* handler)
+    {
+        if (!CanSetStaffWhisperMode(handler))
+            return false;
+
+        Player* player = handler->GetPlayer();
+        player->ClearWhisperWhiteList();
+        player->SetWhisperMode(WhisperMode::GameMasters);
+        handler->SendSysMessage("Личные сообщения: только от ГМ.");
+        return true;
     }
 };
 

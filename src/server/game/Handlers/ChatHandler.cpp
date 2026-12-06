@@ -54,6 +54,13 @@ enum class ChatWhisperTargetStatus : uint8
     WrongFaction    = 3
 };
 
+static bool BypassesWhisperLevelAndFaction(Player const& sender, Player& receiver)
+{
+    bool const staffReceiver = receiver.GetSession()->GetSecurity() > SEC_PLAYER;
+    return &sender == &receiver || receiver.IsInWhisperWhiteList(sender.GetGUID()) || receiver.IsGameMasterAcceptingWhispers() ||
+        (staffReceiver && (receiver.isAcceptWhispers() || sender.GetSession()->GetSecurity() > SEC_PLAYER));
+}
+
 inline bool isNasty(uint8 c)
 {
     if (c == '\t')
@@ -332,14 +339,13 @@ ChatMessageResult WorldSession::HandleChatMessage(ChatMsg type, Language lang, s
 
                 receiver = ObjectAccessor::FindConnectedPlayerByName(extName.Name);
             }
-            if (!receiver || (lang != LANG_ADDON && !receiver->isAcceptWhispers() && receiver->GetSession()->HasPermission(rbac::RBAC_PERM_CAN_FILTER_WHISPERS) && !receiver->IsInWhisperWhiteList(sender->GetGUID())))
+            if (!receiver || (lang != LANG_ADDON && !receiver->CanReceiveWhisperFrom(*sender)))
             {
                 SendChatPlayerNotfoundNotice(target);
                 return ChatMessageResult::NoWhisperTarget;
             }
 
-            // Apply checks only if receiver is not already in whitelist and if receiver is not a GM with ".whisper on"
-            if (!receiver->IsInWhisperWhiteList(sender->GetGUID()) && !receiver->IsGameMasterAcceptingWhispers())
+            if (!BypassesWhisperLevelAndFaction(*sender, *receiver))
             {
                 if (!sender->IsGameMaster() && sender->GetLevel() < sWorld->getIntConfig(CONFIG_CHAT_WHISPER_LEVEL_REQ))
                 {
@@ -360,17 +366,17 @@ ChatMessageResult WorldSession::HandleChatMessage(ChatMsg type, Language lang, s
                 return ChatMessageResult::SilencedByGM;
             }
 
-            // If player is a Gamemaster and doesn't accept whisper, we auto-whitelist every player that the Gamemaster is talking to
-            // We also do that if a player is under the required level for whispers.
-            if (receiver->GetLevel() < sWorld->getIntConfig(CONFIG_CHAT_WHISPER_LEVEL_REQ) ||
-                (HasPermission(rbac::RBAC_PERM_CAN_FILTER_WHISPERS) && !sender->isAcceptWhispers() && !sender->IsInWhisperWhiteList(receiver->GetGUID())))
-                sender->AddWhisperWhiteList(receiver->GetGUID());
-
 #ifdef ELUNA
             if (Eluna* e = sWorld->GetEluna())
                 if (!e->OnChat(GetPlayer(), type, lang, msg, receiver))
                     return ChatMessageResult::Ok;
 #endif
+
+            // Let low-level recipients reply to an accepted player message.
+            if (lang != LANG_ADDON && receiver != sender && !sender->IsInWhisperWhiteList(receiver->GetGUID()) &&
+                (receiver->GetLevel() < sWorld->getIntConfig(CONFIG_CHAT_WHISPER_LEVEL_REQ) ||
+                    (GetSecurity() == SEC_PLAYER && HasPermission(rbac::RBAC_PERM_CAN_FILTER_WHISPERS) && !sender->isAcceptWhispers())))
+                sender->AddWhisperWhiteList(receiver->GetGUID());
 
             GetPlayer()->Whisper(msg, lang, receiver);
             break;
@@ -881,10 +887,10 @@ void WorldSession::HandleChatCanLocalWhisperTargetRequest(WorldPackets::Chat::Ca
     {
         Player* sender = GetPlayer();
         Player* receiver = ObjectAccessor::FindConnectedPlayer(canLocalWhisperTargetRequest.WhisperTarget);
-        if (!receiver || (!receiver->isAcceptWhispers() && receiver->GetSession()->HasPermission(rbac::RBAC_PERM_CAN_FILTER_WHISPERS) && !receiver->IsInWhisperWhiteList(sender->GetGUID())))
+        if (!receiver || !receiver->CanReceiveWhisperFrom(*sender))
             return ChatWhisperTargetStatus::Offline;
 
-        if (!receiver->IsInWhisperWhiteList(sender->GetGUID()) && !receiver->IsGameMasterAcceptingWhispers())
+        if (!BypassesWhisperLevelAndFaction(*sender, *receiver))
             if (GetPlayer()->GetEffectiveTeam() != receiver->GetEffectiveTeam() && !HasPermission(rbac::RBAC_PERM_TWO_SIDE_INTERACTION_CHAT))
                 return ChatWhisperTargetStatus::WrongFaction;
 

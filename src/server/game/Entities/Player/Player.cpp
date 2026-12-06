@@ -2095,6 +2095,43 @@ bool Player::CanBeGameMaster() const
     return GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_GM);
 }
 
+WhisperMode Player::GetWhisperMode() const
+{
+    if (isAcceptWhispers())
+        return WhisperMode::Open;
+    return (m_ExtraFlags & PLAYER_EXTRA_WHISPER_GM_ONLY) != 0 ? WhisperMode::GameMasters : WhisperMode::Closed;
+}
+
+void Player::SetWhisperMode(WhisperMode mode)
+{
+    m_ExtraFlags &= ~(PLAYER_EXTRA_ACCEPT_WHISPERS | PLAYER_EXTRA_WHISPER_GM_ONLY);
+    if (mode == WhisperMode::Open)
+        m_ExtraFlags |= PLAYER_EXTRA_ACCEPT_WHISPERS;
+    else if (mode == WhisperMode::GameMasters)
+        m_ExtraFlags |= PLAYER_EXTRA_WHISPER_GM_ONLY;
+}
+
+void Player::SetWhisperModeLocked(bool locked)
+{
+    if (locked)
+        m_ExtraFlags |= PLAYER_EXTRA_WHISPER_MODE_LOCKED;
+    else
+        m_ExtraFlags &= ~PLAYER_EXTRA_WHISPER_MODE_LOCKED;
+}
+
+bool Player::CanReceiveWhisperFrom(Player const& sender)
+{
+    if (&sender == this || !GetSession()->HasPermission(rbac::RBAC_PERM_CAN_FILTER_WHISPERS) || isAcceptWhispers())
+        return true;
+
+    AccountTypes security = GetSession()->GetSecurity();
+    if (security == SEC_PLAYER)
+        return IsInWhisperWhiteList(sender.GetGUID());
+
+    // Staff privacy applies even to players who were previously allowed to reply.
+    return WhisperPolicy::CanReceive(GetWhisperMode(), security, sender.GetSession()->GetSecurity());
+}
+
 void Player::SetGMVisible(bool on)
 {
     if (on)
@@ -20000,7 +20037,10 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
             case 1: SetAcceptWhispers(true); break;         // enable
             case 2:                                         // save state
                 if (extraflags & PLAYER_EXTRA_ACCEPT_WHISPERS)
-                    SetAcceptWhispers(true);
+                    SetWhisperMode(WhisperMode::Open);
+                else if (extraflags & PLAYER_EXTRA_WHISPER_GM_ONLY)
+                    SetWhisperMode(WhisperMode::GameMasters);
+                SetWhisperModeLocked((extraflags & PLAYER_EXTRA_WHISPER_MODE_LOCKED) != 0);
                 break;
         }
     }
@@ -24253,7 +24293,10 @@ void Player::Whisper(std::string_view text, Language language, Player* target, b
     packet.Initialize(CHAT_MSG_WHISPER_INFORM, language, target, target, _text);
     SendDirectMessage(packet.Write());
 
-    if (!isAcceptWhispers() && !IsGameMaster() && !target->IsGameMaster())
+    bool const isStaff = GetSession()->GetSecurity() > SEC_PLAYER;
+    bool const canAutoOpen = isStaff ? GetSession()->HasPermission(rbac::RBAC_PERM_CAN_FILTER_WHISPERS) :
+        !IsGameMaster() && !target->IsGameMaster();
+    if (target != this && canAutoOpen && WhisperPolicy::ShouldOpenAfterSending(GetWhisperMode(), IsWhisperModeLocked()))
     {
         SetAcceptWhispers(true);
         ChatHandler(GetSession()).SendSysMessage(LANG_COMMAND_WHISPERON);
