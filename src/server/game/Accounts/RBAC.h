@@ -913,6 +913,10 @@ enum RBACPermissions
     RBAC_PERM_COMMAND_RPS_PPERM_MORPH                       = 3083,
     RBAC_PERM_COMMAND_RPS_SSCALE                            = 3084,
     RBAC_PERM_COMMAND_RPS_SMORPH                            = 3085,
+    RBAC_PERM_COMMAND_RPS_PPERM_SLOT                        = 3086,
+    RBAC_PERM_COMMAND_RPS_PPERM_SLOTS                       = 3087,
+    RBAC_PERM_COMMAND_RPS_PPERM_EFFECTS                     = 3088,
+    RBAC_PERM_COMMAND_RPS_SSLOT                             = 3089,
 
     RBAC_PERM_MAX
 };

@@ -34,6 +34,7 @@
 #include "ItemPackets.h"
 #include "PlayerTaxi.h"
 #include "QuestDef.h"
+#include "RpsAppearance.h"
 #include "SceneMgr.h"
 #include "WhisperPolicy.h"
 #include <variant>
@@ -2546,10 +2547,15 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         TeamId GetEffectiveTeamId() const { return GetTeamIdForTeam(GetEffectiveTeam()); }
 
         void InitDisplayIds();
-        float GetNativeObjectScale() const override { return _permanentScale; }
-        uint32 GetPermanentMorph() const { return _permanentMorph; }
+        float GetNativeObjectScale() const override;
+        uint32 GetAppearanceMorph() const;
         void SetPermanentScale(float scale);
         void SetPermanentMorph(uint32 displayId);
+        uint8 GetActiveAppearanceSlot() const { return _activeAppearanceSlot; }
+        void SetAppearanceSlot(uint8 slot, Optional<uint32> morph, Optional<float> scale, Optional<uint32> visualKit);
+        void ToggleAppearanceSlot(uint8 slot);
+        void ClearAppearanceSlot(uint8 slot);
+        void SetAppearanceSlotVisible(bool visible);
 
         bool IsAtGroupRewardDistance(WorldObject const* pRewardSource) const;
         bool IsAtRecruitAFriendDistance(WorldObject const* pOther) const;
@@ -3500,6 +3506,10 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         uint32 m_ExtraFlags;
         float _permanentScale = 1.0f;
         uint32 _permanentMorph = 0;
+        std::array<RpsAppearance::Slot, RpsAppearance::SpellIds.size()> _appearanceSlots{};
+        uint8 _activeAppearanceSlot = 0;
+        bool _appearanceSlotVisible = false;
+        void SetActiveAppearanceSlot(uint8 slot);
 
         QuestStatusMap m_QuestStatus;
         QuestObjectiveStatusMap m_questObjectiveStatus;

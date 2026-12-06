@@ -3280,6 +3280,51 @@ namespace LuaGlobalFunctions
         return 0;
     }
 
+    int IsRpsAppearanceVisualKit(Eluna* E)
+    {
+        E->Push(sSpellVisualKitStore.HasRecord(E->CHECKVAL<uint32>(1)));
+        return 1;
+    }
+
+    int GetRpsActiveAppearanceSlot(Eluna* E)
+    {
+        Player const* player = ObjectAccessor::FindConnectedPlayer(E->CHECKVAL<ObjectGuid>(1));
+        E->Push(player ? uint32(player->GetActiveAppearanceSlot()) : 0u);
+        return 1;
+    }
+
+    int ApplyRpsAppearanceSlot(Eluna* E)
+    {
+        if (!sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE))
+            return 0;
+
+        Player* player = ObjectAccessor::FindConnectedPlayer(E->CHECKVAL<ObjectGuid>(1));
+        if (!player)
+            return 0;
+
+        uint8 slot = E->CHECKVAL<uint8>(2);
+        Optional<uint32> morph;
+        Optional<float> scale;
+        Optional<uint32> visualKit;
+        if (!lua_isnoneornil(E->L, 3))
+        {
+            uint32 id = E->CHECKVAL<uint32>(3);
+            morph = sCreatureDisplayInfoStore.HasRecord(id) ? id : 0;
+        }
+        if (!lua_isnoneornil(E->L, 4))
+        {
+            float value = E->CHECKVAL<float>(4);
+            scale = std::isfinite(value) && value >= 0.0f ? value : 0.0f;
+        }
+        if (!lua_isnoneornil(E->L, 5))
+        {
+            uint32 id = E->CHECKVAL<uint32>(5);
+            visualKit = sSpellVisualKitStore.HasRecord(id) ? id : 0;
+        }
+        player->SetAppearanceSlot(slot, morph, scale, visualKit);
+        return 0;
+    }
+
     ElunaRegister<> GlobalMethods[] =
     {
         // Hooks
@@ -3384,6 +3429,9 @@ namespace LuaGlobalFunctions
         { "IsRpsPermanentAppearanceEnabled", &LuaGlobalFunctions::IsRpsPermanentAppearanceEnabled, METHOD_REG_WORLD },
         { "IsRpsMorphDisplay", &LuaGlobalFunctions::IsRpsMorphDisplay, METHOD_REG_WORLD },
         { "ApplyRpsPermanentAppearance", &LuaGlobalFunctions::ApplyRpsPermanentAppearance, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
+        { "IsRpsAppearanceVisualKit", &LuaGlobalFunctions::IsRpsAppearanceVisualKit, METHOD_REG_WORLD },
+        { "GetRpsActiveAppearanceSlot", &LuaGlobalFunctions::GetRpsActiveAppearanceSlot, METHOD_REG_WORLD },
+        { "ApplyRpsAppearanceSlot", &LuaGlobalFunctions::ApplyRpsAppearanceSlot, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
         { "RpsSaveXpAsync", &LuaGlobalFunctions::RpsSaveXpAsync, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
         { "RpsXpGrantContext", &LuaGlobalFunctions::RpsXpGrantContext, METHOD_REG_WORLD },
         { "RpsQueueDiceCast", &LuaGlobalFunctions::RpsQueueDiceCast, METHOD_REG_MAP },

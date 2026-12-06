@@ -3498,7 +3498,7 @@ void Unit::UpdateLiquidStatusOnPositionChange(Optional<LiquidData> const& newLiq
 
 void Unit::DeMorph()
 {
-    if (Player* player = ToPlayer(); player && player->GetPermanentMorph())
+    if (Player* player = ToPlayer(); player && player->GetAppearanceMorph())
     {
         if (!HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
             RestoreDisplayId(IsMounted());
@@ -11016,6 +11016,11 @@ void Unit::RecalculateObjectScale()
 
 void Unit::SetDisplayId(uint32 displayId, bool setNative /*= false*/)
 {
+    SetDisplayIdInternal(displayId, setNative, false);
+}
+
+void Unit::SetDisplayIdInternal(uint32 displayId, bool setNative, bool appearanceSlot)
+{
     float displayScale = DEFAULT_PLAYER_DISPLAY_SCALE;
 
     if (IsCreature() && !IsPet())
@@ -11036,15 +11041,13 @@ void Unit::SetDisplayId(uint32 displayId, bool setNative /*= false*/)
         SetGender(Gender(modelInfo->gender));
 
     CalculateHoverHeight();
+
+    if (Player* player = ToPlayer())
+        player->SetAppearanceSlotVisible(appearanceSlot);
 }
 
 void Unit::RestoreDisplayId(bool ignorePositiveAurasPreventingMounting /*= false*/)
 {
-    uint32 baseDisplayId = GetNativeDisplayId();
-    if (Player const* player = ToPlayer())
-        if (uint32 displayId = player->GetPermanentMorph())
-            baseDisplayId = displayId;
-
     AuraEffect* handledAura = nullptr;
     // try to receive model from transform auras
     AuraEffectList const& transforms = GetAuraEffectsByType(SPELL_AURA_TRANSFORM);
@@ -11082,20 +11085,26 @@ void Unit::RestoreDisplayId(bool ignorePositiveAurasPreventingMounting /*= false
         return;
     }
     // we've found shapeshift
-    else if (!shapeshiftAura.empty()) // we've found shapeshift
+    if (!shapeshiftAura.empty())
     {
         // only one such aura possible at a time
         if (uint32 modelId = GetModelForForm(GetShapeshiftForm(), shapeshiftAura.front()->GetId()))
         {
             if (!ignorePositiveAurasPreventingMounting || !IsDisallowedMountForm(0, GetShapeshiftForm(), modelId))
+            {
                 SetDisplayId(modelId);
-            else
-                SetDisplayId(baseDisplayId);
-            return;
+                return;
+            }
         }
     }
-    // no auras found - set modelid to default
-    SetDisplayId(baseDisplayId);
+    if (Player const* player = ToPlayer())
+        if (uint32 displayId = player->GetAppearanceMorph())
+        {
+            SetDisplayIdInternal(displayId, false, player->GetActiveAppearanceSlot() != 0);
+            return;
+        }
+
+    SetDisplayId(GetNativeDisplayId());
 }
 
 void Unit::ClearAllReactives()

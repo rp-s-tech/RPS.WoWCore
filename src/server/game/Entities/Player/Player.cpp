@@ -25375,6 +25375,81 @@ void Player::SetPermanentMorph(uint32 displayId)
         RestoreDisplayId(IsMounted());
 }
 
+float Player::GetNativeObjectScale() const
+{
+    if (_appearanceSlotVisible && _activeAppearanceSlot)
+        if (float scale = _appearanceSlots[_activeAppearanceSlot - 1].Scale)
+            return scale;
+    return _permanentScale;
+}
+
+uint32 Player::GetAppearanceMorph() const
+{
+    return _activeAppearanceSlot ? _appearanceSlots[_activeAppearanceSlot - 1].Morph : _permanentMorph;
+}
+
+void Player::SetAppearanceSlot(uint8 slot, Optional<uint32> morph, Optional<float> scale, Optional<uint32> visualKit)
+{
+    if (!slot || slot > _appearanceSlots.size())
+        return;
+
+    RpsAppearance::Slot& appearance = _appearanceSlots[slot - 1];
+    bool changed = (morph && *morph != appearance.Morph) || (scale && *scale != appearance.Scale);
+    appearance.Morph = morph.value_or(appearance.Morph);
+    appearance.Scale = scale.value_or(appearance.Scale);
+    appearance.VisualKit = visualKit.value_or(appearance.VisualKit);
+
+    if (_activeAppearanceSlot == slot && changed)
+    {
+        if (!appearance.Morph)
+            ClearAppearanceSlot(slot);
+        else if (!HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+            RestoreDisplayId(IsMounted());
+    }
+}
+
+void Player::ToggleAppearanceSlot(uint8 slot)
+{
+    if (!slot || slot > _appearanceSlots.size())
+        return;
+
+    RpsAppearance::Slot const& appearance = _appearanceSlots[slot - 1];
+    uint8 next = RpsAppearance::SelectSlot(_activeAppearanceSlot, slot, appearance.Morph);
+    if (next == _activeAppearanceSlot)
+        return;
+
+    SetActiveAppearanceSlot(next);
+    if (appearance.VisualKit)
+        SendPlaySpellVisualKit(appearance.VisualKit, 0, 0);
+}
+
+void Player::ClearAppearanceSlot(uint8 slot)
+{
+    if (slot && _activeAppearanceSlot == slot)
+        SetActiveAppearanceSlot(0);
+}
+
+void Player::SetActiveAppearanceSlot(uint8 slot)
+{
+    uint8 previous = _activeAppearanceSlot;
+    // The removal callback must see the new slot so it does not clear a replacement.
+    _activeAppearanceSlot = slot;
+    if (previous)
+        RemoveOwnedAura(RpsAppearance::SpellIds[previous - 1], GetGUID());
+
+    if (!HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+        RestoreDisplayId(IsMounted());
+}
+
+void Player::SetAppearanceSlotVisible(bool visible)
+{
+    if (!_appearanceSlotVisible && !visible)
+        return;
+
+    _appearanceSlotVisible = visible;
+    RecalculateObjectScale();
+}
+
 void Player::InitDisplayIds()
 {
     ChrModelEntry const* model = sDB2Manager.GetChrModel(GetRace(), GetNativeGender());

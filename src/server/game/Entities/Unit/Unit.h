@@ -1668,6 +1668,11 @@ class TC_GAME_API Unit : public WorldObject
         virtual uint32 GetDisplayId() const { return m_unitData->DisplayID; }
         float GetDisplayScale() const { return m_unitData->DisplayScale; }
         virtual void SetDisplayId(uint32 displayId, bool setNative = false);
+
+    private:
+        void SetDisplayIdInternal(uint32 displayId, bool setNative, bool appearanceSlot);
+
+    public:
         uint32 GetNativeDisplayId() const { return m_unitData->NativeDisplayID; }
         float GetNativeDisplayScale() const { return m_unitData->NativeXDisplayScale; }
         void RestoreDisplayId(bool ignorePositiveAurasPreventingMounting = false);

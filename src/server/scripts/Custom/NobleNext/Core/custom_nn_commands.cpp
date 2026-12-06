@@ -15,6 +15,9 @@
 #ifdef ELUNA
 #include "ElunaTemplate.h"
 #include "LuaEngine.h"
+#include "SpellInfo.h"
+#include "SpellMgr.h"
+#include "SpellScript.h"
 #include "World.h"
 extern "C"
 {
@@ -25,6 +28,65 @@ extern "C"
 namespace RoleplayCore::NobleNext
 {
     using namespace Trinity::ChatCommands;
+
+#ifdef ELUNA
+    class spell_noble_next_appearance_slot : public SpellScript
+    {
+        void ToggleSlot(SpellEffIndex effectIndex)
+        {
+            Player* player = GetHitPlayer();
+            uint8 slot = RpsAppearance::SlotForSpell(GetSpellInfo()->Id);
+            if (!player || player != GetCaster() || !slot || !sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE))
+            {
+                PreventHitAura();
+                return;
+            }
+
+            // The older DUMMY hotfix can still toggle without a marker during an upgrade.
+            if (GetSpellInfo()->GetEffect(effectIndex).IsUnitOwnedAuraEffect() && !GetHitAura())
+                return;
+
+            player->ToggleAppearanceSlot(slot);
+            if (player->GetActiveAppearanceSlot() != slot && GetHitAura())
+                PreventHitAura();
+        }
+
+        void Register() override
+        {
+            OnEffectHitTarget += SpellEffectFn(spell_noble_next_appearance_slot::ToggleSlot, EFFECT_0, SPELL_EFFECT_ANY);
+        }
+    };
+
+    class spell_noble_next_appearance_slot_state : public AuraScript
+    {
+        void OnRemove(AuraEffect const* /*effect*/, AuraEffectHandleModes /*mode*/)
+        {
+            if (Player* player = GetTarget()->ToPlayer(); player && GetCasterGUID() == player->GetGUID())
+                player->ClearAppearanceSlot(RpsAppearance::SlotForSpell(GetId()));
+        }
+
+        void Register() override
+        {
+            AfterEffectRemove += AuraEffectRemoveFn(spell_noble_next_appearance_slot_state::OnRemove, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
+        }
+    };
+
+    class PermanentAppearancePlayerScript : public PlayerScript
+    {
+    public:
+        PermanentAppearancePlayerScript() : PlayerScript("noble_next_appearance_player_script") { }
+
+        void OnLogin(Player* player, bool /*firstLogin*/) override
+        {
+            if (!sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE))
+                return;
+
+            for (uint32 spellId : RpsAppearance::SpellIds)
+                if (!player->HasSpell(spellId) && sSpellMgr->GetSpellInfo(spellId, DIFFICULTY_NONE))
+                    player->LearnSpell(spellId, false);
+        }
+    };
+#endif
 
     class CoreCommands : public CommandScript
     {
@@ -52,6 +114,9 @@ namespace RoleplayCore::NobleNext
             {
                 { "scale", HandlePermanentScale, rbac::RBAC_PERM_COMMAND_RPS_PPERM_SCALE, Console::No },
                 { "morph", HandlePermanentMorph, rbac::RBAC_PERM_COMMAND_RPS_PPERM_MORPH, Console::No },
+                { "slot", HandlePlayerSlot, rbac::RBAC_PERM_COMMAND_RPS_PPERM_SLOT, Console::No },
+                { "slots", HandlePlayerSlots, rbac::RBAC_PERM_COMMAND_RPS_PPERM_SLOTS, Console::No },
+                { "effects", HandlePlayerEffects, rbac::RBAC_PERM_COMMAND_RPS_PPERM_EFFECTS, Console::No },
             };
 #endif
             static ChatCommandTable rpsTable =
@@ -68,6 +133,7 @@ namespace RoleplayCore::NobleNext
                 { "pperm", permanentAppearanceTable },
                 { "sscale", HandleStaffScale, rbac::RBAC_PERM_COMMAND_RPS_SSCALE, Console::No },
                 { "smorph", HandleStaffMorph, rbac::RBAC_PERM_COMMAND_RPS_SMORPH, Console::No },
+                { "sslot", HandleStaffSlot, rbac::RBAC_PERM_COMMAND_RPS_SSLOT, Console::No },
 #endif
             };
 
@@ -177,6 +243,29 @@ namespace RoleplayCore::NobleNext
                 target = PlayerIdentifier::FromTarget(handler);
             return HandleAppearance(handler, "smorph", value, target);
         }
+
+        static bool HandlePlayerSlot(ChatHandler* handler, Tail args)
+        {
+            return HandleAppearance(handler, "slot", args, PlayerIdentifier::FromSelf(handler));
+        }
+
+        static bool HandlePlayerSlots(ChatHandler* handler)
+        {
+            return HandleAppearance(handler, "slots", "", PlayerIdentifier::FromSelf(handler));
+        }
+
+        static bool HandlePlayerEffects(ChatHandler* handler)
+        {
+            return HandleAppearance(handler, "effects", "", PlayerIdentifier::FromSelf(handler));
+        }
+
+        static bool HandleStaffSlot(ChatHandler* handler, std::string_view slot, std::string_view property, std::string_view value,
+            Optional<PlayerIdentifier> target)
+        {
+            if (!target)
+                target = PlayerIdentifier::FromTarget(handler);
+            return HandleAppearance(handler, "sslot", fmt::format("{} {} {}", slot, property, value), target);
+        }
 #endif
 
         static bool HandleNnStatus(ChatHandler* handler)
@@ -250,4 +339,10 @@ namespace RoleplayCore::NobleNext
 void AddSC_NobleNextCoreCommands()
 {
     new RoleplayCore::NobleNext::CoreCommands();
+#ifdef ELUNA
+    using namespace RoleplayCore::NobleNext;
+    RegisterSpellScript(spell_noble_next_appearance_slot);
+    RegisterSpellScript(spell_noble_next_appearance_slot_state);
+    new PermanentAppearancePlayerScript();
+#endif
 }
