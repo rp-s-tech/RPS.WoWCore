@@ -25359,6 +25359,22 @@ void Player::InitDataForForm(bool reapplyMods)
     UpdateAttackPowerAndDamage(true);
 }
 
+void Player::SetPermanentScale(float scale)
+{
+    if (!std::isfinite(scale) || scale <= 0.0f)
+        return;
+
+    _permanentScale = scale;
+    RecalculateObjectScale();
+}
+
+void Player::SetPermanentMorph(uint32 displayId)
+{
+    _permanentMorph = displayId;
+    if (!HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+        RestoreDisplayId(IsMounted());
+}
+
 void Player::InitDisplayIds()
 {
     ChrModelEntry const* model = sDB2Manager.GetChrModel(GetRace(), GetNativeGender());

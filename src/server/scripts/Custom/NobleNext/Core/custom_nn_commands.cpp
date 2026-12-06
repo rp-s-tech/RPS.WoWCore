@@ -47,6 +47,12 @@ namespace RoleplayCore::NobleNext
                 { "streamcam", HandleStreamCam, rbac::RBAC_PERM_COMMAND_RPS_GROUP_STREAMCAM, Console::No },
                 { "stopcam",   HandleStopCam,   rbac::RBAC_PERM_COMMAND_RPS_GROUP_STOPCAM,   Console::No },
             };
+
+            static ChatCommandTable permanentAppearanceTable =
+            {
+                { "scale", HandlePermanentScale, rbac::RBAC_PERM_COMMAND_RPS_PPERM_SCALE, Console::No },
+                { "morph", HandlePermanentMorph, rbac::RBAC_PERM_COMMAND_RPS_PPERM_MORPH, Console::No },
+            };
 #endif
             static ChatCommandTable rpsTable =
             {
@@ -59,6 +65,9 @@ namespace RoleplayCore::NobleNext
                 { "taura",     HandleTargetAura, rbac::RBAC_PERM_COMMAND_RPS_TAURA,    Console::No },
                 { "pemote",    HandleEmote,     rbac::RBAC_PERM_COMMAND_RPS_PEMOTE,    Console::No },
                 { "group", groupTable },
+                { "pperm", permanentAppearanceTable },
+                { "sscale", HandleStaffScale, rbac::RBAC_PERM_COMMAND_RPS_SSCALE, Console::No },
+                { "smorph", HandleStaffMorph, rbac::RBAC_PERM_COMMAND_RPS_SMORPH, Console::No },
 #endif
             };
 
@@ -75,7 +84,8 @@ namespace RoleplayCore::NobleNext
 #ifdef ELUNA
         // Called only from RBAC command leaves. Do not send these commands through ON_COMMAND:
         // the generic Eluna hook also sees commands hidden by native permissions.
-        static bool DispatchLuaCommand(ChatHandler* handler, char const* module, std::string_view command, Tail args)
+        static bool DispatchLuaCommand(ChatHandler* handler, char const* module, std::string_view command, std::string_view args,
+            PlayerIdentifier const* target = nullptr)
         {
             Player* player = handler->GetPlayer();
             Eluna* eluna = sWorld->GetEluna();
@@ -98,9 +108,16 @@ namespace RoleplayCore::NobleNext
                 if (found && lua_isfunction(eluna->L, -1))
                 {
                     eluna->Push(player);
-                    eluna->Push(fmt::format("{} {}", command, static_cast<std::string_view>(args)));
-                    eluna->Push(handler->HasPermission(rbac::RBAC_PERM_RPS_GROUP_CAMERA_OVERRIDE));
-                    if (eluna->ExecuteCall(3, 0))
+                    eluna->Push(fmt::format("{} {}", command, args));
+                    if (target)
+                    {
+                        eluna->Push(target->GetGUID());
+                        eluna->Push(target->GetName());
+                    }
+                    else
+                        eluna->Push(handler->HasPermission(rbac::RBAC_PERM_RPS_GROUP_CAMERA_OVERRIDE));
+
+                    if (eluna->ExecuteCall(target ? 4 : 3, 0))
                         return true;
                 }
                 else
@@ -121,6 +138,45 @@ namespace RoleplayCore::NobleNext
         static bool HandlePlayerAura(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps paura", args); }
         static bool HandleTargetAura(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps taura", args); }
         static bool HandleEmote(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps pemote", args); }
+
+        static bool HandleAppearance(ChatHandler* handler, std::string_view command, std::string_view value, Optional<PlayerIdentifier> target)
+        {
+            if (!target)
+            {
+                handler->SendSysMessage("Выберите персонажа или укажите его имя.");
+                handler->SetSentErrorMessage(true);
+                return false;
+            }
+
+            if (handler->HasLowerSecurity(target->GetConnectedPlayer(), target->GetGUID()))
+                return false;
+
+            return DispatchLuaCommand(handler, "PermanentAppearance", command, value, &*target);
+        }
+
+        static bool HandlePermanentScale(ChatHandler* handler, Tail value)
+        {
+            return HandleAppearance(handler, "scale", value, PlayerIdentifier::FromSelf(handler));
+        }
+
+        static bool HandlePermanentMorph(ChatHandler* handler, Tail value)
+        {
+            return HandleAppearance(handler, "morph", value, PlayerIdentifier::FromSelf(handler));
+        }
+
+        static bool HandleStaffScale(ChatHandler* handler, std::string_view value, Optional<PlayerIdentifier> target)
+        {
+            if (!target)
+                target = PlayerIdentifier::FromTarget(handler);
+            return HandleAppearance(handler, "sscale", value, target);
+        }
+
+        static bool HandleStaffMorph(ChatHandler* handler, std::string_view value, Optional<PlayerIdentifier> target)
+        {
+            if (!target)
+                target = PlayerIdentifier::FromTarget(handler);
+            return HandleAppearance(handler, "smorph", value, target);
+        }
 #endif
 
         static bool HandleNnStatus(ChatHandler* handler)

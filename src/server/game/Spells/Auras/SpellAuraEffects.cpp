@@ -26,6 +26,7 @@
 #include "Common.h"
 #include "Containers.h"
 #include "DB2Stores.h"
+#include "World.h"
 #include "GridNotifiersImpl.h"
 #include "Item.h"
 #include "Log.h"
@@ -2348,8 +2349,11 @@ void AuraEffect::HandleAuraCloneCaster(AuraApplication const* aurApp, uint8 mode
     }
     else
     {
-        target->SetDisplayId(target->GetNativeDisplayId());
         target->RemoveUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE);
+        if (target->IsPlayer() && sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE))
+            target->RestoreDisplayId(target->IsMounted());
+        else
+            target->SetDisplayId(target->GetNativeDisplayId());
     }
 }
 

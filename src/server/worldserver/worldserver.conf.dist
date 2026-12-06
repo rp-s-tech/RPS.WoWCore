@@ -4615,6 +4615,12 @@ Eluna.ReloadSecurityLevel = 3
 #        Default:     OutfitIdStart = 200001
 #                     CreatureTemplateIdStart = 400000
 #
+#    Roleplay.PermanentAppearance.Enabled
+#        Description: Enables permanent character scale and morph through NobleNextLua.
+#                     Requires the rps_character_appearance characters migration and Eluna.
+#                     Takes effect at startup.
+#        Default:     0 - (Disabled)
+#
 #    Roleplay.WorldSettings.GameObjectTypes
 #        Description: Comma separated gameobject types (GameobjectTypes ids) a player may configure
 #                     in the world settings mode (.worldsettings): 5 = generic (decor), 10 = goober,
@@ -4652,6 +4658,7 @@ Eluna.ReloadSecurityLevel = 3
 Roleplay.GameEvents.Enabled = 0
 Roleplay.CustomNpc.OutfitIdStart = 200001
 Roleplay.CustomNpc.CreatureTemplateIdStart = 400000
+Roleplay.PermanentAppearance.Enabled = 0
 Roleplay.WorldSettings.GameObjectTypes = "5,10"
 Roleplay.Collection.GameObjectTypes = "5,7,10,19"
 Roleplay.Collection.MaxPlacedPerAccount = 300

@@ -8,9 +8,11 @@
 #define GLOBALMETHODS_H
 
 #include "BindingMap.h"
+#include "DB2Stores.h"
 #include "PhasingHandler.h"
 #include "RpsCombatMethods.h"
 #include "RpsConsumableMethods.h"
+#include "World.h"
 #include <Containers.h>
 
 /***
@@ -3243,6 +3245,41 @@ namespace LuaGlobalFunctions
         return 0;
     }
 
+    int IsRpsPermanentAppearanceEnabled(Eluna* E)
+    {
+        E->Push(sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE));
+        return 1;
+    }
+
+    int IsRpsMorphDisplay(Eluna* E)
+    {
+        E->Push(sCreatureDisplayInfoStore.HasRecord(E->CHECKVAL<uint32>(1)));
+        return 1;
+    }
+
+    int ApplyRpsPermanentAppearance(Eluna* E)
+    {
+        if (!sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE))
+            return 0;
+
+        // A connected player can be between maps when the database callback arrives.
+        Player* player = ObjectAccessor::FindConnectedPlayer(E->CHECKVAL<ObjectGuid>(1));
+        if (!player)
+            return 0;
+
+        if (!lua_isnoneornil(E->L, 2))
+            player->SetPermanentScale(E->CHECKVAL<float>(2));
+
+        if (!lua_isnoneornil(E->L, 3))
+        {
+            uint32 displayId = E->CHECKVAL<uint32>(3);
+            if (!displayId || sCreatureDisplayInfoStore.HasRecord(displayId))
+                player->SetPermanentMorph(displayId);
+        }
+
+        return 0;
+    }
+
     ElunaRegister<> GlobalMethods[] =
     {
         // Hooks
@@ -3344,6 +3381,9 @@ namespace LuaGlobalFunctions
         { "RpsQueueConsumableUse", &LuaGlobalFunctions::RpsQueueConsumableUse, METHOD_REG_MAP, METHOD_FLAG_UNSAFE },
         { "RpsPollConsumableUses", &LuaGlobalFunctions::RpsPollConsumableUses, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
         { "RpsCommitAsync", &LuaGlobalFunctions::RpsCommitAsync, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
+        { "IsRpsPermanentAppearanceEnabled", &LuaGlobalFunctions::IsRpsPermanentAppearanceEnabled, METHOD_REG_WORLD },
+        { "IsRpsMorphDisplay", &LuaGlobalFunctions::IsRpsMorphDisplay, METHOD_REG_WORLD },
+        { "ApplyRpsPermanentAppearance", &LuaGlobalFunctions::ApplyRpsPermanentAppearance, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
         { "RpsSaveXpAsync", &LuaGlobalFunctions::RpsSaveXpAsync, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
         { "RpsXpGrantContext", &LuaGlobalFunctions::RpsXpGrantContext, METHOD_REG_WORLD },
         { "RpsQueueDiceCast", &LuaGlobalFunctions::RpsQueueDiceCast, METHOD_REG_MAP },

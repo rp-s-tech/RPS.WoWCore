@@ -647,6 +647,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "CastUnstuck"sv, .DefaultValue = true, .Index = CONFIG_CAST_UNSTUCK },
         { .Name = "GM.AllowInvite"sv, .DefaultValue = false, .Index = CONFIG_ALLOW_GM_GROUP },
         { .Name = "GM.LowerSecurity"sv, .DefaultValue = false, .Index = CONFIG_GM_LOWER_SECURITY },
+        { .Name = "Roleplay.PermanentAppearance.Enabled"sv, .DefaultValue = false, .Index = CONFIG_RPS_PERMANENT_APPEARANCE, .Reloadable = false },
         { .Name = "SkillChance.Prospecting"sv, .DefaultValue = false, .Index = CONFIG_SKILL_PROSPECTING },
         { .Name = "SkillChance.Milling"sv, .DefaultValue = false, .Index = CONFIG_SKILL_MILLING },
         { .Name = "ActivateWeather"sv, .DefaultValue = true, .Index = CONFIG_WEATHER },

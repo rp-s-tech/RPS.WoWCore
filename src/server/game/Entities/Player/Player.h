@@ -2546,6 +2546,10 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         TeamId GetEffectiveTeamId() const { return GetTeamIdForTeam(GetEffectiveTeam()); }
 
         void InitDisplayIds();
+        float GetNativeObjectScale() const override { return _permanentScale; }
+        uint32 GetPermanentMorph() const { return _permanentMorph; }
+        void SetPermanentScale(float scale);
+        void SetPermanentMorph(uint32 displayId);
 
         bool IsAtGroupRewardDistance(WorldObject const* pRewardSource) const;
         bool IsAtRecruitAFriendDistance(WorldObject const* pOther) const;
@@ -3494,6 +3498,8 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         bool m_itemUpdateQueueBlocked;
 
         uint32 m_ExtraFlags;
+        float _permanentScale = 1.0f;
+        uint32 _permanentMorph = 0;
 
         QuestStatusMap m_QuestStatus;
         QuestObjectiveStatusMap m_questObjectiveStatus;

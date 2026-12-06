@@ -909,6 +909,10 @@ enum RBACPermissions
     RBAC_PERM_RPS_GROUP_CAMERA_OVERRIDE                     = 3079,
     RBAC_PERM_COMMAND_WHISPERS_LOCK                         = 3080,
     RBAC_PERM_COMMAND_WHISPERS_GM                           = 3081,
+    RBAC_PERM_COMMAND_RPS_PPERM_SCALE                       = 3082,
+    RBAC_PERM_COMMAND_RPS_PPERM_MORPH                       = 3083,
+    RBAC_PERM_COMMAND_RPS_SSCALE                            = 3084,
+    RBAC_PERM_COMMAND_RPS_SMORPH                            = 3085,
 
     RBAC_PERM_MAX
 };

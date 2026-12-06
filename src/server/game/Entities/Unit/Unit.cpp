@@ -3498,6 +3498,13 @@ void Unit::UpdateLiquidStatusOnPositionChange(Optional<LiquidData> const& newLiq
 
 void Unit::DeMorph()
 {
+    if (Player* player = ToPlayer(); player && player->GetPermanentMorph())
+    {
+        if (!HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+            RestoreDisplayId(IsMounted());
+        return;
+    }
+
     SetDisplayId(GetNativeDisplayId());
 }
 
@@ -11001,7 +11008,8 @@ bool Unit::IsPolymorphed() const
 void Unit::RecalculateObjectScale()
 {
     float scaleAuras = GetTotalAuraModifier(SPELL_AURA_MOD_SCALE) + GetTotalAuraModifier(SPELL_AURA_MOD_SCALE_2);
-    float scale = GetNativeObjectScale() + CalculatePct(1.0f, scaleAuras);
+    float baseScale = GetNativeObjectScale();
+    float scale = baseScale + CalculatePct(IsPlayer() ? baseScale : 1.0f, scaleAuras);
     float scaleMin = GetTypeId() == TYPEID_PLAYER ? 0.1f : 0.01f;
     SetObjectScale(std::max(scale, scaleMin));
 }
@@ -11032,6 +11040,11 @@ void Unit::SetDisplayId(uint32 displayId, bool setNative /*= false*/)
 
 void Unit::RestoreDisplayId(bool ignorePositiveAurasPreventingMounting /*= false*/)
 {
+    uint32 baseDisplayId = GetNativeDisplayId();
+    if (Player const* player = ToPlayer())
+        if (uint32 displayId = player->GetPermanentMorph())
+            baseDisplayId = displayId;
+
     AuraEffect* handledAura = nullptr;
     // try to receive model from transform auras
     AuraEffectList const& transforms = GetAuraEffectsByType(SPELL_AURA_TRANSFORM);
@@ -11077,12 +11090,12 @@ void Unit::RestoreDisplayId(bool ignorePositiveAurasPreventingMounting /*= false
             if (!ignorePositiveAurasPreventingMounting || !IsDisallowedMountForm(0, GetShapeshiftForm(), modelId))
                 SetDisplayId(modelId);
             else
-                SetDisplayId(GetNativeDisplayId());
+                SetDisplayId(baseDisplayId);
             return;
         }
     }
     // no auras found - set modelid to default
-    SetDisplayId(GetNativeDisplayId());
+    SetDisplayId(baseDisplayId);
 }
 
 void Unit::ClearAllReactives()
