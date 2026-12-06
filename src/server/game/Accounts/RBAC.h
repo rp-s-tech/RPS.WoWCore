@@ -897,6 +897,16 @@ enum RBACPermissions
     RBAC_PERM_COMMAND_WORLDSETTINGS                         = 3067,
     RBAC_PERM_COMMAND_COLLECTION                            = 3068,
     RBAC_PERM_COMMAND_COLLECTION_MANAGE                     = 3069,
+    RBAC_PERM_COMMAND_RPS_CAMERA                            = 3070,
+    RBAC_PERM_COMMAND_RPS_ACTIONCAM                         = 3071,
+    RBAC_PERM_COMMAND_RPS_GROUP_TARGETCAM                   = 3072,
+    RBAC_PERM_COMMAND_RPS_GROUP_SELFCAM                     = 3073,
+    RBAC_PERM_COMMAND_RPS_GROUP_STREAMCAM                   = 3074,
+    RBAC_PERM_COMMAND_RPS_GROUP_STOPCAM                     = 3075,
+    RBAC_PERM_COMMAND_RPS_PAURA                             = 3076,
+    RBAC_PERM_COMMAND_RPS_TAURA                             = 3077,
+    RBAC_PERM_COMMAND_RPS_PEMOTE                            = 3078,
+    RBAC_PERM_RPS_GROUP_CAMERA_OVERRIDE                     = 3079,
 
     RBAC_PERM_MAX
 };

@@ -12,6 +12,16 @@
 
 #include <fmt/format.h>
 
+#ifdef ELUNA
+#include "ElunaTemplate.h"
+#include "LuaEngine.h"
+#include "World.h"
+extern "C"
+{
+#include "lua.h"
+}
+#endif
+
 namespace RoleplayCore::NobleNext
 {
     using namespace Trinity::ChatCommands;
@@ -29,10 +39,27 @@ namespace RoleplayCore::NobleNext
                 { "status", HandleNnStatus, rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
             };
 
+#ifdef ELUNA
+            static ChatCommandTable groupTable =
+            {
+                { "targetcam", HandleTargetCam, rbac::RBAC_PERM_COMMAND_RPS_GROUP_TARGETCAM, Console::No },
+                { "selfcam",   HandleSelfCam,   rbac::RBAC_PERM_COMMAND_RPS_GROUP_SELFCAM,   Console::No },
+                { "streamcam", HandleStreamCam, rbac::RBAC_PERM_COMMAND_RPS_GROUP_STREAMCAM, Console::No },
+                { "stopcam",   HandleStopCam,   rbac::RBAC_PERM_COMMAND_RPS_GROUP_STOPCAM,   Console::No },
+            };
+#endif
             static ChatCommandTable rpsTable =
             {
                 { "help",   HandleNnHelp,   rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
                 { "status", HandleNnStatus, rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
+#ifdef ELUNA
+                { "camera",    HandleCamera,    rbac::RBAC_PERM_COMMAND_RPS_CAMERA,    Console::No },
+                { "actioncam", HandleActionCam, rbac::RBAC_PERM_COMMAND_RPS_ACTIONCAM, Console::No },
+                { "paura",     HandlePlayerAura, rbac::RBAC_PERM_COMMAND_RPS_PAURA,    Console::No },
+                { "taura",     HandleTargetAura, rbac::RBAC_PERM_COMMAND_RPS_TAURA,    Console::No },
+                { "pemote",    HandleEmote,     rbac::RBAC_PERM_COMMAND_RPS_PEMOTE,    Console::No },
+                { "group", groupTable },
+#endif
             };
 
             static ChatCommandTable commandTable =
@@ -44,6 +71,57 @@ namespace RoleplayCore::NobleNext
             };
             return commandTable;
         }
+
+#ifdef ELUNA
+        // Called only from RBAC command leaves. Do not send these commands through ON_COMMAND:
+        // the generic Eluna hook also sees commands hidden by native permissions.
+        static bool DispatchLuaCommand(ChatHandler* handler, char const* module, std::string_view command, Tail args)
+        {
+            Player* player = handler->GetPlayer();
+            Eluna* eluna = sWorld->GetEluna();
+            if (player && eluna)
+            {
+                lua_getglobal(eluna->L, "NobleNext");
+                bool found = true;
+                for (char const* field : { module, "OnCoreCommand" })
+                {
+                    if (!lua_istable(eluna->L, -1))
+                    {
+                        found = false;
+                        break;
+                    }
+
+                    lua_getfield(eluna->L, -1, field);
+                    lua_remove(eluna->L, -2);
+                }
+
+                if (found && lua_isfunction(eluna->L, -1))
+                {
+                    eluna->Push(player);
+                    eluna->Push(fmt::format("{} {}", command, static_cast<std::string_view>(args)));
+                    eluna->Push(handler->HasPermission(rbac::RBAC_PERM_RPS_GROUP_CAMERA_OVERRIDE));
+                    if (eluna->ExecuteCall(3, 0))
+                        return true;
+                }
+                else
+                    lua_pop(eluna->L, 1);
+            }
+
+            handler->SendSysMessage("Команда NobleNext сейчас недоступна.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        static bool HandleCamera(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "Camera", "rps camera", args); }
+        static bool HandleActionCam(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "ActionCam", "rps actioncam", args); }
+        static bool HandleTargetCam(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "Camera", "rps group targetcam", args); }
+        static bool HandleSelfCam(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "Camera", "rps group selfcam", args); }
+        static bool HandleStreamCam(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "Camera", "rps group streamcam", args); }
+        static bool HandleStopCam(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "Camera", "rps group stopcam", args); }
+        static bool HandlePlayerAura(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps paura", args); }
+        static bool HandleTargetAura(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps taura", args); }
+        static bool HandleEmote(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps pemote", args); }
+#endif
 
         static bool HandleNnStatus(ChatHandler* handler)
         {
