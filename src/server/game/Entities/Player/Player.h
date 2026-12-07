@@ -2552,6 +2552,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void SetPermanentScale(float scale);
         void SetPermanentMorph(uint32 displayId);
         uint8 GetActiveAppearanceSlot() const { return _activeAppearanceSlot; }
+        void RestoreSavedAppearanceSlot(bool enabled);
         void SetAppearanceSlot(uint8 slot, Optional<uint32> morph, Optional<float> scale, Optional<uint32> visualKit);
         void ToggleAppearanceSlot(uint8 slot);
         void ClearAppearanceSlot(uint8 slot);

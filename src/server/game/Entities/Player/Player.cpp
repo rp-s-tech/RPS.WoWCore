@@ -25385,7 +25385,24 @@ float Player::GetNativeObjectScale() const
 
 uint32 Player::GetAppearanceMorph() const
 {
-    return _activeAppearanceSlot ? _appearanceSlots[_activeAppearanceSlot - 1].Morph : _permanentMorph;
+    if (_activeAppearanceSlot)
+        if (uint32 morph = _appearanceSlots[_activeAppearanceSlot - 1].Morph)
+            return morph;
+    return _permanentMorph;
+}
+
+void Player::RestoreSavedAppearanceSlot(bool enabled)
+{
+    // The aura is loaded before Lua loads the slot settings. Record the choice now;
+    // SetAppearanceSlot will apply the appearance after the settings are available.
+    for (uint32 spellId : RpsAppearance::SpellIds)
+        if (HasAura(spellId, GetGUID()))
+        {
+            if (enabled && !_activeAppearanceSlot)
+                _activeAppearanceSlot = RpsAppearance::SlotForSpell(spellId);
+            else
+                RemoveOwnedAura(spellId, GetGUID());
+        }
 }
 
 void Player::SetAppearanceSlot(uint8 slot, Optional<uint32> morph, Optional<float> scale, Optional<uint32> visualKit)
@@ -25399,11 +25416,11 @@ void Player::SetAppearanceSlot(uint8 slot, Optional<uint32> morph, Optional<floa
     appearance.Scale = scale.value_or(appearance.Scale);
     appearance.VisualKit = visualKit.value_or(appearance.VisualKit);
 
-    if (_activeAppearanceSlot == slot && changed)
+    if (_activeAppearanceSlot == slot)
     {
-        if (!appearance.Morph)
+        if (morph && !appearance.Morph)
             ClearAppearanceSlot(slot);
-        else if (!HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+        else if (changed && !HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
             RestoreDisplayId(IsMounted());
     }
 }

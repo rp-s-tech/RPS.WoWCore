@@ -78,7 +78,9 @@ namespace RoleplayCore::NobleNext
 
         void OnLogin(Player* player, bool /*firstLogin*/) override
         {
-            if (!sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE))
+            bool enabled = sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE);
+            player->RestoreSavedAppearanceSlot(enabled);
+            if (!enabled)
                 return;
 
             for (uint32 spellId : RpsAppearance::SpellIds)

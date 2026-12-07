@@ -25,9 +25,9 @@ namespace RpsAppearance
 
     constexpr uint8 SelectSlot(uint8 active, uint8 requested, uint32 morph)
     {
-        if (!morph)
-            return active;
-        return active == requested ? 0 : requested;
+        if (active == requested)
+            return 0;
+        return morph ? requested : active;
     }
 }
 

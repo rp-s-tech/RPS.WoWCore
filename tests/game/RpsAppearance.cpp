@@ -9,6 +9,8 @@ TEST_CASE("RP appearance slots toggle independently of the permanent appearance"
     CHECK(RpsAppearance::SelectSlot(1, 2, 200) == 2);
     CHECK(RpsAppearance::SelectSlot(2, 3, 300) == 3);
     CHECK(RpsAppearance::SelectSlot(3, 3, 300) == 0);
+    // A saved choice can be turned off before its slot settings arrive from Lua.
+    CHECK(RpsAppearance::SelectSlot(3, 3, 0) == 0);
 }
 
 TEST_CASE("RP appearance spell and aura IDs resolve to the same slot", "[rps-appearance]")
