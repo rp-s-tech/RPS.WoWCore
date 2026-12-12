@@ -1445,6 +1445,13 @@ struct GameObjectTemplate
 
     void InitializeQueryData();
     WorldPacket BuildQueryData(LocaleConstant loc) const;
+
+    GameObjectTemplate();
+    GameObjectTemplate(GameObjectTemplate const& other) = delete;
+    GameObjectTemplate(GameObjectTemplate&& other) noexcept;
+    GameObjectTemplate& operator=(GameObjectTemplate const& other) = delete;
+    GameObjectTemplate& operator=(GameObjectTemplate&& other) noexcept;
+    ~GameObjectTemplate();
 };
 
 // From `gameobject_template_addon`, `gameobject_overrides`
@@ -1490,7 +1497,7 @@ struct GameObjectData : public SpawnData
     GOState goState = GO_STATE_ACTIVE;
     uint32 artKit = 0;
 	float size = 0.0f;
-    float visibility = 170.0f;
+    float visibility = 150.0f;
 };
 
 enum class GameObjectActions : uint32

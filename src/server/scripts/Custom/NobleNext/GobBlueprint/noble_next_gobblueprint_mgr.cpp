@@ -71,9 +71,8 @@ namespace
         stmt->setUInt8(index++, 255);        // animprogress
         stmt->setUInt8(index++, uint8(GO_STATE_READY));
         stmt->setString(index++, std::string()); // ScriptName
-        stmt->setNull(index++);              // StringId
-        stmt->setFloat(index++, -1.0f);      // size = template default
-        stmt->setFloat(index++, 0.0f);       // visibility
+        stmt->setNull(index);                // StringId
+        // Blueprint spawns use the default size and visibility without an extra-data row.
         trans->Append(stmt);
     }
 

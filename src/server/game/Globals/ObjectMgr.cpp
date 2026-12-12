@@ -81,7 +81,6 @@
 #include "VMapManager.h"
 #include "Vehicle.h"
 #include "World.h"
-#include "advstd.h"
 #include <G3D/g3dmath.h>
 #include <sstream>
 #include <Config.h>
@@ -245,6 +244,21 @@ ObjectMgr* ObjectMgr::instance()
 
 ObjectMgr::~ObjectMgr()
 {
+}
+
+GossipMenuItemsAddon const* ObjectMgr::GetGossipMenuItemAddon(uint32 menuId, uint32 orderIndex)
+{
+    Trinity::IteratorPair<GossipMenuItemsAddonContainer::iterator> bounds = Trinity::Containers::MapEqualRange(_gossipMenuItemsAddonStore, menuId);
+
+    auto itr = std::ranges::find(bounds, orderIndex, [](std::pair<uint32 const, GossipMenuItemsAddon> const& itemPair)
+    {
+        return itemPair.second.OrderIndex;
+    });
+
+    if (itr == bounds.end())
+        return nullptr;
+
+    return &itr->second;
 }
 
 void ObjectMgr::AddLocaleString(std::string_view value, LocaleConstant localeConstant, std::vector<std::string>& data)
@@ -705,14 +719,14 @@ void ObjectMgr::LoadCreatureSummonedData()
         {
             TC_LOG_ERROR("sql.sql", "Table `creature_summoned_data` references non-existing display id {} in GroundMountDisplayID for creature {}, set to 0",
                 *summonedData.GroundMountDisplayID, creatureId);
-            summonedData.CreatureIDVisibleToSummoner.reset();
+            summonedData.GroundMountDisplayID.reset();
         }
 
         if (summonedData.FlyingMountDisplayID && !sCreatureDisplayInfoStore.LookupEntry(*summonedData.FlyingMountDisplayID))
         {
             TC_LOG_ERROR("sql.sql", "Table `creature_summoned_data` references non-existing display id {} in FlyingMountDisplayID for creature {}, set to 0",
                 *summonedData.FlyingMountDisplayID, creatureId);
-            summonedData.GroundMountDisplayID.reset();
+            summonedData.FlyingMountDisplayID.reset();
         }
 
         if (Optional<std::string_view> despawnOnQuestsRemoved = fields[4].GetStringViewOrNull())
@@ -1527,7 +1541,7 @@ void ObjectMgr::LoadEquipmentTemplates()
                 continue;
             }
 
-            if (!advstd::ranges::contains(InventoryTypesEquipable, dbcItem->InventoryType))
+            if (!std::ranges::contains(InventoryTypesEquipable, dbcItem->InventoryType))
             {
                 TC_LOG_ERROR("sql.sql", "Item (ID={}) in creature_equip_template.ItemID{} for CreatureID = {} and ID = {} is not equipable in a hand, forced to 0.",
                     equipmentInfo.Items[i].ItemId, i + 1, entry, id);
@@ -2135,10 +2149,11 @@ void ObjectMgr::LoadCreatures()
     //   11               12            13            14                 15          16           17                18                   19                    20
         "currentwaypoint, curHealthPct, MovementType, spawnDifficulties, eventEntry, poolSpawnId, creature.npcflag, creature.unit_flags, creature.unit_flags2, creature.unit_flags3, "
     //   21                      22                23                   24                       25                   26                    27
-        "creature.phaseUseFlags, creature.phaseid, creature.phasegroup, creature.terrainSwapMap, creature.ScriptName, creature.StringId, creature.size  "
+        "creature.phaseUseFlags, creature.phaseid, creature.phasegroup, creature.terrainSwapMap, creature.ScriptName, creature.StringId, COALESCE(creature_extra_data.size, -1)  "
         "FROM creature "
         "LEFT OUTER JOIN game_event_creature ON creature.guid = game_event_creature.guid "
-        "LEFT OUTER JOIN pool_members ON pool_members.type = 0 AND creature.guid = pool_members.spawnId");
+        "LEFT OUTER JOIN pool_members ON pool_members.type = 0 AND creature.guid = pool_members.spawnId "
+        "LEFT OUTER JOIN creature_extra_data ON creature.guid = creature_extra_data.guid");
 
     if (!result)
     {
@@ -2503,9 +2518,10 @@ void ObjectMgr::LoadGameObjects()
     //   7          8          9          10         11             12            13     14                 15          16
         "rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state, spawnDifficulties, eventEntry, poolSpawnId, "
     //   17             18       19          20              21          22         23      24
-        "phaseUseFlags, phaseid, phasegroup, terrainSwapMap, ScriptName, StringId, size, visibility  "
+        "phaseUseFlags, phaseid, phasegroup, terrainSwapMap, ScriptName, StringId, COALESCE(gameobject_extra_data.size, -1), COALESCE(gameobject_extra_data.visibility, 150)  "
         "FROM gameobject LEFT OUTER JOIN game_event_gameobject ON gameobject.guid = game_event_gameobject.guid "
-        "LEFT OUTER JOIN pool_members ON pool_members.type = 1 AND gameobject.guid = pool_members.spawnId");
+        "LEFT OUTER JOIN pool_members ON pool_members.type = 1 AND gameobject.guid = pool_members.spawnId "
+        "LEFT OUTER JOIN gameobject_extra_data ON gameobject.guid = gameobject_extra_data.guid");
 
     if (!result)
     {
@@ -4460,7 +4476,7 @@ void ObjectMgr::LoadPlayerInfo()
                 }
 
                 if (auto const& playerInfo = Trinity::Containers::MapGetValuePtr(_playerInfo, { Races(current_race), Classes(current_class) }))
-                    playerInfo->action.push_back(PlayerCreateInfoAction(fields[2].GetUInt16(), fields[3].GetUInt32(), fields[4].GetUInt16()));
+                    playerInfo->action.push_back(PlayerCreateInfoAction(fields[2].GetUInt16(), fields[3].GetUInt64(), fields[4].GetUInt16()));
 
                 ++count;
             }
@@ -4678,6 +4694,14 @@ void ObjectMgr::GetPlayerLevelInfo(uint32 race, uint32 class_, uint8 level, Play
         BuildPlayerLevelInfo(race, class_, level, info);
 }
 
+std::span<uint32 const> ObjectMgr::GetGameObjectQuestItemList(uint32 id) const
+{
+    if (std::vector<uint32> const* items = Trinity::Containers::MapGetValuePtr(_gameObjectQuestItemStore, id))
+        return *items;
+
+    return {};
+}
+
 void ObjectMgr::BuildPlayerLevelInfo(uint8 race, uint8 _class, uint8 level, PlayerLevelInfo* info) const
 {
     // base data (last known level)
@@ -4746,21 +4770,24 @@ void ObjectMgr::BuildPlayerLevelInfo(uint8 race, uint8 _class, uint8 level, Play
     }
 }
 
-std::vector<uint32> const* ObjectMgr::GetCreatureQuestItemList(uint32 creatureEntry, Difficulty difficulty) const
+std::span<uint32 const> ObjectMgr::GetCreatureQuestItemList(uint32 creatureEntry, Difficulty difficulty) const
 {
     if (std::vector<uint32> const* items = Trinity::Containers::MapGetValuePtr(_creatureQuestItemStore, { creatureEntry, difficulty }))
-        return items;
+        return *items;
 
     // If there is no data for the difficulty, try to get data for the fallback difficulty
     if (DifficultyEntry const* difficultyEntry = sDifficultyStore.LookupEntry(difficulty))
         return GetCreatureQuestItemList(creatureEntry, Difficulty(difficultyEntry->FallbackDifficultyID));
 
-    return nullptr;
+    return {};
 }
 
-std::vector<int32> const* ObjectMgr::GetCreatureQuestCurrencyList(uint32 creatureId) const
+std::span<int32 const> ObjectMgr::GetCreatureQuestCurrencyList(uint32 creatureId) const
 {
-    return Trinity::Containers::MapGetValuePtr(_creatureQuestCurrenciesStore, creatureId);
+    if (std::vector<int32> const* currencies = Trinity::Containers::MapGetValuePtr(_creatureQuestCurrenciesStore, creatureId))
+        return *currencies;
+
+    return {};
 }
 
 void ObjectMgr::LoadQuests()
@@ -10015,7 +10042,9 @@ void ObjectMgr::LoadVendors()
 
     std::set<uint32> skip_vendors;
 
-    QueryResult result = WorldDatabase.Query("SELECT entry, item, maxcount, incrtime, ExtendedCost, OverrideGoldCost, type, BonusListIDs, PlayerConditionID, IgnoreFiltering FROM npc_vendor ORDER BY entry, slot ASC");
+    QueryResult result = WorldDatabase.Query("SELECT npc_vendor.entry, npc_vendor.item, npc_vendor.maxcount, npc_vendor.incrtime, npc_vendor.ExtendedCost, COALESCE(npc_vendor_extra_data.OverrideGoldCost, -1), npc_vendor.type, npc_vendor.BonusListIDs, npc_vendor.PlayerConditionID, npc_vendor.IgnoreFiltering FROM npc_vendor "
+        "LEFT JOIN npc_vendor_extra_data ON npc_vendor_extra_data.entry = npc_vendor.entry AND npc_vendor_extra_data.item = npc_vendor.item AND npc_vendor_extra_data.ExtendedCost = npc_vendor.ExtendedCost AND npc_vendor_extra_data.type = npc_vendor.type "
+        "ORDER BY npc_vendor.entry, npc_vendor.slot ASC");
     if (!result)
     {
         TC_LOG_ERROR("server.loading", ">>  Loaded 0 Vendors. DB table `npc_vendor` is empty!");
@@ -10277,6 +10306,58 @@ void ObjectMgr::LoadGossipMenuAddon()
     TC_LOG_INFO("server.loading", ">> Loaded {} gossip_menu_addon IDs in {} ms", uint32(_gossipMenuAddonStore.size()), GetMSTimeDiffToNow(oldMSTime));
 }
 
+void ObjectMgr::LoadGossipMenuItemsAddon()
+{
+    uint32 oldMSTime = getMSTime();
+
+    _gossipMenuItemsAddonStore.clear();
+
+    QueryResult result = WorldDatabase.Query(
+        //      0       1         2
+        "SELECT MenuID, OptionID, DefaultAction "
+        "FROM gossip_menu_option_addon ORDER BY MenuID, OptionID");
+
+    if (!result)
+    {
+        TC_LOG_INFO("server.loading", ">> Loaded 0 gossip_menu_option_addon entries. DB table `gossip_menu_option_addon` is empty!");
+        return;
+    }
+
+    do
+    {
+        Field* fields = result->Fetch();
+
+        GossipMenuItemsAddon gMenuItemAddon;
+
+        gMenuItemAddon.MenuID           = fields[0].GetUInt32();
+        gMenuItemAddon.OrderIndex       = fields[1].GetUInt32();
+        gMenuItemAddon.DefaultAction    = GossipOptionDefaultAction(fields[1].GetUInt8());
+
+        Trinity::IteratorPair<GossipMenuItemsContainer::iterator> bounds = Trinity::Containers::MapEqualRange(_gossipMenuItemsStore,  gMenuItemAddon.MenuID);
+        auto itr = std::ranges::find(bounds, gMenuItemAddon.OrderIndex, [](std::pair<uint32 const, GossipMenuItems> const& itemPair)
+        {
+            return itemPair.second.OrderIndex;
+        });
+
+        if (itr == bounds.end())
+        {
+            TC_LOG_ERROR("sql.sql", "Table `gossip_menu_option_addon` for menu {}, id {} contains no parent entry in table `gossip_menu_option`, ignoring.", gMenuItemAddon.MenuID, gMenuItemAddon.OrderIndex);
+            continue;
+        }
+
+        if (gMenuItemAddon.DefaultAction > GossipOptionDefaultAction::GossipBeginsPetBattle)
+        {
+            TC_LOG_ERROR("sql.sql", "Table `gossip_menu_option_addon` for menu {}, id {} has an undefined DefaultAction ({}), ignoring.", gMenuItemAddon.MenuID, gMenuItemAddon.OrderIndex, gMenuItemAddon.DefaultAction);
+            continue;
+        }
+
+        _gossipMenuItemsAddonStore.insert(GossipMenuItemsAddonContainer::value_type(gMenuItemAddon.MenuID, gMenuItemAddon));
+
+    } while (result->NextRow());
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} gossip_menu_option_addon entries in {} ms", _gossipMenuItemsAddonStore.size(), GetMSTimeDiffToNow(oldMSTime));
+}
+
 Trainer::Trainer const* ObjectMgr::GetTrainer(uint32 trainerId) const
 {
     return Trinity::Containers::MapGetValuePtr(_trainers, trainerId);
@@ -10323,6 +10404,14 @@ bool ObjectMgr::RemoveVendorItem(uint32 entry, uint32 item, uint8 type, bool per
     if (persist)
     {
         WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_NPC_VENDOR);
+
+        stmt->setUInt32(0, entry);
+        stmt->setUInt32(1, item);
+        stmt->setUInt8(2, type);
+
+        WorldDatabase.Execute(stmt);
+
+        stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_NPC_VENDOR_EXTRA_DATA);
 
         stmt->setUInt32(0, entry);
         stmt->setUInt32(1, item);
@@ -11446,7 +11535,7 @@ void ObjectMgr::LoadCreatureStaticFlagsOverride()
         // DIFFICULTY_NONE is always a valid fallback
         if (difficultyId != DIFFICULTY_NONE)
         {
-            if (!advstd::ranges::contains(creatureData->spawnDifficulties, difficultyId))
+            if (!std::ranges::contains(creatureData->spawnDifficulties, difficultyId))
             {
                 TC_LOG_ERROR("sql.sql", "Table `creature_static_flags_override` has data for a creature that is not available for the specified DifficultyId (SpawnId: {}, DifficultyId: {}), skipped", spawnId, difficultyId);
                 continue;
@@ -12205,7 +12294,7 @@ SpawnTrackingTemplateData const* ObjectMgr::GetSpawnTrackingData(uint32 spawnTra
 bool ObjectMgr::IsQuestObjectiveForSpawnTracking(uint32 spawnTrackingId, uint32 questObjectiveId) const
 {
     if (std::vector<QuestObjective const*> const* questObjectiveList = Trinity::Containers::MapGetValuePtr(_spawnTrackingQuestObjectiveStore, spawnTrackingId))
-        return advstd::ranges::contains(*questObjectiveList, questObjectiveId, &QuestObjective::ID);
+        return std::ranges::contains(*questObjectiveList, questObjectiveId, &QuestObjective::ID);
 
     return false;
 }

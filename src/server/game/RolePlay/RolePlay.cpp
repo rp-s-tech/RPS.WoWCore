@@ -32,6 +32,7 @@
 #include "WorldSession.h"
 #include <CharacterCache.h>
 #include "ObjectAccessor.h"
+#include <algorithm>
 #include <cctype>
 #include <sstream>
 
@@ -859,7 +860,7 @@ int32 Roleplay::GetPlayerVisibleSlotDisplayId(Player const* player, EquipmentSlo
 
 bool Roleplay::IsNpcHandItem(InventoryType inventoryType)
 {
-    return advstd::ranges::contains(InventoryTypesEquipable, inventoryType);
+    return std::ranges::contains(InventoryTypesEquipable, inventoryType);
 }
 
 bool Roleplay::PopulateEquipmentItemFromPlayer(Player const* player, EquipmentSlots visibleSlot, EquipmentItem& item) const

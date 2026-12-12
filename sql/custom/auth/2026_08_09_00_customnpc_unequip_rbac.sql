@@ -1,7 +1,6 @@
 -- Custom NPC unequip RBAC (2113–2116).
 -- Equip (2108–2111) was granted to GM role 193, unequip leaf perms were missing →
 -- `.cnpc unequip *` invisible / silent-fail while equip worked.
--- Also mirrored in sql/RoleplayCore/1. auth db.sql for fresh installs.
 
 INSERT IGNORE INTO `rbac_permissions` (`id`, `name`) VALUES
 (2113, 'Command: .customnpc unequip armor'),

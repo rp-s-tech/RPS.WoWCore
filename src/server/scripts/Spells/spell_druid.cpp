@@ -27,6 +27,7 @@
 #include "CellImpl.h"
 #include "Containers.h"
 #include "DB2Stores.h"
+#include "G3DPosition.hpp"
 #include "GridNotifiersImpl.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
@@ -134,6 +135,8 @@ enum DruidSpells
     SPELL_DRUID_NATURES_GRACE_TALENT           = 450347,
     SPELL_DRUID_NEW_MOON                       = 274281,
     SPELL_DRUID_NEW_MOON_OVERRIDE              = 274295,
+    SPELL_DRUID_ORBITAL_STRIKE_AREATRIGGER     = 390381,
+    SPELL_DRUID_ORBITAL_STRIKE_DAMAGE          = 361237,
     SPELL_DRUID_POWER_OF_THE_ARCHDRUID         = 392302,
     SPELL_DRUID_PROWL                          = 5215,
     SPELL_DRUID_PULVERIZE                      = 80313,
@@ -152,6 +155,7 @@ enum DruidSpells
     SPELL_DRUID_SPRING_BLOSSOMS                = 207385,
     SPELL_DRUID_SPRING_BLOSSOMS_HEAL           = 207386,
     SPELL_DRUID_STAR_BURST                     = 356474,
+    SPELL_DRUID_STELLAR_FLARE                  = 202347,
     SPELL_DRUID_SUNFIRE_DAMAGE                 = 164815,
     SPELL_DRUID_SURVIVAL_INSTINCTS             = 50322,
     SPELL_DRUID_TRAVEL_FORM                    = 783,
@@ -170,17 +174,6 @@ enum DruidSpells
     SPELL_DRUID_YSERAS_GIFT_HEAL_PARTY         = 145110,
     SPELL_DRUID_YSERAS_GIFT_HEAL_SELF          = 145109,
 
-    SPELL_DRUID_SOLAR_EMPOWEREMENT             = 211089,
-    SPELL_DRUID_LUNAR_EMPOWEREMENT             = 211091,
-    SPELL_DRUID_BLESSING_OF_ELUNE_10           = 202737,
-    SPELL_DRUID_SWIPE_CAT                      = 106785,
-    SPELL_DRUID_FURY_OF_ELUNE_DAMAGE           = 211545,
-    SPELL_DRUID_SHRED                          = 5221,
-    SPELL_DRUID_RAKE                           = 1822,
-    SPELL_DRUID_RIP                            = 1079,
-    SPELL_DRUID_FEROCIOUS_BITE                 = 22568,
-    SPELL_DRUID_MOONFIRE_CAT                   = 155625,
-    SPELL_DRUID_FELINE_SWIFTNESS               = 131768,
 };
 
 // 774 - Rejuvenation
@@ -1894,6 +1887,104 @@ class spell_dru_omen_of_clarity_restoration : public AuraScript
     }
 };
 
+// 383410 - Celestial Alignment
+// 390414 - Incarnation: Chosen of Elune
+class spell_dru_orbital_strike : public SpellScript
+{
+public:
+    struct Data
+    {
+        Position Dest;
+    };
+
+private:
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_DRUID_ORBITAL_STRIKE_AREATRIGGER, SPELL_DRUID_ORBITAL_STRIKE_DAMAGE });
+    }
+
+    void HandleDamage(SpellEffIndex /*effIndex*/) const
+    {
+        GetCaster()->CastSpell(GetCaster(), SPELL_DRUID_ORBITAL_STRIKE_AREATRIGGER, CastSpellExtraArgsInit{
+            .TriggerFlags = TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR,
+            .TriggeringSpell = GetSpell(),
+            .CustomArg = Data{ .Dest = static_cast<Position>(*GetHitDest()) }
+        });
+    }
+
+    void Register() override
+    {
+        OnEffectHit += SpellEffectFn(spell_dru_orbital_strike::HandleDamage, EFFECT_FIRST_FOUND, SPELL_EFFECT_DUMMY);
+    }
+};
+
+// 390381 - Celestial Alignment
+struct at_dru_orbital_strike : AreaTriggerAI
+{
+    using AreaTriggerAI::AreaTriggerAI;
+
+    void OnCreate(Spell const* creatingSpell) override
+    {
+        if (!creatingSpell)
+            return;
+
+        spell_dru_orbital_strike::Data const* data = std::any_cast<spell_dru_orbital_strike::Data>(&creatingSpell->m_customArg);
+        if (!data)
+            return;
+
+        std::array<G3D::Vector3, 2> path =
+        {
+            PositionToVector3(*at),
+            PositionToVector3(data->Dest)
+        };
+        at->InitSplines(path);
+
+        _scheduler.Schedule(0ms, [this](TaskContext& context)
+        {
+            if (Unit* caster = at->GetCaster())
+                caster->CastSpell(at->GetPosition(), SPELL_DRUID_ORBITAL_STRIKE_DAMAGE, CastSpellExtraArgsInit{
+                    .TriggerFlags = TRIGGERED_IGNORE_GCD | TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR
+                });
+
+            context.Repeat(133ms); // areatrigger travels with speed 45, cast spell every 6 yards
+        });
+    }
+
+    void OnDestinationReached() override
+    {
+        at->Remove();
+    }
+
+    void OnUpdate(uint32 diff) override
+    {
+        _scheduler.Update(diff);
+    }
+
+private:
+    TaskScheduler _scheduler;
+};
+
+// 361237 - Orbital Strike
+class spell_dru_orbital_strike_damage : public SpellScript
+{
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_DRUID_STELLAR_FLARE });
+    }
+
+    void HandleStellarFlare(SpellEffIndex /*effIndex*/) const
+    {
+        GetCaster()->CastSpell(GetHitUnit(), SPELL_DRUID_STELLAR_FLARE, CastSpellExtraArgs()
+            .SetTriggeringSpell(GetSpell())
+            .SetTriggerFlags(TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR | TRIGGERED_IGNORE_CAST_TIME | TRIGGERED_IGNORE_GCD));
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_dru_orbital_strike_damage::HandleStellarFlare, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
+    }
+};
+
 // 392303 - Power of the Archdruid
 class spell_dru_power_of_the_archdruid : public AuraScript
 {
@@ -2410,7 +2501,7 @@ class spell_dru_swift_flight_passive : public AuraScript
 
     void Register() override
     {
-        DoEffectCalcAmount += AuraEffectCalcAmountFn(spell_dru_swift_flight_passive::CalculateAmount, EFFECT_1, SPELL_AURA_MOD_INCREASE_VEHICLE_FLIGHT_SPEED);
+        DoEffectCalcAmount += AuraEffectCalcAmountFn(spell_dru_swift_flight_passive::CalculateAmount, EFFECT_1, SPELL_AURA_MOD_INCREASE_FLIGHT_SPEED);
     }
 };
 
@@ -3185,274 +3276,6 @@ class spell_dru_yseras_gift_group_heal : public SpellScript
     }
 };
 
-// 190984 - Solar Wrath | 194153 - Lunar Strike
-class spell_dru_blessing_of_elune : public SpellScript
-{
-    void HandleOnHit()
-    {
-        Unit* caster = GetCaster();
-
-        if (!caster)
-            return;
-
-        uint32 power = GetHitDamage();
-
-        if (Aura* aura = caster->GetAura(SPELL_DRUID_BLESSING_OF_ELUNE_10))
-            if (AuraEffect* aurEff = aura->GetEffect(EFFECT_0))
-                power += CalculatePct(power, aurEff->GetAmount());
-
-        SetHitDamage(power);
-    }
-
-    void Register()
-    {
-        OnHit += SpellHitFn(spell_dru_blessing_of_elune::HandleOnHit);
-    }
-};
-
-// 194153 Lunar Strike
-class spell_dru_lunar_strike : public SpellScript
-{
-    enum Spells
-    {
-        SPELL_DRUID_LUNAR_STRIKE = 194153,
-        SPELL_DRUID_WARRIOR_OF_ELUNE = 202425,
-        SPELL_DRUID_NATURES_BALANCE = 202430,
-    };
-
-    bool Validate(SpellInfo const* /*spellInfo*/) override
-    {
-        return ValidateSpellInfo({ SPELL_DRUID_MOONFIRE_DAMAGE, SPELL_DRUID_WARRIOR_OF_ELUNE, SPELL_DRUID_LUNAR_STRIKE, SPELL_DRUID_NATURES_BALANCE });
-    }
-
-    void HandleHitTarget(SpellEffIndex /*effIndex*/)
-    {
-        Unit* explTarget = GetExplTargetUnit();
-        Unit* currentTarget = GetHitUnit();
-
-        if (!explTarget || !currentTarget)
-            return;
-
-        if (currentTarget != explTarget)
-            SetHitDamage(GetHitDamage() * GetSpellInfo()->GetEffect(EFFECT_2).BasePoints / 100);
-
-        if (GetCaster()->HasAura(SPELL_DRUID_NATURES_BALANCE))
-            if (Aura* moonfireDOT = currentTarget->GetAura(SPELL_DRUID_MOONFIRE_DAMAGE, GetCaster()->GetGUID()))
-            {
-                int32 duration = moonfireDOT->GetDuration();
-                int32 newDuration = duration + 6 * IN_MILLISECONDS;
-
-                if (newDuration > moonfireDOT->GetMaxDuration())
-                    moonfireDOT->SetMaxDuration(newDuration);
-
-                moonfireDOT->SetDuration(newDuration);
-            }
-
-        if (GetCaster() && roll_chance(20) && GetCaster()->HasAura(SPELL_DRUID_ECLIPSE_LUNAR_AURA))
-            GetCaster()->CastSpell(nullptr, SPELL_DRUID_SOLAR_EMPOWEREMENT, true);
-    }
-
-    void HandleHit(SpellEffIndex /*effIndex*/)
-    {
-        if (Aura* WarriorOfElune = GetCaster()->GetAura(SPELL_DRUID_WARRIOR_OF_ELUNE))
-        {
-            int32 amount = WarriorOfElune->GetEffect(EFFECT_0)->GetAmount();
-            WarriorOfElune->GetEffect(EFFECT_0)->SetAmount(amount - 1);
-            if (amount == -102)
-                GetCaster()->RemoveAurasDueToSpell(SPELL_DRUID_WARRIOR_OF_ELUNE);
-        }
-    }
-
-    void Register() override
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_dru_lunar_strike::HandleHitTarget, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
-        OnEffectHit += SpellEffectFn(spell_dru_lunar_strike::HandleHit, EFFECT_1, SPELL_EFFECT_ENERGIZE);
-    }
-};
-
-// 190984 Solar Wrath
-class spell_dru_solar_wrath : public SpellScript
-{
-    enum Spells
-    {
-        SPELL_DRUID_SOLAR_WRATH = 190984,
-        SPELL_DRUID_NATURES_BALANCE = 202430,
-        SPELL_DRUID_SUNFIRE_DOT = 164815,
-    };
-
-    bool Validate(SpellInfo const* /*spellInfo*/) override
-    {
-        return ValidateSpellInfo({ SPELL_DRUID_SUNFIRE_DOT, SPELL_DRUID_SOLAR_WRATH, SPELL_DRUID_NATURES_BALANCE });
-    }
-
-    void HandleHitTarget(SpellEffIndex /*effIndex*/)
-    {
-        if (Unit* target = GetHitUnit())
-            if (GetCaster()->HasAura(SPELL_DRUID_NATURES_BALANCE))
-                if (Aura* sunfireDOT = target->GetAura(SPELL_DRUID_SUNFIRE_DOT, GetCaster()->GetGUID()))
-                {
-                    int32 duration = sunfireDOT->GetDuration();
-                    int32 newDuration = duration + 4 * IN_MILLISECONDS;
-
-                    if (newDuration > sunfireDOT->GetMaxDuration())
-                        sunfireDOT->SetMaxDuration(newDuration);
-
-                    sunfireDOT->SetDuration(newDuration);
-                }
-        if (GetCaster() && roll_chance(20) && GetCaster()->HasAura(SPELL_DRUID_ECLIPSE_SOLAR_AURA))
-            GetCaster()->CastSpell(nullptr, SPELL_DRUID_LUNAR_EMPOWEREMENT, true);
-    }
-
-    void Register() override
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_dru_solar_wrath::HandleHitTarget, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
-    }
-};
-
-// Swipe - 106785
-class spell_dru_swipe : public SpellScript
-{
-    void HandleOnHit(SpellEffIndex /*effIndex*/)
-    {
-        Unit* caster = GetCaster();
-        Unit* target = GetHitUnit();
-        if (!caster || !target)
-            return;
-
-        int32 damage = GetHitDamage();
-        int32 casterLevel = caster->GetLevelForTarget(caster);
-
-        // This prevent awarding multiple Combo Points when multiple targets hit with Swipe AoE
-        if (m_awardComboPoint)
-            // Awards the caster 1 Combo Point (get value from the spell data)
-            caster->ModifyPower(POWER_COMBO_POINTS, sSpellMgr->GetSpellInfo(SPELL_DRUID_SWIPE_CAT, DIFFICULTY_NONE)->GetEffect(EFFECT_0).BasePoints);
-
-        // If caster is level >= 44 and the target is bleeding, deals 20% increased damage (get value from the spell data)
-        if ((casterLevel >= 44) && target->HasAuraState(AURA_STATE_BLEED))
-            AddPct(damage, sSpellMgr->GetSpellInfo(SPELL_DRUID_SWIPE_CAT, DIFFICULTY_NONE)->GetEffect(EFFECT_1).BasePoints);
-
-        SetHitDamage(damage);
-
-        m_awardComboPoint = false;
-    }
-
-    void Register() override
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_dru_swipe::HandleOnHit, EFFECT_1, SPELL_EFFECT_DUMMY);
-    }
-
-private:
-    bool m_awardComboPoint = true;
-};
-
-// 202770 - Fury of Elune WIP
-// AreatriggerAI - 6887
-struct at_dru_fury_of_elune : public AreaTriggerAI
-{
-    at_dru_fury_of_elune(AreaTrigger* areatrigger) : AreaTriggerAI(areatrigger)
-    {
-        areatrigger->SetPeriodicProcTimer(400);
-    }
-
-    void OnPeriodicProc() override
-    {
-        if (Unit* caster = at->GetCaster())
-        {
-            for (ObjectGuid guid : at->GetInsideUnits())
-            {
-                if (Unit* target = ObjectAccessor::GetUnit(*caster, guid))
-                {
-                    at->Relocate(target->GetPosition());
-                    at->SetDestination(*target, 200);
-                    caster->CastSpell(target->GetPosition(), SPELL_DRUID_FURY_OF_ELUNE_DAMAGE, true);
-                }
-            }
-        }
-    }
-};
-
-// Brutal Slash - 202028
-class spell_dru_brutal_slash : public SpellScript
-{
-    void HandleOnHit()
-    {
-        Unit* caster = GetCaster();
-        Unit* target = GetHitUnit();
-        if (!caster || !target)
-            return;
-
-        // This prevent awarding multiple Combo Points when multiple targets hit with Brutal Slash AoE
-        if (m_awardComboPoint)
-            // Awards the caster 1 Combo Point (get value from the spell data)
-            caster->ModifyPower(POWER_COMBO_POINTS, sSpellMgr->GetSpellInfo(SPELL_DRUID_SWIPE_CAT, DIFFICULTY_NONE)->GetEffect(EFFECT_0).BasePoints);
-
-        m_awardComboPoint = false;
-    }
-
-    void Register() override
-    {
-        OnHit += SpellHitFn(spell_dru_brutal_slash::HandleOnHit);
-    }
-
-private:
-    bool m_awardComboPoint = true;
-};
-
-// 202157 - Feral Affinity
-class aura_dru_feral_affinity : public AuraScript
-{
-    const std::vector<uint32> LearnedSpells =
-    {
-        SPELL_DRUID_FELINE_SWIFTNESS,
-        SPELL_DRUID_SHRED,
-        SPELL_DRUID_RAKE,
-        SPELL_DRUID_RIP,
-        SPELL_DRUID_FEROCIOUS_BITE,
-        SPELL_DRUID_SWIPE_CAT
-    };
-
-    void AfterApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
-    {
-        if (Player* target = GetTarget()->ToPlayer())
-            for (uint32 spellId : LearnedSpells)
-                target->LearnSpell(spellId, false);
-    }
-
-    void AfterRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
-    {
-        if (Player* target = GetTarget()->ToPlayer())
-            for (uint32 spellId : LearnedSpells)
-                target->RemoveSpell(spellId);
-    }
-
-    void Register() override
-    {
-        AfterEffectApply += AuraEffectApplyFn(aura_dru_feral_affinity::AfterApply, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
-        AfterEffectRemove += AuraEffectRemoveFn(aura_dru_feral_affinity::AfterRemove, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
-    }
-};
-
-// 159286 Primal Fury
-// @Version : 7.1.0.22908
-class spell_dru_primal_fury : public AuraScript
-{
-
-    bool CheckProc(ProcEventInfo& eventInfo)
-    {
-        bool _spellCanProc = (eventInfo.GetSpellInfo()->Id == SPELL_DRUID_SHRED || eventInfo.GetSpellInfo()->Id == SPELL_DRUID_RAKE || eventInfo.GetSpellInfo()->Id == SPELL_DRUID_SWIPE_CAT || eventInfo.GetSpellInfo()->Id == SPELL_DRUID_MOONFIRE_CAT);
-
-        if ((eventInfo.GetHitMask() & PROC_HIT_CRITICAL) && _spellCanProc)
-            return true;
-
-        return false;
-    }
-
-    void Register() override
-    {
-        DoCheckProc += AuraCheckProcFn(spell_dru_primal_fury::CheckProc);
-    }
-};
-
 void AddSC_druid_spell_scripts()
 {
     RegisterSpellScript(spell_dru_abundance);
@@ -3512,6 +3335,9 @@ void AddSC_druid_spell_scripts()
     RegisterSpellScriptWithArgs(spell_dru_new_moon, "spell_dru_new_moon", Optional<DruidSpells>(SPELL_DRUID_NEW_MOON_OVERRIDE), Optional<DruidSpells>());
     RegisterSpellScript(spell_dru_omen_of_clarity);
     RegisterSpellScript(spell_dru_omen_of_clarity_restoration);
+    RegisterSpellScript(spell_dru_orbital_strike);
+    RegisterAreaTriggerAI(at_dru_orbital_strike);
+    RegisterSpellScript(spell_dru_orbital_strike_damage);
     RegisterSpellScript(spell_dru_power_of_the_archdruid);
     RegisterSpellScript(spell_dru_prowl);
     RegisterSpellScript(spell_dru_pulverize);
@@ -3551,13 +3377,4 @@ void AddSC_druid_spell_scripts()
     RegisterSpellScript(spell_dru_yseras_gift);
     RegisterSpellScript(spell_dru_yseras_gift_group_heal);
 
-    //new
-    RegisterSpellScript(spell_dru_blessing_of_elune);
-    RegisterSpellScript(spell_dru_lunar_strike);
-    RegisterSpellScript(spell_dru_solar_wrath);
-    RegisterSpellScript(spell_dru_swipe);
-    RegisterAreaTriggerAI(at_dru_fury_of_elune);
-    RegisterSpellScript(spell_dru_brutal_slash);
-    RegisterSpellScript(aura_dru_feral_affinity);
-    RegisterSpellScript(spell_dru_primal_fury);
 }

@@ -70,6 +70,11 @@
 #include <G3D/Quat.h>
 #include <sstream>
 
+GameObjectTemplate::GameObjectTemplate() = default;
+GameObjectTemplate::GameObjectTemplate(GameObjectTemplate&& other) noexcept = default;
+GameObjectTemplate& GameObjectTemplate::operator=(GameObjectTemplate&& other) noexcept = default;
+GameObjectTemplate::~GameObjectTemplate() = default;
+
 void GameObjectTemplate::InitializeQueryData()
 {
     QueryData = std::make_unique<WorldPacket[]>(TOTAL_LOCALES);
@@ -110,9 +115,7 @@ WorldPacket GameObjectTemplate::BuildQueryData(LocaleConstant loc) const
 
     stats.Size = size;
 
-    if (std::vector<uint32> const* items = sObjectMgr->GetGameObjectQuestItemList(entry))
-        for (int32 item : *items)
-            stats.QuestItems.push_back(item);
+    stats.QuestItems = sObjectMgr->GetGameObjectQuestItemList(entry);
 
     memcpy(stats.Data.data(), raw.data, MAX_GAMEOBJECT_DATA * sizeof(int32));
     stats.ContentTuningId = ContentTuningId;
@@ -2065,8 +2068,13 @@ void GameObject::SaveToDB(uint32 mapid, std::vector<Difficulty> const& spawnDiff
         stmt->setString(index++, stringId);
     else
         stmt->setNull(index++);
-    stmt->setFloat(index++, data.size);
-    stmt->setFloat(index++, GetVisibilityRange());
+
+    trans->Append(stmt);
+
+    stmt = WorldDatabase.GetPreparedStatement(WORLD_REP_GAMEOBJECT_EXTRA_DATA);
+    stmt->setUInt64(0, m_spawnId);
+    stmt->setFloat(1, data.size);
+    stmt->setFloat(2, GetVisibilityRange());
     trans->Append(stmt);
 
     WorldDatabase.CommitTransaction(trans);
@@ -2175,6 +2183,10 @@ bool GameObject::LoadFromDB(ObjectGuid::LowType spawnId, Map* map, bool addToMap
 
     // ... and the database
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_GAMEOBJECT);
+    stmt->setUInt64(0, spawnId);
+    trans->Append(stmt);
+
+    stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_GAMEOBJECT_EXTRA_DATA);
     stmt->setUInt64(0, spawnId);
     trans->Append(stmt);
 
@@ -3819,7 +3831,7 @@ std::string GameObject::GetNameForLocaleIdx(LocaleConstant locale) const
 
 bool GameObject::HasLabel(int32 gameobjectLabel) const
 {
-    return advstd::ranges::contains(GetLabels(), gameobjectLabel);
+    return std::ranges::contains(GetLabels(), gameobjectLabel);
 }
 
 std::span<int32 const> GameObject::GetLabels() const

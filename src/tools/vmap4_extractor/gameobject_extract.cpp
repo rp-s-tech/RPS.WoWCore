@@ -29,7 +29,6 @@
 #include <CascLib.h>
 #include <algorithm>
 #include <cstdio>
-#include "advstd.h"
 
 ExtractedModelData const* ExtractSingleModel(std::string& fname)
 {

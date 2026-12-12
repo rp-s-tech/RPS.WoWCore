@@ -75,6 +75,7 @@ enum ShamanSpells
     SPELL_SHAMAN_ELEMENTAL_BLAST_OVERLOAD       = 120588,
     SPELL_SHAMAN_ELEMENTAL_MASTERY              = 16166,
     SPELL_SHAMAN_ELEMENTAL_WEAPONS_BUFF         = 408390,
+    SPELL_SHAMAN_ENCASING_GOLD                  = 1258862,
     SPELL_SHAMAN_ENERGY_SURGE                   = 40465,
     SPELL_SHAMAN_ENHANCED_ELEMENTS              = 77223,
     SPELL_SHAMAN_FERAL_LUNGE                    = 196884,
@@ -94,8 +95,9 @@ enum ShamanSpells
     SPELL_SHAMAN_GHOST_WOLF                     = 2645,
     SPELL_SHAMAN_HAILSTORM_BUFF                 = 334196,
     SPELL_SHAMAN_HAILSTORM_TALENT               = 334195,
-    SPELL_SHAMAN_HEALING_RAIN_VISUAL            = 147490,
     SPELL_SHAMAN_HEALING_RAIN                   = 73920,
+    SPELL_SHAMAN_HEALING_RAIN_ACTIVE_AURA       = 1307888,
+    SPELL_SHAMAN_HEALING_RAIN_AT                = 1298679,
     SPELL_SHAMAN_HEALING_RAIN_HEAL              = 73921,
     SPELL_SHAMAN_ICE_STRIKE_OVERRIDE_AURA       = 466469,
     SPELL_SHAMAN_ICE_STRIKE_PROC                = 466467,
@@ -172,19 +174,7 @@ enum ShamanSpells
     SPELL_SHAMAN_WIND_RUSH                      = 192082,
     SPELL_SHAMAN_WINDSTRIKE_DAMAGE_MAIN_HAND    = 115357,
     SPELL_SHAMAN_WINDSTRIKE_DAMAGE_OFF_HAND     = 115360,
-
-    SPELL_SHAMAN_PRIMAL_ELEMENTALIST            = 117013,
-    SPELL_SHAMAN_FIRE_ELEMENTAL_SUMMON          = 198067,
-    SPELL_SHAMAN_FIRE_ELEMENTAL_SUMMON_TRIGGERED = 188592,
-    SPELL_SHAMAN_PRIMAL_ELEMENTALIST_FIRE_ELEMENTAL = 118291,
-    SPELL_SHAMAN_EARTH_ELEMENTAL_SUMMON         = 198103,
-    SPELL_SHAMAN_EARTH_ELEMENTAL_SUMMON_TRIGGERED = 188616,
-    SPELL_SHAMAN_PRIMAL_ELEMENTALIST_EARTH_ELEMENTAL_SUMMON = 118323,
-    SPELL_SHAMAN_STORM_ELEMENTAL_SUMMON         = 192249,
-    SPELL_SHAMAN_STORM_ELEMENTAL_SUMMON_TRIGGERED = 157299,
-    SPELL_SHAMAN_PRIMAL_ELEMENTALIST_STORM_ELEMENTAL_SUMMON = 157319,
-    SPELL_SHAMAN_FERAL_SPIRIT_SUMMON            = 228562,
-    SPELL_SHAMAN_FERAL_SPIRIT_ENERGIZE_DUMMY    = 333957,
+    SPELL_SHAMAN_WINDVEIL                       = 355634
 };
 
 enum ShamanSpellLabels
@@ -630,35 +620,6 @@ class spell_sha_deluge : public SpellScript
     void Register() override
     {
         CalcHealing += SpellCalcHealingFn(spell_sha_deluge::CalculateHealingBonus);
-    }
-};
-
-namespace HealingRain
-{
-Position GetHealingRainPosition(Aura const* healingRain);
-}
-
-// 200075 - Deluge (attached to 73920 - Healing Rain)
-class spell_sha_deluge_healing_rain : public AuraScript
-{
-    bool Validate(SpellInfo const* /*spellInfo*/) override
-    {
-        return ValidateSpellInfo({ SPELL_SHAMAN_DELUGE_TALENT, SPELL_SHAMAN_DELUGE_AURA });
-    }
-
-    bool Load() override
-    {
-        return GetUnitOwner()->HasAura(SPELL_SHAMAN_DELUGE_TALENT);
-    }
-
-    void HandleEffectPeriodic(AuraEffect const* /*aurEff*/) const
-    {
-        GetCaster()->CastSpell(HealingRain::GetHealingRainPosition(GetAura()), SPELL_SHAMAN_DELUGE_AURA, TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR);
-    }
-
-    void Register() override
-    {
-        OnEffectPeriodic += AuraEffectPeriodicFn(spell_sha_deluge_healing_rain::HandleEffectPeriodic, EFFECT_1, SPELL_AURA_PERIODIC_DUMMY);
     }
 };
 
@@ -1168,6 +1129,25 @@ class spell_sha_elemental_weapons : public AuraScript
     }
 };
 
+// 462762 - Encasing Cold
+class spell_sha_encasing_cold : public AuraScript
+{
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_SHAMAN_ENCASING_GOLD });
+    }
+
+    static void HandleProc(AuraScript const&, ProcEventInfo const& eventInfo)
+    {
+        eventInfo.GetActor()->CastSpell(eventInfo.GetActionTarget(), SPELL_SHAMAN_ENCASING_GOLD, TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR);
+    }
+
+    void Register() override
+    {
+        OnProc += AuraProcFn(spell_sha_encasing_cold::HandleProc);
+    }
+};
+
 // 196884 - Feral Lunge
 class spell_sha_feral_lunge : public SpellScript
 {
@@ -1364,75 +1344,50 @@ class spell_sha_hailstorm : public AuraScript
 };
 
 // 73920 - Healing Rain (Aura)
-class spell_sha_healing_rain_aura : public AuraScript
+class spell_sha_healing_rain : public AuraScript
 {
-public:
-    void SetVisualDummy(TempSummon const* summon)
+    bool Validate(SpellInfo const* /*spellInfo*/) override
     {
-        _visualDummy = summon->GetGUID();
-        _dest = summon->GetPosition();
+        return ValidateSpellInfo({ SPELL_SHAMAN_HEALING_RAIN_HEAL, SPELL_SHAMAN_HEALING_RAIN_AT });
     }
 
-    Position GetPosition() const { return _dest; }
-
-private:
-    void HandleEffectPeriodic(AuraEffect const* aurEff) const
+    void HandleEffectPeriodic(AuraEffect const* /*aurEff*/) const
     {
-        GetTarget()->CastSpell(_dest, SPELL_SHAMAN_HEALING_RAIN_HEAL, CastSpellExtraArgsInit{
-            .TriggerFlags = TRIGGERED_FULL_MASK,
-            .TriggeringAura = aurEff
+        if (AreaTrigger* at = GetTarget()->GetAreaTrigger(SPELL_SHAMAN_HEALING_RAIN_AT))
+            GetTarget()->CastSpell(at->GetPosition(), SPELL_SHAMAN_HEALING_RAIN_HEAL, TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR);
+    }
+
+    void Register() override
+    {
+        OnEffectPeriodic += AuraEffectPeriodicFn(spell_sha_healing_rain::HandleEffectPeriodic, EFFECT_2, SPELL_AURA_PERIODIC_DUMMY);
+    }
+};
+
+// 1298679 - Healing Rain
+class spell_sha_healing_rain_areatrigger : public SpellScript
+{
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_SHAMAN_HEALING_RAIN_ACTIVE_AURA });
+    }
+
+    void HandleHit(SpellEffIndex /*effIndex*/) const
+    {
+        Unit* caster = GetCaster();
+        caster->CastSpell(caster, SPELL_SHAMAN_HEALING_RAIN_ACTIVE_AURA, CastSpellExtraArgsInit{
+            .TriggerFlags = TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR,
+            .TriggeringSpell = GetSpell(),
+            .SpellValueOverrides = { { SPELLVALUE_DURATION, GetSpellInfo()->CalcDuration(GetCaster()) } }
+        });
+        caster->CastSpell(*GetHitDest(), SPELL_SHAMAN_HEALING_RAIN_HEAL, CastSpellExtraArgsInit{
+            .TriggerFlags = TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR,
+            .TriggeringSpell = GetSpell()
         });
     }
 
-    void HandleEffecRemoved(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/) const
-    {
-        if (Creature* summon = ObjectAccessor::GetCreature(*GetTarget(), _visualDummy))
-            summon->DespawnOrUnsummon();
-    }
-
     void Register() override
     {
-        OnEffectRemove += AuraEffectRemoveFn(spell_sha_healing_rain_aura::HandleEffecRemoved, EFFECT_1, SPELL_AURA_PERIODIC_DUMMY, AURA_EFFECT_HANDLE_REAL);
-        OnEffectPeriodic += AuraEffectPeriodicFn(spell_sha_healing_rain_aura::HandleEffectPeriodic, EFFECT_1, SPELL_AURA_PERIODIC_DUMMY);
-    }
-
-    ObjectGuid _visualDummy;
-    Position _dest;
-};
-
-Position HealingRain::GetHealingRainPosition(Aura const* healingRain)
-{
-    if (spell_sha_healing_rain_aura const* script = healingRain->GetScript<spell_sha_healing_rain_aura>())
-        return script->GetPosition();
-
-    return healingRain->GetUnitOwner()->GetPosition();
-}
-
-// 73920 - Healing Rain
-class spell_sha_healing_rain : public SpellScript
-{
-    void InitializeVisualStalker() const
-    {
-        if (Aura* aura = GetHitAura())
-        {
-            if (WorldLocation const* dest = GetExplTargetDest())
-            {
-                Milliseconds duration = Milliseconds(GetSpellInfo()->CalcDuration(GetOriginalCaster()));
-                TempSummon* summon = GetCaster()->GetMap()->SummonCreature(NPC_HEALING_RAIN_INVISIBLE_STALKER, *dest, nullptr, duration, GetOriginalCaster());
-                if (!summon)
-                    return;
-
-                summon->CastSpell(summon, SPELL_SHAMAN_HEALING_RAIN_VISUAL, CastSpellExtraArgsInit{ .TriggerFlags = TRIGGERED_FULL_MASK });
-
-                if (spell_sha_healing_rain_aura* script = aura->GetScript<spell_sha_healing_rain_aura>())
-                    script->SetVisualDummy(summon);
-            }
-        }
-    }
-
-    void Register() override
-    {
-        AfterHit += SpellHitFn(spell_sha_healing_rain::InitializeVisualStalker);
+        OnEffectLaunch += SpellEffectFn(spell_sha_healing_rain_areatrigger::HandleHit, EFFECT_0, SPELL_EFFECT_CREATE_AREATRIGGER);
     }
 };
 
@@ -3444,6 +3399,25 @@ class spell_sha_windfury_weapon_proc : public AuraScript
     }
 };
 
+// 355630 - Windveil
+class spell_sha_windveil : public AuraScript
+{
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_SHAMAN_WINDVEIL });
+    }
+
+    static void HandleProc(AuraScript const&, ProcEventInfo const& eventInfo)
+    {
+        eventInfo.GetActor()->CastSpell(eventInfo.GetActor(), SPELL_SHAMAN_WINDVEIL, TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR);
+    }
+
+    void Register() override
+    {
+        OnProc += AuraProcFn(spell_sha_windveil::HandleProc);
+    }
+};
+
 // 462767 - Arctic Snowstorm
 // 36797 - AreatriggerId
 struct areatrigger_sha_arctic_snowstorm : AreaTriggerAI
@@ -3508,143 +3482,6 @@ private:
     int32 _refreshTimer = REFRESH_TIME;
 };
 
-// Summon Fire, Earth & Storm Elemental  - Called By 198067 Fire Elemental, 198103 Earth Elemental, 192249 Storm Elemental
-class spell_sha_generic_summon_elemental : public SpellScript
-{
-
-    bool Validate(SpellInfo const* /*spellInfo*/) override
-    {
-        return ValidateSpellInfo
-        ({
-            SPELL_SHAMAN_PRIMAL_ELEMENTALIST,
-            SPELL_SHAMAN_FIRE_ELEMENTAL_SUMMON,
-            SPELL_SHAMAN_FIRE_ELEMENTAL_SUMMON_TRIGGERED,
-            SPELL_SHAMAN_PRIMAL_ELEMENTALIST_FIRE_ELEMENTAL,
-            SPELL_SHAMAN_EARTH_ELEMENTAL_SUMMON,
-            SPELL_SHAMAN_EARTH_ELEMENTAL_SUMMON_TRIGGERED,
-            SPELL_SHAMAN_PRIMAL_ELEMENTALIST_EARTH_ELEMENTAL_SUMMON,
-            SPELL_SHAMAN_STORM_ELEMENTAL_SUMMON,
-            SPELL_SHAMAN_STORM_ELEMENTAL_SUMMON_TRIGGERED,
-            SPELL_SHAMAN_PRIMAL_ELEMENTALIST_STORM_ELEMENTAL_SUMMON,
-            });
-    }
-    void HandleSummon(SpellEffIndex /*p_EffIndex*/)
-    {
-        uint32 triggerSpell;
-
-        if (Unit* caster = GetCaster())
-        {
-            switch (GetSpellInfo()->Id)
-            {
-            case SPELL_SHAMAN_FIRE_ELEMENTAL_SUMMON:
-                triggerSpell = (caster->HasAura(SPELL_SHAMAN_PRIMAL_ELEMENTALIST)) ? SPELL_SHAMAN_PRIMAL_ELEMENTALIST_FIRE_ELEMENTAL : SPELL_SHAMAN_FIRE_ELEMENTAL_SUMMON_TRIGGERED;
-                break;
-            case SPELL_SHAMAN_EARTH_ELEMENTAL_SUMMON:
-                triggerSpell = (caster->HasAura(SPELL_SHAMAN_PRIMAL_ELEMENTALIST)) ? SPELL_SHAMAN_PRIMAL_ELEMENTALIST_EARTH_ELEMENTAL_SUMMON : SPELL_SHAMAN_EARTH_ELEMENTAL_SUMMON_TRIGGERED;
-                break;
-            case SPELL_SHAMAN_STORM_ELEMENTAL_SUMMON:
-                triggerSpell = (caster->HasAura(SPELL_SHAMAN_PRIMAL_ELEMENTALIST)) ? SPELL_SHAMAN_PRIMAL_ELEMENTALIST_STORM_ELEMENTAL_SUMMON : SPELL_SHAMAN_STORM_ELEMENTAL_SUMMON_TRIGGERED;
-                break;
-            default:
-                triggerSpell = 0;
-                break;
-            }
-
-            if (triggerSpell)
-                caster->CastSpell(caster, triggerSpell, true);
-        }
-    }
-
-    void Register()
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_sha_generic_summon_elemental::HandleSummon, EFFECT_0, SPELL_EFFECT_DUMMY);
-    }
-
-};
-
-// 198103 - Earth Elemental
-class spell_sha_earth_elemental : public SpellScript
-{
-    void HandleSummon(SpellEffIndex /*effIndex*/)
-    {
-        if (Unit* caster = GetCaster())
-            caster->CastSpell(caster, SPELL_SHAMAN_EARTH_ELEMENTAL_SUMMON_TRIGGERED, true);
-    }
-
-    void Register() override
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_sha_earth_elemental::HandleSummon, EFFECT_0, SPELL_EFFECT_DUMMY);
-    }
-};
-
-// 198067 - Fire Elemental
-class spell_sha_fire_elemental : public SpellScript
-{
-    void HandleSummon(SpellEffIndex /*effIndex*/)
-    {
-        if (Unit* caster = GetCaster())
-            caster->CastSpell(caster, SPELL_SHAMAN_FIRE_ELEMENTAL_SUMMON_TRIGGERED, true);
-    }
-
-    void Register() override
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_sha_fire_elemental::HandleSummon, EFFECT_0, SPELL_EFFECT_DUMMY);
-    }
-};
-
-// 51533 - Feral Spirit
-class spell_sha_feral_spirit : public SpellScript
-{
-    void HandleDummy(SpellEffIndex /*effIndex*/)
-    {
-        Unit* caster = GetCaster();
-
-        caster->CastSpell(GetHitUnit(), SPELL_SHAMAN_FERAL_SPIRIT_SUMMON, true);
-    }
-
-    void Register() override
-    {
-        OnEffectHitTarget += SpellEffectFn(spell_sha_feral_spirit::HandleDummy, EFFECT_0, SPELL_EFFECT_DUMMY);
-    }
-};
-
-// 29264 - Spirit Wolf
-struct npc_feral_spirit : public ScriptedAI
-{
-    npc_feral_spirit(Creature* p_Creature) : ScriptedAI(p_Creature) {}
-
-    void Reset() override
-    {
-        me->SetReactState(REACT_AGGRESSIVE);
-    }
-
-    void IsSummonedBy(WorldObject* summoner) override
-    {
-        if (Unit* owner = summoner->ToUnit())
-        {
-            Unit* target = owner->GetVictim();
-
-            if (!target)
-                target = owner->ToPlayer()->GetSelectedUnit();
-
-            if (target && me->IsValidAttackTarget(target))
-            {
-                me->GetThreatManager().AddThreat(target, 9999999.f);
-                AttackStart(target);
-            }
-        }
-    }
-
-    void DamageDealt(Unit* /*victim*/, uint32& /*damage*/, DamageEffectType /*damageType*/) override
-    {
-        if (TempSummon* tempSum = me->ToTempSummon())
-            if (Unit* owner = tempSum->GetOwner())
-                if (owner->HasAura(SPELL_SHAMAN_FERAL_SPIRIT_ENERGIZE_DUMMY))
-                    if (owner->GetPower(POWER_MAELSTROM) <= 95)
-                        owner->ModifyPower(POWER_MAELSTROM, +5);
-    }
-};
-
 void AddSC_shaman_spell_scripts()
 {
     RegisterSpellScript(spell_sha_aftershock);
@@ -3662,7 +3499,6 @@ void AddSC_shaman_spell_scripts()
     RegisterSpellScript(spell_sha_crash_lightning);
     RegisterSpellScript(spell_sha_deeply_rooted_elements);
     RegisterSpellScript(spell_sha_deluge);
-    RegisterSpellScript(spell_sha_deluge_healing_rain);
     RegisterSpellScript(spell_sha_doom_winds);
     RegisterSpellScript(spell_sha_doom_winds_legendary);
     RegisterSpellScript(spell_sha_downpour);
@@ -3675,6 +3511,7 @@ void AddSC_shaman_spell_scripts()
     RegisterSpellScript(spell_sha_earthquake_tick);
     RegisterSpellScript(spell_sha_elemental_blast);
     RegisterSpellScript(spell_sha_elemental_weapons);
+    RegisterSpellScript(spell_sha_encasing_cold);
     RegisterSpellScript(spell_sha_feral_lunge);
     RegisterSpellScript(spell_sha_feral_lunge_damage);
     RegisterSpellScript(spell_sha_fire_nova);
@@ -3682,7 +3519,8 @@ void AddSC_shaman_spell_scripts()
     RegisterSpellScript(spell_sha_flametongue_weapon);
     RegisterSpellScript(spell_sha_flametongue_weapon_aura);
     RegisterSpellScript(spell_sha_hailstorm);
-    RegisterSpellAndAuraScriptPair(spell_sha_healing_rain, spell_sha_healing_rain_aura);
+    RegisterSpellScript(spell_sha_healing_rain);
+    RegisterSpellScript(spell_sha_healing_rain_areatrigger);
     RegisterSpellScript(spell_sha_healing_rain_target_limit);
     RegisterSpellScript(spell_sha_healing_stream_totem_heal);
     RegisterSpellScript(spell_sha_hot_hand);
@@ -3749,13 +3587,8 @@ void AddSC_shaman_spell_scripts()
     RegisterSpellScript(spell_sha_voltaic_blaze_talent);
     RegisterSpellScript(spell_sha_windfury_weapon);
     RegisterSpellScript(spell_sha_windfury_weapon_proc);
+    RegisterSpellScript(spell_sha_windveil);
     RegisterAreaTriggerAI(areatrigger_sha_arctic_snowstorm);
     RegisterAreaTriggerAI(areatrigger_sha_wind_rush_totem);
 
-    //New
-    RegisterSpellScript(spell_sha_generic_summon_elemental);
-    RegisterSpellScript(spell_sha_earth_elemental);
-    RegisterSpellScript(spell_sha_fire_elemental);
-    RegisterSpellScript(spell_sha_feral_spirit);
-    RegisterCreatureAI(npc_feral_spirit);
 }

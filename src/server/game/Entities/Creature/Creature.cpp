@@ -241,11 +241,8 @@ WorldPacket CreatureTemplate::BuildQueryData(LocaleConstant loc, Difficulty diff
     stats.TitleAlt = TitleAlt;
     stats.CursorName = IconName;
 
-    if (std::vector<uint32> const* items = sObjectMgr->GetCreatureQuestItemList(Entry, difficulty))
-        stats.QuestItems.assign(items->begin(), items->end());
-
-    if (std::vector<int32> const* currencies = sObjectMgr->GetCreatureQuestCurrencyList(Entry))
-        stats.QuestCurrencies.assign(currencies->begin(), currencies->end());
+    stats.QuestItems = sObjectMgr->GetCreatureQuestItemList(Entry, difficulty);
+    stats.QuestCurrencies = sObjectMgr->GetCreatureQuestCurrencyList(Entry);
 
     if (loc != LOCALE_enUS)
         if (CreatureLocale const* creatureLocale = sObjectMgr->GetCreatureLocale(Entry))
@@ -1827,7 +1824,11 @@ void Creature::SaveToDB(uint32 mapid, std::vector<Difficulty> const& spawnDiffic
     else
         stmt->setNull(index++);
 
-    stmt->setFloat(index++, data.size);
+    trans->Append(stmt);
+
+    stmt = WorldDatabase.GetPreparedStatement(WORLD_REP_CREATURE_EXTRA_DATA);
+    stmt->setUInt64(0, m_spawnId);
+    stmt->setFloat(1, data.size);
     trans->Append(stmt);
 
     WorldDatabase.CommitTransaction(trans);
@@ -2272,6 +2273,10 @@ bool Creature::hasInvolvedQuest(uint32 quest_id) const
 
     // ... and the database
     WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_CREATURE);
+    stmt->setUInt64(0, spawnId);
+    trans->Append(stmt);
+
+    stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_CREATURE_EXTRA_DATA);
     stmt->setUInt64(0, spawnId);
     trans->Append(stmt);
 
@@ -3763,7 +3768,7 @@ std::string Creature::GetNameForLocaleIdx(LocaleConstant locale) const
 
 bool Creature::HasLabel(int32 cretureLabel) const
 {
-    return advstd::ranges::contains(GetLabels(), cretureLabel);
+    return std::ranges::contains(GetLabels(), cretureLabel);
 }
 
 std::span<int32 const> Creature::GetLabels() const
