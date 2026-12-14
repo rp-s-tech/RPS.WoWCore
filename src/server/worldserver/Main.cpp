@@ -674,7 +674,8 @@ bool StartDB()
 
 void StopDB()
 {
-    //HotfixDatabase.Close();
+    RoleplayDatabase.Close();
+    HotfixDatabase.Close();
     WorldDatabase.Close();
     CharacterDatabase.Close();
     LoginDatabase.Close();
