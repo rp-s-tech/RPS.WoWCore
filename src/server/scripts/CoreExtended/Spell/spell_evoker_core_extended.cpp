@@ -594,6 +594,8 @@ class spell_evo_azure_sweep : public SpellScript
 };
 
 
+// Temporary: src/server/scripts/Spells already defines and registers these names.
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
 // 358385 - Landslide
 class spell_evo_landslide : public SpellScript
 {
@@ -639,6 +641,7 @@ class spell_evo_landslide : public SpellScript
         AfterCast += SpellCastFn(spell_evo_landslide::HandleCast);
     }
 };
+#endif
 
 
 // 357210 - Deep Breath (Hackfix) known issues: can cast other spells during the animation
@@ -701,7 +704,9 @@ void AddSC_evoker_spell_scripts_core_extended()
     RegisterSpellScript(spell_evo_eternity_surge);
 	RegisterSpellScript(spell_evo_eternity_surge_damage);
     RegisterSpellScript(spell_evo_azure_sweep);
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
     RegisterSpellScript(spell_evo_landslide);
+#endif
     RegisterSpellScript(spell_evo_deep_breath);
     RegisterSpellScript(spell_evo_risen_fury);
     RegisterSpellScript(spell_evo_rising_fury);

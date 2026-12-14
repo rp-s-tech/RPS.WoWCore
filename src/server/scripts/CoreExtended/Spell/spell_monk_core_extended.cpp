@@ -1162,6 +1162,8 @@ public:
 };
 
 
+// Temporary: src/server/scripts/Spells already defines and registers these names.
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
 // Soothing Mist - 115175
 class spell_monk_soothing_mist : public SpellScriptLoader
 {
@@ -1250,6 +1252,7 @@ public:
         return new spell_monk_soothing_mist_AuraScript();
     }
 };
+#endif
 
 
 // 116680 Thunder Focus Tea
@@ -2147,7 +2150,9 @@ void AddSC_monk_spell_scripts_core_extended()
     RegisterSpellScript(aura_monk_transcendence);
     RegisterSpellScript(spell_monk_transcendence_transfer);
     new spell_monk_vivify();
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
     new spell_monk_soothing_mist();
+#endif
     new spell_focused_thunder_talent_thunder_focus_tea();
     new spell_monk_zen_pulse();
     RegisterSpellScript(spell_monk_renewing_mist);

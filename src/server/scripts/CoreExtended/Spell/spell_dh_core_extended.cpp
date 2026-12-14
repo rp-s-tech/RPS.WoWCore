@@ -1783,6 +1783,8 @@ class spell_dh_chaos_cleave : public AuraScript
 };
 
 
+// Temporary: src/server/scripts/Spells already defines and registers these names.
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
 // 205411 - Desperate Instints
 class spell_dh_desperate_instincts : public AuraScript
 {
@@ -1809,6 +1811,7 @@ class spell_dh_desperate_instincts : public AuraScript
         OnEffectProc += AuraEffectProcFn(spell_dh_desperate_instincts::OnProc, EFFECT_0, SPELL_AURA_TRIGGER_SPELL_ON_HEALTH_PCT);
     }
 };
+#endif
 
 
 // 209795 - Fracture
@@ -2951,6 +2954,7 @@ class spell_dh_the_hunt_damage : public SpellScript
 };
 
 
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
 // 1239123 - Hungering Slash
 class spell_dh_hungering_slash : public SpellScript
 {
@@ -3010,6 +3014,7 @@ class spell_dh_hungering_slash : public SpellScript
         AfterCast += SpellCastFn(spell_dh_hungering_slash::HandleAfterCast);
     }
 };
+#endif
 
 
 // 1225827/1279200 - Eradicate damage
@@ -3117,6 +3122,7 @@ class spell_dh_voidfall_meteor_damage : public SpellScript
 
 
 
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
 // 1246556 - Spontaneous Immolation: 5% chance on damaging spell cast to trigger Soul Immolation
 class spell_dh_spontaneous_immolation : public AuraScript
 {
@@ -3145,8 +3151,10 @@ class spell_dh_spontaneous_immolation : public AuraScript
         OnEffectProc += AuraEffectProcFn(spell_dh_spontaneous_immolation::HandleProc, EFFECT_0, SPELL_AURA_DUMMY);
     }
 };
+#endif
 
 
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
 // 1241937 - Soul Immolation: periodic dummy spawns soul fragments + grants Fury each tick
 class spell_dh_soul_immolation : public AuraScript
 {
@@ -3172,6 +3180,7 @@ class spell_dh_soul_immolation : public AuraScript
         OnEffectPeriodic += AuraEffectPeriodicFn(spell_dh_soul_immolation::HandlePeriodic, EFFECT_0, SPELL_AURA_PERIODIC_DUMMY);
     }
 };
+#endif
 
 
 // 1266619 - First In, Last Out
@@ -3278,7 +3287,9 @@ void AddSC_demon_hunter_spell_scripts_core_extended()
     RegisterSpellScript(spell_dh_prepared);
     RegisterSpellScript(spell_dh_soul_fragment_heals);
     RegisterSpellScript(spell_dh_chaos_cleave);
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
     RegisterSpellScript(spell_dh_desperate_instincts);
+#endif
     new spell_dh_fracture();
     new spell_dh_frailty();
     new spell_dh_spirit_bomb();
@@ -3304,11 +3315,15 @@ void AddSC_demon_hunter_spell_scripts_core_extended()
     RegisterSpellScript(spell_dh_void_metamorphosis_buff);
     RegisterSpellScript(spell_dh_devour);
     RegisterSpellScript(spell_dh_eradicate_damage);
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
     RegisterSpellScript(spell_dh_hungering_slash);
+#endif
     RegisterSpellScript(spell_dh_the_hunt_damage);
     RegisterSpellScript(spell_dh_emptiness_buff);
+#ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
     RegisterSpellScript(spell_dh_soul_immolation);
     RegisterSpellScript(spell_dh_spontaneous_immolation);
+#endif
     RegisterSpellScript(spell_dh_voidfall_passive);
     RegisterSpellScript(spell_dh_doomsayer_buff);
     RegisterSpellScript(spell_dh_voidfall_meteor_damage);
