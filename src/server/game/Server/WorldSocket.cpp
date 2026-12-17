@@ -576,6 +576,7 @@ struct AccountInfo
         Minutes TimezoneOffset;
         bool IsRecruiter;
         AccountTypes Security;
+        std::string AccessComment;
         bool IsBanned;
     } Game;
 
@@ -584,13 +585,13 @@ struct AccountInfo
     explicit AccountInfo(PreparedResultSet const* result)
     {
         // SELECT a.id AS accountId, a.session_key_bnet, ba.last_ip, ba.locked, ba.lock_country, a.expansion, a.mutetime, a.client_build, a.locale, a.recruiter, a.os, a.timezone_offset, ba.id AS bnet_account_id, ba.email as bnet_account_email, aa.SecurityLevel,
-        // bab.unbandate > UNIX_TIMESTAMP() OR bab.unbandate = bab.bandate AS is_bnet_banned, ab.unbandate > UNIX_TIMESTAMP() OR ab.unbandate = ab.bandate AS is_banned, r.id AS recruitId
+        // bab.unbandate > UNIX_TIMESTAMP() OR bab.unbandate = bab.bandate AS is_bnet_banned, ab.unbandate > UNIX_TIMESTAMP() OR ab.unbandate = ab.bandate AS is_banned, r.id AS recruitId, aa.Comment AS access_comment
         // FROM account a LEFT JOIN account r ON a.id = r.recruiter LEFT JOIN battlenet_accounts ba ON a.battlenet_account = ba.id
         // LEFT JOIN account_access aa ON a.id = aa.AccountID AND aa.RealmID IN (-1, ?) LEFT JOIN battlenet_account_bans bab ON ba.id = bab.id LEFT JOIN account_banned ab ON a.id = ab.id AND ab.active = 1
         // WHERE a.username = ? AND LENGTH(a.session_key_bnet) = 64 ORDER BY aa.RealmID DESC LIMIT 1
 
         DEFINE_FIELD_ACCESSOR_CACHE_ANONYMOUS(PreparedResultSet, (account_id)(session_key_bnet)(last_ip)(locked)(lock_country)(expansion)(mutetime)(client_build)
-            (locale)(recruiter)(os)(timezone_offset)(bnet_account_id)(bnet_account_email)(SecurityLevel)(is_bnet_banned)(is_banned)(recruitId)) fields { *result };
+            (locale)(recruiter)(os)(timezone_offset)(bnet_account_id)(bnet_account_email)(SecurityLevel)(is_bnet_banned)(is_banned)(recruitId)(access_comment)) fields { *result };
 
         Game.Id = fields.account_id().GetUInt32();
         Game.KeyData = fields.session_key_bnet().GetBinary<64>();
@@ -606,6 +607,7 @@ struct AccountInfo
         Game.TimezoneOffset = Minutes(fields.timezone_offset().GetInt16());
         BattleNet.Id = fields.bnet_account_id().GetUInt32();
         BattleNet.Email = fields.bnet_account_email().GetStringView();
+        Game.AccessComment = fields.access_comment().GetStringView();
         Game.Security = AccountTypes(fields.SecurityLevel().GetUInt8());
         BattleNet.IsBanned = fields.is_bnet_banned().GetUInt32() != 0;
         Game.IsBanned = fields.is_banned().GetUInt32() != 0;
@@ -852,6 +854,7 @@ void WorldSocket::HandleAuthSessionCallback(WorldPackets::Auth::AuthSession cons
         std::move(account.BattleNet.Email), static_pointer_cast<WorldSocket>(shared_from_this()), account.Game.Security,
         account.Game.Expansion, mutetime, std::move(account.Game.OS), account.Game.TimezoneOffset, account.Game.Build, buildVariant,
         account.Game.Locale, account.Game.Recruiter, account.Game.IsRecruiter);
+    _worldSession->SetAccessComment(std::move(account.Game.AccessComment));
 
     QueueQuery(_worldSession->LoadPermissionsAsync().WithPreparedCallback([this](PreparedQueryResult result)
     {

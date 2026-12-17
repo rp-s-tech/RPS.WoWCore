@@ -26,6 +26,7 @@ EndScriptData */
 #include "AccountMgr.h"
 #include "Chat.h"
 #include "ChatCommand.h"
+#include "Config.h"
 #include "DatabaseEnv.h"
 #include "Language.h"
 #include "ObjectAccessor.h"
@@ -34,7 +35,66 @@ EndScriptData */
 #include "World.h"
 #include "WorldSession.h"
 
+#include <algorithm>
+#include <bitset>
+#include <charconv>
+
 using namespace Trinity::ChatCommands;
+
+namespace
+{
+    using StaffLevels = std::bitset<256>;
+
+    bool ParseStaffLevels(std::string_view input, StaffLevels& levels)
+    {
+        auto skipSpace = [&] { input.remove_prefix(std::min(input.size(), input.find_first_not_of(" \t"))); };
+        auto readLevel = [&](unsigned& value)
+        {
+            skipSpace();
+            if (input.empty())
+                return false;
+            auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
+            if (error != std::errc{} || value >= levels.size())
+                return false;
+            input.remove_prefix(end - input.data());
+            skipSpace();
+            return true;
+        };
+
+        do
+        {
+            unsigned low;
+            if (!readLevel(low))
+                return false;
+            unsigned high = low;
+            if (input.starts_with('-'))
+            {
+                input.remove_prefix(1);
+                if (!readLevel(high) || high < low)
+                    return false;
+            }
+            for (unsigned level = low; level <= high; ++level)
+                levels.set(level);
+            if (input.empty())
+                return true;
+            if (!input.starts_with(','))
+                return false;
+            input.remove_prefix(1);
+        } while (!input.empty());
+        return false;
+    }
+
+    std::string StaffRole(std::string role)
+    {
+        // Keep the public label on one line and disallow client chat markup.
+        for (char& ch : role)
+            if (static_cast<unsigned char>(ch) < 32 || ch == '|')
+                ch = ' ';
+        role.erase(0, role.find_first_not_of(' '));
+        role.erase(role.find_last_not_of(' ') + 1);
+        return role.empty() ? "Расширенный доступ" : role;
+    }
+}
 
 class gm_commandscript : public CommandScript
 {
@@ -118,42 +178,44 @@ public:
 
     static bool HandleGMListIngameCommand(ChatHandler* handler)
     {
-        bool first = true;
-        bool footer = false;
-
-        std::shared_lock<std::shared_mutex> lock(*HashMapHolder<Player>::GetLock());
-        for (auto&& [playerGuid, player] : ObjectAccessor::GetPlayers())
+        StaffLevels levels;
+        std::string const configured = sConfigMgr->GetStringDefault("GM.InGMList.Levels", "", true);
+        if (configured.empty())
         {
-            AccountTypes playerSec = player->GetSession()->GetSecurity();
-            if ((player->IsGameMaster() ||
-                (player->GetSession()->HasPermission(rbac::RBAC_PERM_COMMANDS_APPEAR_IN_GM_LIST) &&
-                    playerSec <= AccountTypes(sWorld->getIntConfig(CONFIG_GM_LEVEL_IN_GM_LIST)))) &&
-                (!handler->GetSession() || player->IsVisibleGloballyFor(handler->GetSession()->GetPlayer())))
-            {
-                if (first)
-                {
-                    first = false;
-                    footer = true;
-                    handler->SendSysMessage(LANG_GMS_ON_SRV);
-                    handler->SendSysMessage("========================");
-                }
-                std::string const& name = player->GetName();
-                uint8 size = uint8(name.size());
-                uint8 security = playerSec;
-                uint8 max = ((16 - size) / 2);
-                uint8 max2 = max;
-                if ((max + max2 + size) == 16)
-                    max2 = max - 1;
-                if (handler->GetSession())
-                    handler->PSendSysMessage("|    %s GMLevel %u", name.c_str(), security);
-                else
-                    handler->PSendSysMessage("|%*s%s%*s|   %u  |", max, " ", name.c_str(), max2, " ", security);
-            }
+            int32 const maximum = sWorld->getIntConfig(CONFIG_GM_LEVEL_IN_GM_LIST);
+            for (int32 level = 1; level <= maximum && level < SEC_CONSOLE; ++level)
+                levels.set(level);
         }
-        if (footer)
-            handler->SendSysMessage("========================");
-        if (first)
-            handler->SendSysMessage(LANG_GMS_NOT_LOGGED);
+        else if (!ParseStaffLevels(configured, levels))
+        {
+            handler->SendSysMessage("Ошибка настройки GM.InGMList.Levels.");
+            return true;
+        }
+
+        bool found = false;
+        std::shared_lock<std::shared_mutex> lock(*HashMapHolder<Player>::GetLock());
+        for (auto const& [playerGuid, player] : ObjectAccessor::GetPlayers())
+        {
+            WorldSession* session = player->GetSession();
+            if (!session || !player->IsInWorld() || !player->isGMVisible())
+                continue;
+
+            unsigned const level = session->GetSecurity();
+            if (level >= levels.size() || !levels[level] ||
+                (!player->IsGameMaster() && !session->HasPermission(rbac::RBAC_PERM_COMMANDS_APPEAR_IN_GM_LIST)) ||
+                (handler->GetSession() && !player->IsVisibleGloballyFor(handler->GetSession()->GetPlayer())))
+                continue;
+
+            if (!found)
+            {
+                handler->SendSysMessage("Команда в игре:");
+                handler->SendSysMessage("========================");
+                found = true;
+            }
+            handler->PSendSysMessage("- %s(%u) - %s - %s", player->GetName().c_str(), level,
+                StaffRole(session->GetAccessComment()).c_str(), player->isAcceptWhispers() ? "Готов(а) помочь!" : "Занят(а)");
+        }
+        handler->SendSysMessage(found ? "========================" : handler->GetTrinityString(LANG_GMS_NOT_LOGGED));
         return true;
     }
 

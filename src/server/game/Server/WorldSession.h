@@ -1188,6 +1188,8 @@ class TC_GAME_API WorldSession
         QueryCallback LoadPermissionsAsync();
         void InvalidateRBACData(); // Used to force LoadPermissions at next HasPermission check
 
+        std::string const& GetAccessComment() const { return _accessComment; }
+        void SetAccessComment(std::string comment) { _accessComment = std::move(comment); }
         AccountTypes GetSecurity() const { return _security; }
         uint32 GetAccountId() const { return _accountId; }
         ObjectGuid GetAccountGUID() const { return ObjectGuid::Create<HighGuid::WowAccount>(GetAccountId()); }
@@ -2406,6 +2408,7 @@ class TC_GAME_API WorldSession
      // std::string m_LAddress;                             // Last Attempted Remote Adress - we can not set attempted ip for a non-existing session!
 
         AccountTypes _security;
+        std::string _accessComment;
         uint32 _accountId;
         std::string _accountName;
         std::unique_ptr<Battlenet::Account> _battlenetAccount;

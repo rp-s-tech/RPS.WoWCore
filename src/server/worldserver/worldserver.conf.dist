@@ -2341,6 +2341,13 @@ GM.FreezeAuraDuration = 0
 
 GM.InGMList.Level = 3
 
+#    GM.InGMList.Levels
+#        Exact levels and inclusive ranges for .gm ingame, e.g. "1,3" or "2-3,5".
+#        Empty uses levels 1 through GM.InGMList.Level. Hidden staff are never listed.
+#        This filter grants no permissions. The current playable staff levels are 1-3.
+#        account_access.Comment is public in this list and refreshed on login.
+GM.InGMList.Levels = ""
+
 #
 #    GM.InWhoList.Level
 #        Description: Max GM level showed in who list (if visible).
