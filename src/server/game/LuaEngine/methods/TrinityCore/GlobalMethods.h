@@ -12,6 +12,7 @@
 #include "PhasingHandler.h"
 #include "RpsCombatMethods.h"
 #include "RpsConsumableMethods.h"
+#include "RpsReputationMethods.h"
 #include "World.h"
 #include <Containers.h>
 
@@ -3253,7 +3254,7 @@ namespace LuaGlobalFunctions
 
     int IsRpsMorphDisplay(Eluna* E)
     {
-        E->Push(sCreatureDisplayInfoStore.HasRecord(E->CHECKVAL<uint32>(1)));
+        E->Push(sCreatureDisplayInfoStoreRaw.HasRecord(E->CHECKVAL<uint32>(1)));
         return 1;
     }
 
@@ -3273,7 +3274,7 @@ namespace LuaGlobalFunctions
         if (!lua_isnoneornil(E->L, 3))
         {
             uint32 displayId = E->CHECKVAL<uint32>(3);
-            if (!displayId || sCreatureDisplayInfoStore.HasRecord(displayId))
+            if (!displayId || sCreatureDisplayInfoStoreRaw.HasRecord(displayId))
                 player->SetPermanentMorph(displayId);
         }
 
@@ -3309,7 +3310,7 @@ namespace LuaGlobalFunctions
         if (!lua_isnoneornil(E->L, 3))
         {
             uint32 id = E->CHECKVAL<uint32>(3);
-            morph = sCreatureDisplayInfoStore.HasRecord(id) ? id : 0;
+            morph = sCreatureDisplayInfoStoreRaw.HasRecord(id) ? id : 0;
         }
         if (!lua_isnoneornil(E->L, 4))
         {
@@ -3426,6 +3427,9 @@ namespace LuaGlobalFunctions
         { "RpsQueueConsumableUse", &LuaGlobalFunctions::RpsQueueConsumableUse, METHOD_REG_MAP, METHOD_FLAG_UNSAFE },
         { "RpsPollConsumableUses", &LuaGlobalFunctions::RpsPollConsumableUses, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
         { "RpsCommitAsync", &LuaGlobalFunctions::RpsCommitAsync, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },
+        { "RpsReputationRequest", &LuaGlobalFunctions::RpsReputationRequest, METHOD_REG_WORLD },
+        { "RpsReputationCancel", &LuaGlobalFunctions::RpsReputationCancel, METHOD_REG_WORLD },
+        { "RpsReputationPollChanges", &LuaGlobalFunctions::RpsReputationPollChanges, METHOD_REG_WORLD },
         { "IsRpsPermanentAppearanceEnabled", &LuaGlobalFunctions::IsRpsPermanentAppearanceEnabled, METHOD_REG_WORLD },
         { "IsRpsMorphDisplay", &LuaGlobalFunctions::IsRpsMorphDisplay, METHOD_REG_WORLD },
         { "ApplyRpsPermanentAppearance", &LuaGlobalFunctions::ApplyRpsPermanentAppearance, METHOD_REG_WORLD, METHOD_FLAG_UNSAFE },

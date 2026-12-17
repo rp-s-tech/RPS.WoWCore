@@ -112,9 +112,11 @@ public:
         player->SetFactionForRace(player->GetRace());
         player->SetPowerType(Powers(powerType));
 
-        // reset only if player not in some form;
-        if (player->GetShapeshiftForm() == FORM_NONE)
+        if (player->GetShapeshiftForm() == FORM_NONE && !player->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+        {
             player->InitDisplayIds();
+            player->RestoreDisplayId(player->IsMounted());
+        }
 
         player->ReplaceAllPvpFlags(UNIT_BYTE2_FLAG_PVP);
 

@@ -488,6 +488,7 @@ bool Player::Create(ObjectGuid::LowType guidlow, WorldPackets::Character::Charac
     SetRace(createInfo->Race);
     SetClass(createInfo->Class);
     SetGender(Gender(createInfo->Sex));
+    SetNativeGender(Gender(createInfo->Sex));
     SetPowerType(Powers(powertype), false);
     InitDisplayIds();
     if (sWorld->getIntConfig(CONFIG_GAME_TYPE) == REALM_TYPE_PVP || sWorld->getIntConfig(CONFIG_GAME_TYPE) == REALM_TYPE_RPPVP)
@@ -504,7 +505,6 @@ bool Player::Create(ObjectGuid::LowType guidlow, WorldPackets::Character::Charac
     SetMissingCustomizations();
     SetRestState(REST_TYPE_XP, (GetSession()->IsARecruiter() || GetSession()->GetRecruiterId() != 0) ? REST_STATE_RAF_LINKED : REST_STATE_NORMAL);
     SetRestState(REST_TYPE_HONOR, REST_STATE_NORMAL);
-    SetNativeGender(Gender(createInfo->Sex));
 
     // set starting level
     SetLevel(GetStartLevel(createInfo->Race, createInfo->Class, createInfo->TemplateSet), false);
@@ -25458,9 +25458,14 @@ void Player::ToggleAppearanceSlot(uint8 slot)
     RpsAppearance::Slot const& appearance = _appearanceSlots[slot - 1];
     uint8 next = RpsAppearance::SelectSlot(_activeAppearanceSlot, slot, appearance.Morph);
     if (next == _activeAppearanceSlot)
+    {
+        ChatHandler(GetSession()).PSendSysMessage("Для слота %u нет доступной модели. Сохраните DisplayID в разделе «Облики» или командой .rps pperm slot %u morph <DisplayID>.", slot, slot);
         return;
+    }
 
     SetActiveAppearanceSlot(next);
+    if (next && !_appearanceSlotVisible && GetShapeshiftForm() != FORM_NONE)
+        ChatHandler(GetSession()).PSendSysMessage("Слот %u активен. Его модель появится после выхода из формы.", next);
     if (appearance.VisualKit)
         SendPlaySpellVisualKit(appearance.VisualKit, 0, 0);
 }
@@ -25501,7 +25506,11 @@ void Player::InitDisplayIds()
         return;
     }
 
-    SetDisplayId(model->DisplayID, true);
+    // A gender change must update the model restored when the clone expires.
+    if (HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+        SetNativeDisplayId(model->DisplayID);
+    else
+        SetDisplayId(model->DisplayID, true);
 }
 
 inline bool Player::_StoreOrEquipNewItem(uint32 vendorslot, uint32 item, uint8 count, uint8 bag, uint8 slot, int64 price, ItemTemplate const* pProto, Creature* pVendor, VendorItem const* crItem, bool bStore)
@@ -32510,7 +32519,8 @@ void Player::AddPetToUpdateFields(PetStable::PetInfo const& pet, PetSaveMode slo
     ufPet.ModifyValue(&UF::StablePetInfo::PetSlot).SetValue(slot);
     ufPet.ModifyValue(&UF::StablePetInfo::PetNumber).SetValue(pet.PetNumber);
     ufPet.ModifyValue(&UF::StablePetInfo::CreatureID).SetValue(pet.CreatureId);
-    ufPet.ModifyValue(&UF::StablePetInfo::DisplayID).SetValue(pet.DisplayId);
+    CreatureDisplayInfoEntry const* display = sCreatureDisplayInfoStore.LookupEntry(pet.DisplayId);
+    ufPet.ModifyValue(&UF::StablePetInfo::DisplayID).SetValue(display ? display->ID : 0u);
     ufPet.ModifyValue(&UF::StablePetInfo::ExperienceLevel).SetValue(pet.Level);
     uint8 petFlags = flags;
     if (pet.IsFavorite)

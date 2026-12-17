@@ -1681,6 +1681,10 @@ CreatureModelInfo const* ObjectMgr::GetCreatureModelRandomGender(CreatureModel* 
     if (!modelInfo)
         return nullptr;
 
+    // An outfit already specifies gender, customization choices and equipment.
+    if (GetOutfit(model->CreatureDisplayID))
+        return modelInfo;
+
     // If a model for another gender exists, 50% chance to use it
     if (modelInfo->displayId_other_gender != 0 && urand(0, 1) == 0)
     {
@@ -2256,7 +2260,10 @@ void ObjectMgr::LoadCreatures()
         // -1 random, 0 no equipment
         if (data.equipmentId != 0)
         {
-            if (!GetEquipmentInfo(data.id, data.equipmentId))
+            // A custom NPC uses equipment_id as its appearance index even
+            // when this variation has no weapons in creature_equip_template.
+            if (!GetEquipmentInfo(data.id, data.equipmentId) &&
+                !(data.equipmentId > 0 && uint32(data.equipmentId) <= cInfo->Models.size() && sRoleplay->IsCustomNpcEntry(data.id)))
             {
                 TC_LOG_ERROR("sql.sql", "Table `creature` has creature (Entry: {}) with equipment_id {} not found in table `creature_equip_template`, set to no equipment.", data.id, data.equipmentId);
                 data.equipmentId = 0;
@@ -6995,7 +7002,7 @@ uint32 ObjectMgr::GetTaxiMountDisplayId(uint32 id, uint32 team, bool allowed_alt
     // minfo is not actually used but the mount_id was updated
     GetCreatureModelRandomGender(&mountModel, mount_info);
 
-    return mountModel.CreatureDisplayID;
+    return GetRealDisplayId(mountModel.CreatureDisplayID);
 }
 
 Quest const* ObjectMgr::GetQuestTemplate(uint32 quest_id) const

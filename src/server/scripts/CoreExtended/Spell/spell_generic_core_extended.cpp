@@ -63,7 +63,7 @@ class spell_gen_calm_the_wolf : public AuraScript
         if (target->IsInCombat())
             target->CastSpell(target, SPELL_ALTERED_FORM, true);
         else
-            target->RemoveAurasDueToSpell(SPELL_ALTERED_FORM);
+            target->RemoveOwnedAura(SPELL_ALTERED_FORM, target->GetGUID());
     }
 
     void Register() override

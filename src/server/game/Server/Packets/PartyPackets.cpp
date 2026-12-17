@@ -17,6 +17,7 @@
 
 #include "PartyPackets.h"
 #include "Group.h"
+#include "ObjectMgr.h"
 #include "PacketOperators.h"
 #include "Pet.h"
 #include "PhasingHandler.h"
@@ -737,7 +738,7 @@ void PartyMemberFullState::Initialize(Player const* player)
 
         MemberStats.PetStats->GUID = pet->GetGUID();
         MemberStats.PetStats->Name = pet->GetName();
-        MemberStats.PetStats->ModelId = pet->GetDisplayId();
+        MemberStats.PetStats->ModelId = sObjectMgr->GetRealDisplayId(pet->GetDisplayId());
 
         MemberStats.PetStats->CurrentHealth = pet->GetHealth();
         MemberStats.PetStats->MaxHealth = pet->GetMaxHealth();

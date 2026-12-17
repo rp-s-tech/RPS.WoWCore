@@ -34,7 +34,7 @@ namespace
     CapEntry const kGobGroupCaps[] =
     {
         { "gobject.group",              rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP },
-        { "gobject.group.capabilities", rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP },
+        { "gobject.group.capabilities", rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_CAPABILITIES },
         { "gobject.group.help",         rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_HELP },
         { "gobject.group.create",       rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_CREATE },
         { "gobject.group.use",          rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_USE },

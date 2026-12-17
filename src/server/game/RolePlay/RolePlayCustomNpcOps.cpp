@@ -437,11 +437,11 @@ CustomNpcEntryInitResult Roleplay::TryInitCustomNpcEntry(Creature* creature, uin
         return result;
     }
 
-    CreatureModel model = *chosenModel;
-    CreatureModelInfo const* minfo = sObjectMgr->GetCreatureModelRandomGender(&model, creatureInfo);
-    if (!minfo && !CreatureOutfit::IsFake(model.CreatureDisplayID))
+    // The variation already selects the complete model. Validate that exact
+    // choice, including the existence of the outfit behind a server-only ID.
+    if (!sObjectMgr->GetOutfit(chosenModel->CreatureDisplayID) && !sObjectMgr->GetCreatureModelInfo(chosenModel->CreatureDisplayID))
     {
-        TC_LOG_ERROR("sql.sql", "Creature (Entry: {}) has invalid model {} defined in table `creature_template_model`, can't load.", entry, model.CreatureDisplayID);
+        TC_LOG_ERROR("sql.sql", "Creature (Entry: {}) has invalid model {} defined in table `creature_template_model`, can't load.", entry, chosenModel->CreatureDisplayID);
         result.status = CustomNpcEntryInitResult::Status::Failed;
         return result;
     }
@@ -515,35 +515,28 @@ void Roleplay::ApplyCustomNpcStateToCreature(Creature* creature, uint32 template
 
     creature->SetName(cTemplate.Name);
 
+    // Select the variation before setting the display: two variations can
+    // have the same model but different DisplayScale and equipment.
+    // A variation without an equipment row intentionally keeps the previous weapons.
+    creature->LoadEquipment(variation);
+    creature->SetCurrentEquipmentId(variation);
+
     // A model explicitly assigned to this spawn takes precedence over its template.
     CreatureExtraData const* extra = GetCreatureExtraData(creature->GetSpawnId());
     if (extra && extra->displayLock)
         creature->SetDisplayId(extra->displayId, true);
-    else if (CreatureOutfit::IsFake(model.CreatureDisplayID))
-    {
-        if (std::shared_ptr<CreatureOutfit> const& outfit = sObjectMgr->GetOutfit(model.CreatureDisplayID))
-            creature->SetOutfit(outfit);
-        else
-            creature->SetDisplayId(model.CreatureDisplayID);
-    }
     else
-    {
         creature->SetDisplayId(model.CreatureDisplayID, true);
-        creature->SetObjectScale(model.DisplayScale);
-    }
 
-    // A saved spawn size also takes precedence when refreshing its template appearance.
+    // Model scale is already applied in Unit. Object scale belongs to the spawn.
     if (CreatureData const* data = creature->GetCreatureData(); data && data->size > 0.0f)
         creature->SetObjectScale(data->size);
 
-    creature->LoadEquipment(0);
-    creature->LoadEquipment(variation);
-    // The appearance remains assigned even when this model has no equipment row.
-    creature->SetCurrentEquipmentId(variation);
-
-    creature->RemoveAllAuras();
+    // Appearance edits must not cancel an active transformation, clone or
+    // spawn-specific aura, or stack the same template aura on every refresh.
     for (uint32 auraId : cAddon.auras)
-        creature->AddAura(auraId, creature);
+        if (!creature->HasAura(auraId))
+            creature->AddAura(auraId, creature);
 
     ApplyCreatureAddonState(creature, cAddon);
 }
@@ -576,7 +569,7 @@ void Roleplay::ReloadSpawnedCustomNpcs(std::string const& key, Optional<uint8> v
 
         uint8 const equippedVariation = creature->GetCurrentEquipmentId();
         uint8 variation = equippedVariation;
-        uint32 const displayId = creature->GetOutfit() ? creature->GetOutfit()->GetId() : creature->GetNativeDisplayId();
+        uint32 const displayId = creature->GetNativeModelId();
         bool const editingAssignedVariation = variationId && variation == *variationId;
         if (!editingAssignedVariation && (!variation || variation > cTemplate.Models.size()
             || cTemplate.Models[variation - 1].CreatureDisplayID != displayId))
@@ -780,11 +773,27 @@ bool Roleplay::ReloadCustomNpcFromDb(std::string const& key)
         return false;
     }
 
+    std::vector<uint32> removedAuras;
+    if (CreatureAddon const* previous = sObjectMgr->GetCreatureTemplateAddon(templateId); previous && bundle.addon)
+        for (uint32 id : previous->auras)
+            if (std::find(bundle.addon->auras.begin(), bundle.addon->auras.end(), id) == bundle.addon->auras.end())
+                removedAuras.push_back(id);
+
     if (!CommitCustomNpcBundle(templateId, std::move(bundle)))
     {
         TC_LOG_ERROR("roleplay", "ROLEPLAY: Reload failed for custom NPC '{}' (entry={}): commit failed.", key, templateId);
         return false;
     }
+
+    // Only retire auras removed from the template after a successful reload.
+    if (!removedAuras.empty())
+        for (Creature* creature : GetLiveCustomNpcCreatures(key))
+        {
+            CreatureAddon const* spawn = sObjectMgr->GetCreatureAddon(creature->GetSpawnId());
+            for (uint32 id : removedAuras)
+                if (!spawn || std::find(spawn->auras.begin(), spawn->auras.end(), id) == spawn->auras.end())
+                    creature->RemoveOwnedAura(id, creature->GetGUID());
+        }
 
     ReloadCreatureLocaleFromDb(templateId);
     RefreshCreatureTemplateClientCache(sObjectMgr->_creatureTemplateStore[templateId]);

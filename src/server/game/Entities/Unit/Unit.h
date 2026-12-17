@@ -1669,6 +1669,9 @@ class TC_GAME_API Unit : public WorldObject
         float GetDisplayScale() const { return m_unitData->DisplayScale; }
         virtual void SetDisplayId(uint32 displayId, bool setNative = false);
 
+    protected:
+        void SetNativeDisplayId(uint32 displayId);
+
     private:
         void SetDisplayIdInternal(uint32 displayId, bool setNative, bool appearanceSlot);
 

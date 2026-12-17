@@ -48,6 +48,7 @@ EndScriptData */
 #include "Player.h"
 #include "RBAC.h"
 #include "RolePlay.h"
+#include "../Custom/NobleNext/Master/noble_next_npc_pose.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "RoleplayPhaseMgr.h"
 #include "SmartEnum.h"
@@ -155,7 +156,7 @@ public:
             { "info",           HandleNpcInfoCommand,              rbac::RBAC_PERM_COMMAND_NPC_INFO,           Console::No },
             { "near",           HandleNpcNearCommand,              rbac::RBAC_PERM_COMMAND_NPC_NEAR,           Console::No },
             { "move",           HandleNpcMoveCommand,              rbac::RBAC_PERM_COMMAND_NPC_MOVE,           Console::No },
-            { "playemote",      HandleNpcPlayEmoteCommand,         rbac::RBAC_PERM_COMMAND_NPC_PLAYEMOTE,      Console::No },
+            { "playemote",      HandleNpcSetAnimCommand,           rbac::RBAC_PERM_COMMAND_NPC_PLAYEMOTE,      Console::No },
             { "say",            HandleNpcSayCommand,               rbac::RBAC_PERM_COMMAND_NPC_SAY,            Console::No },
             { "textemote",      HandleNpcTextEmoteCommand,         rbac::RBAC_PERM_COMMAND_NPC_TEXTEMOTE,      Console::No },
             { "whisper",        HandleNpcWhisperCommand,           rbac::RBAC_PERM_COMMAND_NPC_WHISPER,        Console::No },
@@ -173,6 +174,7 @@ public:
         static ChatCommandTable commandTable =
         {
             { "npc",            npcCommandTable                                                                            },
+            { "info",           HandleNpcInfoCommand,              rbac::RBAC_PERM_COMMAND_NPC_INFO,           Console::No },
         };
         return commandTable;
     }
@@ -585,13 +587,20 @@ public:
         return true;
     }
 
-    static bool HandleNpcInfoCommand(ChatHandler* handler)
+    static bool HandleNpcInfoCommand(ChatHandler* handler, Optional<CreatureSpawnId> spawnIdArg)
     {
-        Creature* target = handler->getSelectedCreature();
+        Player* player = handler->GetSession()->GetPlayer();
+        ObjectGuid::LowType const spawnId = spawnIdArg ? **spawnIdArg : 0;
+        Creature* target = spawnIdArg ? handler->GetCreatureFromPlayerMapByDbGuid(spawnId) : handler->getSelectedCreature();
 
-        if (!target)
+        if (!target || (spawnIdArg && !spawnId) || !target->IsInWorld() || !player->HaveAtClient(target)
+            || !player->CanSeeInPhaseContexts(target) || !player->CanSeeOrDetect(target)
+            || (target->GetSpawnId() && !AllowsCreatureListContext(player, target->GetSpawnId())))
         {
-            handler->SendSysMessage(LANG_SELECT_CREATURE);
+            if (spawnIdArg)
+                handler->SendSysMessage("НИП с этим GUID не виден в текущей фазе или вне зоны видимости.");
+            else
+                handler->SendSysMessage(LANG_SELECT_CREATURE);
             handler->SetSentErrorMessage(true);
             return false;
         }
@@ -682,6 +691,8 @@ public:
             if (m && (mechanicImmuneMask & (UI64LIT(1) << m)))
                 handler->PSendSysMessage("%s (0x%X)", EnumUtils::ToTitle(m), m);
 
+        // Keep chat actions visible at the end of the localized multiline description.
+        handler->PSendSysMessage("NN_NPC_INFO:%u:%u:%s", entry, displayid, std::to_string(target->GetSpawnId()).c_str());
         return true;
     }
 
@@ -792,24 +803,6 @@ public:
         return true;
     }
 
-    //play npc emote
-    static bool HandleNpcPlayEmoteCommand(ChatHandler* handler, uint32 emote)
-    {
-        Creature* target = handler->getSelectedCreature();
-        if (!target)
-        {
-            handler->SendSysMessage(LANG_SELECT_CREATURE);
-            handler->SetSentErrorMessage(true);
-            return false;
-        }
-		
-		WorldDatabase.PQuery("INSERT INTO creature_addon(guid,emote) VALUES('{}',{});", target->GetSpawnId(), emote);
-
-        target->SetEmoteState(Emote(emote));
-
-        return true;
-    }
-
     //set model of creature
     static bool HandleNpcSetModelCommand(ChatHandler* handler, uint32 displayId)
     {
@@ -831,7 +824,8 @@ public:
 
         sRoleplay->CreatureSetModel(creature, displayId);
 
-        sRoleplay->SaveCreature(creature);
+        if (creature->GetSpawnId())
+            sRoleplay->SaveCreature(creature);
 
         return true;
     }
@@ -1753,40 +1747,23 @@ public:
       return true;
   }
 
-  // npc set anim
-  static bool HandleNpcSetAnimCommand(ChatHandler* handler, uint32 emote)
-  {
-
-      Creature* target = handler->getSelectedCreature();
-        ObjectGuid::LowType guidLow = UI64LIT(0);
-
+    // .npc set anim / .npc playemote retain their individual command permissions.
+    static bool HandleNpcSetAnimCommand(ChatHandler* handler, uint16 emote)
+    {
+        Creature* target = handler->getSelectedCreature();
         if (!target)
         {
             handler->SendSysMessage(LANG_SELECT_CREATURE);
             handler->SetSentErrorMessage(true);
             return false;
         }
-        target->SetEmoteState(Emote(emote));
-
-        //Cot? SQL
-        guidLow = target->GetSpawnId();
-        QueryResult guidSql = WorldDatabase.PQuery("SELECT guid FROM creature_addon WHERE guid = '{}'", guidLow);
-        if (!guidSql)
+        if (emote && !sEmotesStore.LookupEntry(emote))
         {
-            WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_INS_SET_ANIM);
-            stmt->setUInt64(0, guidLow);
-            stmt->setUInt32(1, emote);
-            WorldDatabase.Execute(stmt);
+            handler->SendSysMessage("Неизвестный номер анимации. Для сброса укажите 0.");
+            handler->SetSentErrorMessage(true);
+            return false;
         }
-        else
-        {
-            WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_UPD_SET_ANIM);
-            stmt->setUInt32(0, emote);
-            stmt->setUInt64(1, guidLow);
-            WorldDatabase.Execute(stmt);
-        }
-
-        return true;
+        return RoleplayCore::NobleNext::NpcPoseService::Instance().SetAnimation(target, emote, handler);
     }
 
   static bool HandleNpcEquipLeftHandCommand(ChatHandler* handler, ItemTemplate const* item, Optional<uint8> variationId, Optional<uint32> modAppearanceId)

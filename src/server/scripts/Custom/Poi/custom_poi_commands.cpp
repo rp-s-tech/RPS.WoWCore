@@ -142,7 +142,7 @@ namespace RoleplayCore
                 { "help",   HandlePOIHelp,   LANG_COMMAND_POI_HELP,   rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
                 { "create", HandlePOICreate, LANG_COMMAND_POI_CREATE_HELP, rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
                 { "delete", HandlePOIDelete, LANG_COMMAND_POI_DELETE_HELP, rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
-                { "sync",   HandlePOISync,   LANG_COMMAND_POI_SYNC_HELP,   rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
+                { "sync",   HandlePOISync,   LANG_COMMAND_POI_SYNC_HELP,   rbac::RBAC_PERM_COMMAND_POI_SYNC, Console::No },
                 { "list",   HandlePOIList,   LANG_COMMAND_POI_HELP,        rbac::RBAC_PERM_COMMAND_GM_INGAME, Console::No },
                 { "update", poiUpdateCommandTable },
                 { "set",    poiSetCommandTable },

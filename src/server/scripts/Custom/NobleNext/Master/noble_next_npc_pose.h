@@ -6,6 +6,7 @@
 #include <mutex>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 class ChatHandler;
 class Creature;
@@ -32,6 +33,7 @@ namespace RoleplayCore::NobleNext
 
         void LoadFromDatabase();
         bool SaveCreaturePose(Creature* creature, Player* saver, ChatHandler* handler);
+        bool SetAnimation(Creature* creature, uint16 emote, ChatHandler* handler);
         void Update(uint32 diff);
         void UpdateMap(Map* map, uint32 diff);
         void ForgetMap(Map* map);
@@ -43,7 +45,7 @@ namespace RoleplayCore::NobleNext
 
         std::unordered_map<ObjectGuid::LowType, SavedNpcPose> _poses;
         std::set<ObjectGuid::LowType> _pending;
-        std::map<uint32, std::map<ObjectGuid::LowType, ObjectGuid>> _applied;
+        std::map<uint32, std::map<ObjectGuid::LowType, std::pair<ObjectGuid, uint32>>> _applied;
         std::map<uint32, uint32> _timers;
         std::mutex _mutex;
     };

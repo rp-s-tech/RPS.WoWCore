@@ -131,6 +131,7 @@ namespace RoleplayCore::NobleNext
                 { "paura",     HandlePlayerAura, rbac::RBAC_PERM_COMMAND_RPS_PAURA,    Console::No },
                 { "taura",     HandleTargetAura, rbac::RBAC_PERM_COMMAND_RPS_TAURA,    Console::No },
                 { "pemote",    HandleEmote,     rbac::RBAC_PERM_COMMAND_RPS_PEMOTE,    Console::No },
+                { "temote",    HandleTargetEmote, rbac::RBAC_PERM_COMMAND_RPS_TAURA,   Console::No },
                 { "group", groupTable },
                 { "pperm", permanentAppearanceTable },
                 { "sscale", HandleStaffScale, rbac::RBAC_PERM_COMMAND_RPS_SSCALE, Console::No },
@@ -206,6 +207,21 @@ namespace RoleplayCore::NobleNext
         static bool HandlePlayerAura(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps paura", args); }
         static bool HandleTargetAura(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps taura", args); }
         static bool HandleEmote(ChatHandler* handler, Tail args) { return DispatchLuaCommand(handler, "AurasEmotes", "rps pemote", args); }
+        static bool HandleTargetEmote(ChatHandler* handler, Tail args)
+        {
+            if (!args.empty() && args != "help")
+            {
+                Player* actor = handler->GetPlayer();
+                Unit* unit = actor->GetSelectedUnit();
+                if (!unit || !unit->IsCreature() || unit->IsControlledByPlayer()
+                    || !actor->HaveAtClient(unit) || !actor->CanSeeOrDetect(unit))
+                {
+                    handler->SendSysMessage("Выберите НИП, которым не управляет игрок.");
+                    return true;
+                }
+            }
+            return DispatchLuaCommand(handler, "AurasEmotes", "rps temote", args);
+        }
 
         static bool HandleAppearance(ChatHandler* handler, std::string_view command, std::string_view value, Optional<PlayerIdentifier> target)
         {

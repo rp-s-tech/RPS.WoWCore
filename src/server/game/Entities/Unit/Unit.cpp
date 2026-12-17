@@ -71,6 +71,7 @@
 #include "Player.h"
 #include "PlayerAI.h"
 #include "QuestDef.h"
+#include "RBAC.h"
 #include "Spell.h"
 #include "ScheduledChangeAI.h"
 #include "SpellAuraEffects.h"
@@ -3501,14 +3502,7 @@ void Unit::UpdateLiquidStatusOnPositionChange(Optional<LiquidData> const& newLiq
 
 void Unit::DeMorph()
 {
-    if (Player* player = ToPlayer(); player && player->GetAppearanceMorph())
-    {
-        if (!HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
-            RestoreDisplayId(IsMounted());
-        return;
-    }
-
-    SetDisplayId(GetNativeDisplayId());
+    RestoreDisplayId(IsMounted());
 }
 
 Aura* Unit::_TryStackingOrRefreshingExistingAura(AuraCreateInfo& createInfo)
@@ -8489,7 +8483,7 @@ void Unit::Mount(uint32 mount, uint32 VehicleId, uint32 creatureEntry)
 {
     RemoveAurasByType(SPELL_AURA_COSMETIC_MOUNTED);
     if (mount)
-        SetMountDisplayId(mount);
+        SetMountDisplayId(sObjectMgr->GetRealDisplayId(mount));
 
     SetUnitFlag(UNIT_FLAG_MOUNT);
 
@@ -9697,21 +9691,7 @@ uint32 Unit::GetCreatureTypeMask() const
 
 void Unit::UpdateCreatureType()
 {
-    uint8 creatureType = [&]() -> uint8
-    {
-        if (Creature const* creature = ToCreature())
-            return creature->GetCreatureTemplate()->type;
-
-        ShapeshiftForm form = GetShapeshiftForm();
-        SpellShapeshiftFormEntry const* ssEntry = sSpellShapeshiftFormStore.LookupEntry(form);
-        if (ssEntry && ssEntry->CreatureType > 0)
-            return ssEntry->CreatureType;
-
-        ChrRacesEntry const* raceEntry = sChrRacesStore.AssertEntry(GetRace());
-        return raceEntry->CreatureType;
-    }();
-
-    SetUpdateFieldFlagValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::CreatureType), creatureType);
+    SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::CreatureType), uint8(GetCreatureType()));
 }
 
 void Unit::SetShapeshiftForm(ShapeshiftForm form)
@@ -11048,28 +11028,48 @@ void Unit::RecalculateObjectScale()
 
 void Unit::SetDisplayId(uint32 displayId, bool setNative /*= false*/)
 {
+    // NPC templates can refer to an outfit. Players only have a client display.
+    if (IsPlayer())
+        displayId = sObjectMgr->GetRealDisplayId(displayId);
     SetDisplayIdInternal(displayId, setNative, false);
+}
+
+static float GetModelDisplayScale(Unit const* unit, bool native)
+{
+    if (unit->IsCreature() && !unit->IsPet())
+    {
+        Creature const* creature = unit->ToCreature();
+        uint32 modelId = native ? creature->GetNativeModelId() : creature->GetDisplayId();
+        CreatureTemplate const* info = creature->GetCreatureTemplate();
+        // Variations can share the body but differ in scale and equipment.
+        uint8 variation = creature->GetCurrentEquipmentId();
+        if (variation && variation <= info->Models.size() && info->Models[variation - 1].CreatureDisplayID == modelId)
+            return info->Models[variation - 1].DisplayScale;
+        if (CreatureModel const* model = info->GetModelWithDisplayId(modelId))
+            return model->DisplayScale;
+    }
+
+    return DEFAULT_PLAYER_DISPLAY_SCALE;
+}
+
+void Unit::SetNativeDisplayId(uint32 displayId)
+{
+    SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::NativeDisplayID), displayId);
+    SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::NativeXDisplayScale), GetModelDisplayScale(this, true));
 }
 
 void Unit::SetDisplayIdInternal(uint32 displayId, bool setNative, bool appearanceSlot)
 {
-    float displayScale = DEFAULT_PLAYER_DISPLAY_SCALE;
-
-    if (IsCreature() && !IsPet())
-        if (CreatureModel const* model = ToCreature()->GetCreatureTemplate()->GetModelWithDisplayId(displayId))
-            displayScale = model->DisplayScale;
-
     SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::DisplayID), displayId);
-    SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::DisplayScale), displayScale);
+    SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::DisplayScale), GetModelDisplayScale(this, false));
 
     if (setNative)
-    {
-        SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::NativeDisplayID), displayId);
-        SetUpdateFieldValue(m_values.ModifyValue(&Unit::m_unitData).ModifyValue(&UF::UnitData::NativeXDisplayScale), displayScale);
-    }
+        SetNativeDisplayId(displayId);
 
-    // Set Gender by ModelInfo
-    if (CreatureModelInfo const* modelInfo = sObjectMgr->GetCreatureModelInfo(displayId))
+    // Both sexes can share one display (e.g. Dracthyr).
+    if (IsPlayer() && displayId == GetNativeDisplayId())
+        SetGender(GetNativeGender());
+    else if (CreatureModelInfo const* modelInfo = sObjectMgr->GetCreatureModelInfo(displayId))
         SetGender(Gender(modelInfo->gender));
 
     CalculateHoverHeight();
@@ -11129,6 +11129,20 @@ void Unit::RestoreDisplayId(bool ignorePositiveAurasPreventingMounting /*= false
             }
         }
     }
+    for (AuraEffect* clone : GetAuraEffectsByType(SPELL_AURA_CLONE_CASTER))
+        if (Unit* caster = clone->GetCaster(); caster && caster != this)
+        {
+            SetDisplayId(caster->GetDisplayId());
+            SetUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE);
+            return;
+        }
+
+    if (Creature const* creature = ToCreature())
+    {
+        SetDisplayId(creature->GetNativeModelId());
+        return;
+    }
+
     if (Player const* player = ToPlayer())
         if (uint32 displayId = player->GetAppearanceMorph())
         {
@@ -12197,6 +12211,21 @@ bool Unit::SetCharmedBy(Unit* charmer, CharmType type, AuraApplication const* au
                 playerCharmer->VehicleSpellInitialize();
                 break;
             case CHARM_TYPE_POSSESS:
+                // .possess (530) takes over at the live position, after StopMoving
+                // has sampled the spline. A paused patrol can otherwise resume.
+                // Replace only the runtime idle slot and home, never the spawn.
+                if (Creature* npc = ToCreature(); npc && !npc->IsPet() && !npc->IsVehicle() && GetTransGUID().IsEmpty()
+                    && aurApp && aurApp->GetBase()->GetId() == 530
+                    && !GetMotionMaster()->HasMovementGenerator(criteria))
+                {
+                    // The command already loaded permissions. Never reload them in a spell handler.
+                    if (auto const* permissions = playerCharmer->GetSession()->GetRBACData();
+                        permissions && permissions->HasPermission(rbac::RBAC_PERM_COMMAND_POSSESS))
+                    {
+                        GetMotionMaster()->MoveIdle();
+                        npc->SetHomePosition(GetPosition());
+                    }
+                }
                 SetUnitFlag(UNIT_FLAG_POSSESSED);
                 charmer->SetUnitFlag(UNIT_FLAG_REMOVE_CLIENT_CONTROL);
                 playerCharmer->SetClientControl(this, true);

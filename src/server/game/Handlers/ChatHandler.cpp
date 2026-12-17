@@ -339,9 +339,20 @@ ChatMessageResult WorldSession::HandleChatMessage(ChatMsg type, Language lang, s
 
                 receiver = ObjectAccessor::FindConnectedPlayerByName(extName.Name);
             }
+            // Preserve offline privacy for unknown or hidden recipients. A visible
+            // recipient can still decline whispers or belong to another faction.
+            auto reportUnavailable = [&]()
+            {
+                if (receiver && receiver->IsInWorld() && sender->GetMap() == receiver->GetMap() &&
+                    sender->HaveAtClient(receiver) && sender->CanSeeOrDetect(receiver))
+                    SendNotification("Личные сообщения этому игроку недоступны.");
+                else
+                    SendChatPlayerNotfoundNotice(target);
+            };
+
             if (!receiver || (lang != LANG_ADDON && !receiver->CanReceiveWhisperFrom(*sender)))
             {
-                SendChatPlayerNotfoundNotice(target);
+                reportUnavailable();
                 return ChatMessageResult::NoWhisperTarget;
             }
 
@@ -355,7 +366,7 @@ ChatMessageResult WorldSession::HandleChatMessage(ChatMsg type, Language lang, s
 
                 if (GetPlayer()->GetEffectiveTeam() != receiver->GetEffectiveTeam() && !HasPermission(rbac::RBAC_PERM_TWO_SIDE_INTERACTION_CHAT))
                 {
-                    SendChatPlayerNotfoundNotice(target);
+                    reportUnavailable();
                     return ChatMessageResult::WhisperTargetWrongFaction;
                 }
             }

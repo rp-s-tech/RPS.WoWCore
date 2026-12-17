@@ -9,6 +9,8 @@
 #include "DatabaseEnv.h"
 #include "GridNotifiers.h"
 #include "Map.h"
+#include "MapManager.h"
+#include "RolePlay.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "RoleplayCommandPhaseGuard.h"
@@ -97,16 +99,101 @@ namespace RoleplayCore::NobleNext
             if (!data || data->mapId != map->GetId() || data->id != pose.Entry) continue;
             Creature* creature = map->GetCreatureBySpawnId(spawn);
             if (!creature || !creature->IsAlive()) { applied.erase(spawn); continue; }
-            if (creature->IsInCombat() || creature->IsCharmed() || _pending.contains(spawn)) continue;
-            if (applied[spawn] == creature->GetGUID()) continue;
+            if (creature->GetEntry() != pose.Entry || creature->IsInCombat() || creature->IsCharmed() || _pending.contains(spawn)) continue;
+            uint32 revision = creature->Variables.GetValue<uint32>("NNPoseRevision");
+            auto identity = std::pair{creature->GetGUID(), revision};
+            if (applied[spawn] == identity) continue;
+            creature->Variables.Set("NNPoseRevision", revision);
             ApplyPose(creature, pose);
-            applied[spawn] = creature->GetGUID();
+            applied[spawn] = identity;
         }
+    }
+
+    bool NpcPoseService::SetAnimation(Creature* creature, uint16 emote, ChatHandler* handler)
+    {
+        ObjectGuid::LowType spawn = creature->GetSpawnId();
+        if (!spawn || creature->IsPet())
+        {
+            creature->SetEmoteState(Emote(emote));
+            handler->SendSysMessage("Анимация применена временно. У НИП нет постоянного спавна.");
+            return true;
+        }
+
+        Player* player = handler->GetPlayer();
+        if (!RoleplayCommandPhaseGuard::AllowsViewerSpawnMutation(player, handler,
+            RoleplayPhaseSpawnType::Creature, spawn, false, "npc_animation"))
+            return false;
+
+        uint32 entry = creature->GetEntry();
+        CreatureData const* original = sObjectMgr->GetCreatureData(spawn);
+        if (!original || original->id != entry)
+        {
+            handler->SendSysMessage("Нельзя сохранить анимацию для удалённого или временно заменённого НИП.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        std::lock_guard lock(_mutex);
+        if (!_pending.insert(spawn).second)
+        {
+            handler->SendSysMessage("Дождитесь завершения сохранения позы этого НИП.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        uint32 mapId = creature->GetMapId();
+        uint32 instance = creature->GetInstanceId();
+        uint8 sheath = uint8(creature->GetSheath());
+        auto transaction = WorldDatabase.BeginTransaction();
+        // On first insert retain inherited fields. Subsequent edits change only the animation and weapon stance.
+        transaction->PAppend(
+            "INSERT INTO creature_addon (guid, PathId, mount, MountCreatureID, StandState, AnimTier, VisFlags, "
+            "SheathState, PvPFlags, emote, aiAnimKit, movementAnimKit, meleeAnimKit, visibilityDistanceType, auras) "
+            "SELECT c.guid, COALESCE(t.PathId,0), COALESCE(t.mount,0), COALESCE(t.MountCreatureID,0), "
+            "COALESCE(t.StandState,0), COALESCE(t.AnimTier,0), COALESCE(t.VisFlags,0), {}, COALESCE(t.PvPFlags,0), {}, "
+            "COALESCE(t.aiAnimKit,0), COALESCE(t.movementAnimKit,0), COALESCE(t.meleeAnimKit,0), COALESCE(t.visibilityDistanceType,0), t.auras "
+            "FROM creature c LEFT JOIN creature_template_addon t ON t.entry = c.id WHERE c.guid = {} AND c.id = {} "
+            "ON DUPLICATE KEY UPDATE emote = {}, SheathState = {}", sheath, emote, spawn, entry, emote, sheath);
+        // The pose is replayed after the addon and must not undo the command.
+        transaction->PAppend("UPDATE saved_npc SET animation = {}, byte2 = {} WHERE guid = {} AND entry = {}", emote, sheath, spawn, entry);
+        auto callback = WorldDatabase.AsyncCommitTransaction(transaction);
+        callback.AfterComplete([this, spawn, entry, mapId, instance, emote, sheath, author = player->GetGUID()](bool success)
+        {
+            CreatureData const* data = sObjectMgr->GetCreatureData(spawn);
+            success = success && data && data->id == entry;
+            {
+                std::lock_guard callbackLock(_mutex);
+                _pending.erase(spawn);
+                if (success)
+                {
+                    sRoleplay->CacheCreatureAnimation(spawn, entry, emote, sheath);
+                    if (auto itr = _poses.find(spawn); itr != _poses.end() && itr->second.Entry == entry)
+                    {
+                        itr->second.Animation = emote;
+                        itr->second.Byte2 = sheath;
+                    }
+                }
+            }
+            if (success)
+                if (Map* map = sMapMgr->FindMap(mapId, instance))
+                    if (Creature* target = map->GetCreatureBySpawnId(spawn); target && target->GetEntry() == entry)
+                    {
+                        target->SetEmoteState(Emote(emote));
+                        target->SetSheath(SheathState(sheath));
+                    }
+
+            if (Player* saver = ObjectAccessor::FindConnectedPlayer(author))
+                ChatHandler(saver->GetSession()).SendSysMessage(success ? "Анимация НИП сохранена." : "Не удалось сохранить анимацию НИП.");
+        });
+        Commits.AddCallback(std::move(callback));
+        handler->SendSysMessage("Анимация сохраняется. Дождитесь подтверждения.");
+        return true;
     }
 
     bool NpcPoseService::SaveCreaturePose(Creature* creature, Player* saver, ChatHandler* handler)
     {
-        if (!creature || !saver || !creature->GetSpawnId() || creature->IsPet()
+        CreatureData const* spawnData = creature && creature->GetSpawnId() ? sObjectMgr->GetCreatureData(creature->GetSpawnId()) : nullptr;
+        if (!spawnData || !saver || creature->IsPet() || spawnData->id != creature->GetEntry()
             || !creature->GetMap()->IsWorldMap() || creature->GetInstanceId())
         {
             if (handler) handler->SendSysMessage("Выберите постоянного НИП на общей карте; временного сначала запеките.");
@@ -142,11 +229,13 @@ namespace RoleplayCore::NobleNext
             pose.Animation, pose.Size, pose.Mount, pose.Byte1, pose.Byte2, accountId, pose.SpawnId, pose.Entry);
 
         ObjectGuid author = saver->GetGUID();
-        ObjectGuid liveGuid = creature->GetGUID();
+        uint32 revision = creature->Variables.GetValue<uint32>("NNPoseRevision");
+        creature->Variables.Set("NNPoseRevision", revision);
+        auto liveIdentity = std::pair{creature->GetGUID(), revision};
         uint32 mapId = creature->GetMapId();
-        float previousSize = creature->GetCreatureData()->size;
+        float previousSize = spawnData->size;
         auto callback = WorldDatabase.AsyncCommitTransaction(transaction);
-        callback.AfterComplete([this, pose, author, liveGuid, mapId, previousSize](bool success)
+        callback.AfterComplete([this, pose, author, liveIdentity, mapId, previousSize](bool success)
         {
             CreatureData const* savedData = sObjectMgr->GetCreatureData(pose.SpawnId);
             success = success && savedData && savedData->id == pose.Entry;
@@ -156,7 +245,7 @@ namespace RoleplayCore::NobleNext
                 if (success)
                 {
                     _poses[pose.SpawnId] = pose;
-                    _applied[mapId][pose.SpawnId] = liveGuid;
+                    _applied[mapId][pose.SpawnId] = liveIdentity;
                     if (CreatureData const* data = sObjectMgr->GetCreatureData(pose.SpawnId);
                         data && data->id == pose.Entry && data->size == previousSize)
                         const_cast<CreatureData*>(data)->size = pose.Size;

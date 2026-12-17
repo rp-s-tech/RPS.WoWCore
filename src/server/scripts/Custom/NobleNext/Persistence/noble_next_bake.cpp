@@ -258,7 +258,7 @@ bool Begin(ChatHandler* h, WorldObject* object, RoleplayPhaseSpawnType type, boo
         if (requireRoute && job->Route.Points.empty()) { Routes::Instance().Unlock(key); return Error(h, "Временный маршрут пуст."); }
         std::unique_ptr<Creature> clone(Creature::CreateCreature(source->GetEntry(), source->GetMap(), source->GetPosition(), InitialPhaseShift(source)));
         if (!clone) { Routes::Instance().Unlock(key); return Error(h, "Не удалось подготовить постоянного NPC."); }
-        clone->SetDisplayId(source->GetNativeDisplayId(), true);
+        clone->SetDisplayId(source->GetNativeModelId(), true);
         clone->SetObjectScale(source->GetObjectScale());
         clone->SetCurrentEquipmentId(source->GetCurrentEquipmentId());
         clone->SetDefaultMovementType(IDLE_MOTION_TYPE);

@@ -750,13 +750,33 @@ public:
     //morph creature or player
     static bool HandleModifyMorphCommand(ChatHandler* handler, uint32 display_id)
     {
-        Unit* target = handler->getSelectedUnit();
-        if (!target)
-            target = handler->GetSession()->GetPlayer();
+        Player* actor = handler->GetSession()->GetPlayer();
+        // ChatHandler::getSelectedUnit also defaults to self for a stale selection.
+        Unit* target = actor->GetTarget().IsEmpty() ? actor : actor->GetSelectedUnit();
+        if (!target || (target != actor && (!actor->HaveAtClient(target) || !actor->CanSeeOrDetect(target))))
+        {
+            handler->SendSysMessage("Цель больше не видна. Выберите цель заново или снимите выделение для морфа на себя.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
 
         // check online security
-        else if (target->GetTypeId() == TYPEID_PLAYER && handler->HasLowerSecurity(target->ToPlayer(), ObjectGuid::Empty))
+        if (target->GetTypeId() == TYPEID_PLAYER && handler->HasLowerSecurity(target->ToPlayer(), ObjectGuid::Empty))
             return false;
+
+        if (!display_id)
+        {
+            handler->SendSysMessage("Для возврата к исходному облику используйте .demorph.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        if (!sCreatureDisplayInfoStoreRaw.LookupEntry(display_id) && !(target->IsCreature() && sObjectMgr->GetOutfit(display_id)))
+        {
+            handler->PSendSysMessage("Модель с DisplayID %u недоступна для выбранной цели.", display_id);
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
 
         target->SetDisplayId(display_id);
 
@@ -839,14 +859,14 @@ public:
 
         if (!strncmp(gender_str, "male", gender_len))            // MALE
         {
-            if (target->GetGender() == GENDER_MALE)
+            if (target->GetNativeGender() == GENDER_MALE)
                 return true;
 
             gender = GENDER_MALE;
         }
         else if (!strncmp(gender_str, "female", gender_len))    // FEMALE
         {
-            if (target->GetGender() == GENDER_FEMALE)
+            if (target->GetNativeGender() == GENDER_FEMALE)
                 return true;
 
             gender = GENDER_FEMALE;
@@ -858,22 +878,15 @@ public:
             return false;
         }
 
-        // Set gender
-        target->SetGender(gender);
-        target->SetNativeGender(gender);
-
-        // Change display ID
-        target->InitDisplayIds();
-
-        target->RestoreDisplayId(false);
-        sCharacterCache->UpdateCharacterGender(target->GetGUID(), gender);
-
-        // Generate random customizations
+        // Select the first available customization for each option of the new model.
         std::vector<UF::ChrCustomizationChoice> customizations;
 
         Races race = Races(target->GetRace());
         Classes playerClass = Classes(target->GetClass());
         std::vector<ChrCustomizationOptionEntry const*> const* options = sDB2Manager.GetCustomiztionOptions(target->GetRace(), gender);
+        if (!options)
+            return false;
+
         WorldSession const* worldSession = target->GetSession();
         for (ChrCustomizationOptionEntry const* option : *options)
         {
@@ -883,22 +896,31 @@ public:
 
             // Loop over the options until the first one fits
             std::vector<ChrCustomizationChoiceEntry const*> const* choicesForOption = sDB2Manager.GetCustomiztionChoices(option->ID);
+            if (!choicesForOption)
+                continue;
+
             for (ChrCustomizationChoiceEntry const* choiceForOption : *choicesForOption)
             {
                 ChrCustomizationReqEntry const* choiceReq = sChrCustomizationReqStore.LookupEntry(choiceForOption->ChrCustomizationReqID);
-                if (choiceReq && !worldSession->MeetsChrCustomizationReq(choiceReq, race, playerClass, false, MakeChrCustomizationChoiceRange(customizations)))
+                if (choiceReq && !worldSession->MeetsChrCustomizationReq(choiceReq, race, playerClass, true, MakeChrCustomizationChoiceRange(customizations)))
                     continue;
 
-                ChrCustomizationChoiceEntry const* choiceEntry = choicesForOption->at(0);
                 UF::ChrCustomizationChoice choice;
                 choice.ChrCustomizationOptionID = option->ID;
-                choice.ChrCustomizationChoiceID = choiceEntry->ID;
+                choice.ChrCustomizationChoiceID = choiceForOption->ID;
                 customizations.push_back(choice);
                 break;
             }
         }
 
+        target->ClearPreviousRaceGenderCustomizations(target->GetRace(), target->GetNativeGender());
+        target->ClearPreviousRaceGenderCustomizations(target->GetRace(), gender);
+        target->SetNativeGender(gender);
         target->SetCustomizations(Trinity::Containers::MakeIteratorPair(customizations.begin(), customizations.end()));
+        target->InitDisplayIds();
+        if (!target->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+            target->RestoreDisplayId(target->IsMounted());
+        sCharacterCache->UpdateCharacterGender(target->GetGUID(), gender);
 
         char const* gender_full = gender ? "female" : "male";
 

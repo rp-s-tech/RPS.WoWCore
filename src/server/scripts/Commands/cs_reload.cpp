@@ -36,6 +36,8 @@ EndScriptData */
 #include "CreatureTextMgr.h"
 #include "DatabaseEnv.h"
 #include "DisableMgr.h"
+#include "Guild.h"
+#include "GuildMgr.h"
 #include "ItemEnchantmentMgr.h"
 #include "Language.h"
 #include "LFGMgr.h"
@@ -43,12 +45,14 @@ EndScriptData */
 #include "LootMgr.h"
 #include "MapManager.h"
 #include "ObjectMgr.h"
+#include "RpsReputationMgr.h"
 #include "SkillDiscovery.h"
 #include "SkillExtraItems.h"
 #include "SmartAI.h"
 #include "SpellMgr.h"
 #include "StringConvert.h"
 #include "SupportMgr.h"
+#include "Util.h"
 #include "WaypointManager.h"
 #include "World.h"
 
@@ -75,6 +79,8 @@ EndScriptData */
 #include "Pet.h"
 #include "Player.h"
 #include "Transport.h"
+#include <algorithm>
+#include <boost/algorithm/string/trim.hpp>
 
 #if TRINITY_COMPILER_IS_GCC
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -168,6 +174,9 @@ public:
             { "reserved_name",                 rbac::RBAC_PERM_COMMAND_RELOAD_RESERVED_NAME,                    true,  &HandleReloadReservedNameCommand,               "" },
             { "reputation_reward_rate",        rbac::RBAC_PERM_COMMAND_RELOAD_REPUTATION_REWARD_RATE,           true,  &HandleReloadReputationRewardRateCommand,       "" },
             { "reputation_spillover_template", rbac::RBAC_PERM_COMMAND_RELOAD_SPILLOVER_TEMPLATE,               true,  &HandleReloadReputationRewardRateCommand,       "" },
+            { "rps-factions",   HandleReloadRpsFactions,   rbac::RBAC_PERM_COMMAND_RELOAD_RPS_FACTIONS,   Console::Yes },
+            { "rps-guild",      HandleReloadRpsGuild,      rbac::RBAC_PERM_COMMAND_RELOAD_RPS_GUILD,      Console::Yes },
+            { "rps-reputation", HandleReloadRpsReputation, rbac::RBAC_PERM_COMMAND_RELOAD_RPS_REPUTATION, Console::Yes },
             { "skill_discovery_template",      rbac::RBAC_PERM_COMMAND_RELOAD_SKILL_DISCOVERY_TEMPLATE,         true,  &HandleReloadSkillDiscoveryTemplateCommand,     "" },
             { "scene_template",                rbac::RBAC_PERM_COMMAND_RELOAD_SCENE_TEMPLATE,                   true,  &HandleReloadSceneTemplateCommand,              "" },
             { "skill_extra_item_template",     rbac::RBAC_PERM_COMMAND_RELOAD_SKILL_EXTRA_ITEM_TEMPLATE,        true,  &HandleReloadSkillExtraItemTemplateCommand,     "" },
@@ -208,6 +217,72 @@ public:
             { "reload",                        reloadCommandTable },
         };
         return commandTable;
+    }
+
+    static bool RpsReloadError(ChatHandler* handler, std::string_view message)
+    {
+        handler->SendSysMessage(message);
+        handler->SetSentErrorMessage(true);
+        return false;
+    }
+
+    static bool QueueRpsReload(ChatHandler* handler, RpsReputation::Scope scope, uint64 id)
+    {
+        uint32 const issuer = handler->IsConsole() ? 0 : handler->GetSession()->GetAccountId();
+        uint64 const job = RpsReputation::Reload(scope, id, issuer);
+        if (!job)
+            return RpsReloadError(handler, "Не удалось поставить обновление ролевой репутации в очередь.");
+
+        handler->SendSysMessage("Обновление ролевой репутации №" + std::to_string(job) + " поставлено в очередь.");
+        return true;
+    }
+
+    static bool HandleReloadRpsFactions(ChatHandler* handler)
+    {
+        return QueueRpsReload(handler, RpsReputation::Scope::Factions, 0);
+    }
+
+    static bool HandleReloadRpsGuild(ChatHandler* handler, Tail args)
+    {
+        std::string name(args);
+        boost::trim(name);
+        if (name.size() >= 2 && name.front() == '"' && name.back() == '"')
+        {
+            name = name.substr(1, name.size() - 2);
+            boost::trim(name);
+        }
+        if (name.empty() || name.find('"') != std::string::npos)
+            return RpsReloadError(handler, "Укажите полное название гильдии, например .reload rps-guild \"Серебряный ключ\".");
+
+        Guild* guild = sGuildMgr->GetGuildByName(name);
+        if (!guild)
+        {
+            // GuildMgr folds ASCII bytes only. Match the whole Cyrillic name, never a prefix.
+            std::wstring wanted, candidate;
+            if (Utf8toWStr(name, wanted))
+                for (auto const& [id, entry] : sGuildMgr->GetGuildStore())
+                    if (Utf8toWStr(entry->GetName(), candidate) && std::ranges::equal(candidate, wanted, {}, wcharToLower, wcharToLower))
+                    {
+                        if (guild)
+                            return RpsReloadError(handler, "Найдено несколько гильдий. Уточните регистр названия.");
+                        guild = entry.get();
+                    }
+        }
+        if (!guild)
+            return RpsReloadError(handler, "Гильдия не найдена на этом реалме.");
+
+        return QueueRpsReload(handler, RpsReputation::Scope::Guild, guild->GetId());
+    }
+
+    static bool HandleReloadRpsReputation(ChatHandler* handler, Optional<PlayerIdentifier> character)
+    {
+        if (character)
+            return QueueRpsReload(handler, RpsReputation::Scope::Character, character->GetGUID().GetCounter());
+
+        if (!handler->HasPermission(rbac::RBAC_PERM_COMMAND_RELOAD_RPS_REPUTATION_ALL))
+            return RpsReloadError(handler, "Нет права обновлять репутацию всего реалма.");
+
+        return QueueRpsReload(handler, RpsReputation::Scope::All, 0);
     }
 
     //reload commands
@@ -514,7 +589,7 @@ public:
                 if (newOutfit)
                 {
                     // Update creature with new outfit (this will also update displayId)
-                    e.second->SetOutfit(newOutfit);
+                    e.second->SetDisplayId(newOutfit->GetId(), e.second->GetNativeModelId() == newOutfit->GetId());
                 }
             }
         });

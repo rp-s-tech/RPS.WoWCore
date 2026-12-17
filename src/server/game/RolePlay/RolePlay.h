@@ -136,7 +136,7 @@ public:
     void CreatureTurn(Creature* creature, float o);
     void CreatureScale(Creature* creature, float scale);
     void CreatureDelete(Creature* creature);
-    void CreatureSetEmote(Creature* creature, uint32 emoteId);
+    void CacheCreatureAnimation(ObjectGuid::LowType spawnId, uint32 entry, uint32 emoteId, uint8 sheath);
     void CreatureSetMount(Creature* creature, uint32 mountId);
     void CreatureSetAuraToggle(Creature* creature, uint32 auraId, bool toggle);
     void CreatureSetGravity(Creature* creature, bool toggle);

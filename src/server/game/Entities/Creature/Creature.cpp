@@ -397,23 +397,26 @@ void Creature::RemoveFromWorld()
     }
 }
 
-void Creature::SetOutfit(std::shared_ptr<CreatureOutfit> const& outfit)
+void Creature::SetOutfit(std::shared_ptr<CreatureOutfit> const& outfit, bool setNative)
 {
-    // Set new outfit
-    if (m_outfit)
+    bool const refresh = IsInWorld() && m_outfit && Unit::GetDisplayId() == outfit->GetDisplayId();
+    _outfitReveals.clear();
+    m_outfit = outfit;
+    if (setNative)
     {
-        // if had old outfit
-        // then delay displayid setting to allow equipment
-        // to change by using invisible model in between
-        SetDisplayId(CreatureOutfit::invisible_model);
-        m_outfit = outfit;
+        _nativeOutfitId = outfit->GetId();
+        SetNativeDisplayId(outfit->GetDisplayId());
     }
-    else
-    {
-        // else set new outfit directly since we change from non-outfit->outfit
-        m_outfit = outfit;
-        SetDisplayId(outfit->GetDisplayId());
-    }
+
+    // Same body, different equipment: let the client discard the old mirror data.
+    SetMirrorImageFlag(!refresh);
+    SetDisplayIdRaw(refresh ? CreatureOutfit::invisible_model : outfit->GetDisplayId());
+}
+
+bool Creature::IsOutfitHiddenFor(ObjectGuid const& viewer) const
+{
+    auto itr = _outfitReveals.find(viewer);
+    return itr != _outfitReveals.end() && itr->second.Stage == OUTFIT_REVEAL_RESTORE;
 }
 
 namespace
@@ -435,7 +438,7 @@ void Creature::HandleOutfitRevealRequest(Player* viewer, bool clientHasNoBody)
     {
         if (state->Stage == OUTFIT_REVEAL_WAIT_FOR_CLIENT && !clientHasNoBody)
             _outfitReveals.erase(viewer->GetGUID()); // client saw the display change and rebuilds - cycle complete
-        else if (clientHasNoBody)
+        else if (clientHasNoBody && state->Stage != OUTFIT_REVEAL_RESTORE)
         {
             // no body yet (fresh create, or a cycle lost behind the loading screen) - start over
             state->Stage = OUTFIT_REVEAL_HIDE;
@@ -463,7 +466,7 @@ void Creature::UpdateOutfitReveals()
     for (auto itr = _outfitReveals.begin(); itr != _outfitReveals.end();)
     {
         Player* viewer = ObjectAccessor::FindPlayer(itr->first);
-        if (!viewer || !m_outfit)
+        if (!viewer || !m_outfit || !IsInMap(viewer) || !viewer->HaveAtClient(this))
         {
             itr = _outfitReveals.erase(itr);
             continue;
@@ -479,22 +482,19 @@ void Creature::UpdateOutfitReveals()
         switch (state.Stage)
         {
             case OUTFIT_REVEAL_HIDE:
+            case OUTFIT_REVEAL_RESTORE:
             {
-                // SetDisplayId resets the outfit for non-matching ids - keep our copy alive.
-                std::shared_ptr<CreatureOutfit> outfit = m_outfit;
-                SetDisplayId(CreatureOutfit::invisible_model);
-                m_outfit = std::move(outfit);
-                SendUpdateToPlayer(viewer);
-                state.Stage = OUTFIT_REVEAL_RESTORE;
-                state.NextTime = now + OUTFIT_REVEAL_STEP_DELAY;
+                // Only this client needs a second mirror-image query. Keep the
+                // authoritative model and the other clients' views unchanged.
+                bool const hide = state.Stage == OUTFIT_REVEAL_HIDE;
+                state.Stage = hide ? OUTFIT_REVEAL_RESTORE : OUTFIT_REVEAL_WAIT_FOR_CLIENT;
+                state.NextTime = now + (hide ? OUTFIT_REVEAL_STEP_DELAY : OUTFIT_REVEAL_CONFIRM_TIME);
+                ValuesUpdateForPlayerWithMaskSender send(this);
+                send.UnitMask.MarkChanged(&UF::UnitData::DisplayID);
+                send.UnitMask.MarkChanged(&UF::UnitData::Flags2);
+                send(viewer);
                 break;
             }
-            case OUTFIT_REVEAL_RESTORE:
-                SetDisplayId(m_outfit->GetDisplayId());
-                SendUpdateToPlayer(viewer);
-                state.Stage = OUTFIT_REVEAL_WAIT_FOR_CLIENT;
-                state.NextTime = now + OUTFIT_REVEAL_CONFIRM_TIME;
-                break;
             case OUTFIT_REVEAL_WAIT_FOR_CLIENT:
                 // no re-request arrived in time - the client missed the cycle, retry
                 if (++state.Attempts >= OUTFIT_REVEAL_MAX_ATTEMPTS)
@@ -918,29 +918,23 @@ void Creature::ApplyAllStaticFlags(CreatureStaticFlagsHolder const& flags)
     m_updateFlag.NoBirthAnim = flags.HasFlag(CREATURE_STATIC_FLAG_4_NO_BIRTH_ANIM);
 }
 
-#ifdef _WIN32
-    // copy paste from ClearChangesMask
-    template<typename Derived, typename T, uint32 BlockBit, uint32 Bit>
-    static uint32 GetUpdateFieldHolderIndex(UF::UpdateField<T, BlockBit, Bit>(Derived::* /*field*/))
-    {
-        return Bit;
-    }
-#endif
+template<typename T, int32 BlockBit, uint32 Bit>
+static constexpr uint32 UnitFieldIndex(UF::UpdateField<T, BlockBit, Bit> UF::UnitData::*)
+{
+    return Bit;
+}
 
 void Creature::Update(uint32 diff)
 {
     UpdateOutfitReveals();
 
-#ifdef _WIN32
-    if (m_outfit && !m_values.HasChanged(GetUpdateFieldHolderIndex(&UF::UnitData::DisplayID)) && Unit::GetDisplayId() == CreatureOutfit::invisible_model)
-#else
-    // 5 - is UpdateField<uint32, 0, 5> DisplayID; I have no confidence in the correct working of this one.
-    if (m_outfit && !m_values.HasChanged(5) && Unit::GetDisplayId() == CreatureOutfit::invisible_model)
-#endif
+    if (m_outfit && Unit::GetDisplayId() == CreatureOutfit::invisible_model &&
+        !m_unitData->GetChangesMask()[UnitFieldIndex(&UF::UnitData::DisplayID)])
     {
         // has outfit, displayid is invisible and displayid update already sent to clients
         // set outfit display
-        SetDisplayId(m_outfit->GetDisplayId());
+        SetMirrorImageFlag(true);
+        SetDisplayIdRaw(m_outfit->GetDisplayId());
     }
 
     if (IsAIEnabled() && m_triggerJustAppeared && m_deathState != DEAD)
@@ -1673,7 +1667,7 @@ void Creature::SaveToDB(uint32 mapid, std::vector<Difficulty> const& spawnDiffic
 
     CreatureData& data = sObjectMgr->NewOrExistCreatureData(m_spawnId);
 
-    uint32 displayId = GetNativeDisplayId();
+    uint32 displayId = GetNativeModelId();
     uint64 spawnNpcFlags = (uint64(GetNpcFlags2()) << 32) | GetNpcFlags();
     Optional<uint64> npcflag;
     Optional<uint32> unitFlags;
@@ -1692,8 +1686,11 @@ void Creature::SaveToDB(uint32 mapid, std::vector<Difficulty> const& spawnDiffic
     if (m_unitData->Flags != cinfo->unit_flags)
         unitFlags = m_unitData->Flags;
 
-    if (m_unitData->Flags2 != cinfo->unit_flags2)
-        unitFlags2 = m_unitData->Flags2;
+    // A temporary clone or an outfit refresh must not pin the mirror bit to the spawn.
+    uint32 const persistentFlags2 = (uint32(m_unitData->Flags2) & ~uint32(UNIT_FLAG2_MIRROR_IMAGE))
+        | (cinfo->unit_flags2 & uint32(UNIT_FLAG2_MIRROR_IMAGE));
+    if (persistentFlags2 != cinfo->unit_flags2)
+        unitFlags2 = persistentFlags2;
 
     if (m_unitData->Flags3 != cinfo->unit_flags3)
         unitFlags3 = m_unitData->Flags3;
@@ -2592,10 +2589,16 @@ void Creature::Respawn(bool force)
 
             setDeathState(JUST_RESPAWNED);
 
-            CreatureModel display(GetNativeDisplayId(), GetNativeDisplayScale(), 1.0f);
-            if (sObjectMgr->GetCreatureModelRandomGender(&display, GetCreatureTemplate()))
+            CreatureExtraData const* extra = sRoleplay->GetCreatureExtraData(GetSpawnId());
+            if (extra && extra->displayLock)
+                SetDisplayId(extra->displayId, true);
+            else if (_nativeOutfitId || sRoleplay->IsCustomNpcEntry(GetEntry()))
+                RestoreDisplayId(IsMounted());
+            else
             {
-                SetDisplayId(display.CreatureDisplayID, true);
+                CreatureModel display(GetNativeDisplayId(), GetNativeDisplayScale(), 1.0f);
+                if (sObjectMgr->GetCreatureModelRandomGender(&display, GetCreatureTemplate()))
+                    SetDisplayId(display.CreatureDisplayID, true);
             }
 
             GetMotionMaster()->InitializeDefault();
@@ -3014,6 +3017,10 @@ CreatureAddon const* Creature::GetCreatureAddon() const
 //creature_addon table
 bool Creature::LoadCreaturesAddon()
 {
+    // A respawn can reuse the same GUID without a map tick in between.
+    if (Variables.Exist("NNPoseRevision"))
+        Variables.Increment("NNPoseRevision");
+
     CreatureAddon const* creatureAddon = GetCreatureAddon();
     if (!creatureAddon)
         return false;
@@ -3915,32 +3922,38 @@ uint32 Creature::GetDisplayId() const
     return Unit::GetDisplayId();
 }
 
+uint32 Creature::GetNativeModelId() const
+{
+    return _nativeOutfitId && sObjectMgr->GetOutfit(_nativeOutfitId) ? _nativeOutfitId : GetNativeDisplayId();
+}
+
 void Creature::SetDisplayId(uint32 modelId, bool setNative /*= false*/)
 {
-    if (auto const& outfit = sObjectMgr->GetOutfit(modelId))
+    auto const& outfit = sObjectMgr->GetOutfit(modelId);
+    if (setNative)
     {
-        SetOutfit(outfit);
+        _nativeOutfitId = outfit ? modelId : 0;
+        auto const& forms = GetAuraEffectsByType(SPELL_AURA_MOD_SHAPESHIFT);
+        if (GetTransformSpell() || HasAuraType(SPELL_AURA_CLONE_CASTER) ||
+            (!forms.empty() && GetModelForForm(GetShapeshiftForm(), forms.front()->GetId())))
+        {
+            // Editing a spawn during a transformation changes its return model.
+            SetNativeDisplayId(outfit ? outfit->GetDisplayId() : modelId);
+            return;
+        }
+    }
+
+    if (outfit)
+    {
+        SetOutfit(outfit, setNative);
         return;
     }
-    else
+
+    if (m_outfit)
     {
-        if (m_outfit)
-        {
-            // if has outfit
-            if (modelId != m_outfit->GetDisplayId())
-            {
-                // and outfit's real modelid doesnt match modelid being set
-                // remove outfit and continue setting the new model
-                m_outfit.reset();
-                SetMirrorImageFlag(false);
-            }
-            else
-            {
-                // outfit's real modelid being set
-                // add flags and continue setting the model
-                SetMirrorImageFlag(true);
-            }
-        }
+        _outfitReveals.clear();
+        m_outfit.reset();
+        SetMirrorImageFlag(false);
     }
 
     SetDisplayIdRaw(modelId, setNative);

@@ -917,6 +917,17 @@ enum RBACPermissions
     RBAC_PERM_COMMAND_RPS_PPERM_SLOTS                       = 3087,
     RBAC_PERM_COMMAND_RPS_PPERM_EFFECTS                     = 3088,
     RBAC_PERM_COMMAND_RPS_SSLOT                             = 3089,
+    RBAC_PERM_RPS_REPUTATION_VIEW                           = 3090,
+    RBAC_PERM_RPS_REPUTATION_EDIT                           = 3091,
+    RBAC_PERM_RPS_REPUTATION_SECRET                         = 3092,
+    RBAC_PERM_RPS_REPUTATION_PUBLISH                        = 3093,
+    RBAC_PERM_COMMAND_RELOAD_RPS_GUILD                      = 3094,
+    RBAC_PERM_COMMAND_RELOAD_RPS_FACTIONS                   = 3095,
+    RBAC_PERM_COMMAND_RELOAD_RPS_REPUTATION                 = 3096,
+    RBAC_PERM_COMMAND_RELOAD_RPS_REPUTATION_ALL             = 3097,
+    RBAC_PERM_COMMAND_POI_SYNC                              = 3098,
+
+    RBAC_PERM_COMMAND_GOBJECT_GROUP_CAPABILITIES            = 3099,
 
     RBAC_PERM_MAX
 };

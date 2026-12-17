@@ -175,7 +175,7 @@ namespace WorldPackets
         {
             ObjectGuid GUID;
             std::string Name;
-            int16 ModelId = 0;
+            int32 ModelId = 0;
 
             int32 CurrentHealth = 0;
             int32 MaxHealth = 0;

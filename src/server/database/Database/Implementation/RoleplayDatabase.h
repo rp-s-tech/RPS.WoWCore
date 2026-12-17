@@ -93,6 +93,11 @@ enum RoleplayDatabaseStatements
     Roleplay_INS_RP_PHASE_SPAWN,
     Roleplay_INS_RP_PHASE_ADDON_DATA,
     Roleplay_INS_RP_PHASE_AUDIT,
+    Roleplay_SEL_REP_CATALOG,
+    Roleplay_SEL_REP_PROFILES,
+    Roleplay_SEL_REP_RECEIPT,
+    Roleplay_SEL_REP_HISTORY,
+    Roleplay_INS_REP_EVENT,
 
     MAX_RoleplayDATABASE_STATEMENTS
 };

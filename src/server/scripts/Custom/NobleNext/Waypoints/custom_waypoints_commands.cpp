@@ -240,6 +240,12 @@ namespace RoleplayCore::NobleNext
 
         static bool HandleNpcSetState(ChatHandler* h, uint32 standState)
         {
+            if (standState >= MAX_UNIT_STAND_STATE)
+            {
+                h->SendSysMessage("Укажите номер стойки от 0 до 9.");
+                h->SetSentErrorMessage(true);
+                return false;
+            }
             Player* p = h->GetPlayer();
             Creature* c = GetOwnedTarget(h, p);
             if (!c) return false;

@@ -46,7 +46,7 @@ namespace RoleplayCore::NobleNext
             static ChatCommandTable gobjectGroupTable =
             {
                 { "help",         HandleHelp,         LANG_COMMAND_GOBGROUP_HELP,         rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_HELP,     Console::No },
-                { "capabilities", HandleCapabilities, LANG_COMMAND_GOBGROUP_HELP,         rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP,          Console::No },
+                { "capabilities", HandleCapabilities, LANG_COMMAND_GOBGROUP_HELP,         rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_CAPABILITIES,          Console::No },
                 { "create",       HandleCreate,       LANG_COMMAND_GOBGROUP_CREATE_HELP,  rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_CREATE,   Console::No },
                 { "use",          HandleUse,          LANG_COMMAND_GOBGROUP_USE_HELP,     rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_USE,      Console::No },
                 { "add",          HandleAdd,          LANG_COMMAND_GOBGROUP_ADD_HELP,     rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_ADD,      Console::No },

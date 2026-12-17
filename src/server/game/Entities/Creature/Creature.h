@@ -97,13 +97,15 @@ class TC_GAME_API Creature : public Unit, public GridObject<Creature>, public Ma
         void SetDisplayId(uint32 displayId, bool setNative = false) override;
         void SetDisplayFromModel(uint32 modelIdx);
         uint32 GetDisplayId() const final;
+        uint32 GetNativeModelId() const;
         void SetDisplayIdRaw(uint32 modelId, bool setNative = false);
 
         std::shared_ptr<CreatureOutfit>& GetOutfit() { return m_outfit; };
-        void SetOutfit(std::shared_ptr<CreatureOutfit> const& outfit);
+        void SetOutfit(std::shared_ptr<CreatureOutfit> const& outfit, bool setNative = false);
         void SetMirrorImageFlag(bool on) { if (on) SetUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE); else RemoveUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE); };
         void SendMirrorSound(Player* target, uint8 type);
         void HandleOutfitRevealRequest(Player* viewer, bool clientHasNoBody);
+        bool IsOutfitHiddenFor(ObjectGuid const& viewer) const;
         void UpdateOutfitReveals();
 
         void DisappearAndDie() { ForcedDespawn(0); }
@@ -623,13 +625,14 @@ class TC_GAME_API Creature : public Unit, public GridObject<Creature>, public Ma
             float Orientation = 0.0f; // the creature's "real" orientation while casting
         } _spellFocusInfo;
 		
-		std::shared_ptr<CreatureOutfit> m_outfit;
+        std::shared_ptr<CreatureOutfit> m_outfit;
+        uint32 _nativeOutfitId = 0; // server key only; NativeDisplayID holds the client model
 
         enum OutfitRevealStage : uint8
         {
-            OUTFIT_REVEAL_HIDE,             // invisible display sent, waiting to restore
-            OUTFIT_REVEAL_RESTORE,          // outfit display sent, waiting for client re-request
-            OUTFIT_REVEAL_WAIT_FOR_CLIENT   // no re-request in time - cycle restarts
+            OUTFIT_REVEAL_HIDE,             // waiting to hide
+            OUTFIT_REVEAL_RESTORE,          // hidden for this viewer only
+            OUTFIT_REVEAL_WAIT_FOR_CLIENT   // restored, waiting for client re-request
         };
 
         struct OutfitRevealState

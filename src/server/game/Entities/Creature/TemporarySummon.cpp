@@ -213,7 +213,8 @@ void TempSummon::InitStats(WorldObject* summoner, Milliseconds duration)
             if (summonedData->CreatureIDVisibleToSummoner)
             {
                 CreatureTemplate const* creatureTemplateVisibleToSummoner = ASSERT_NOTNULL(sObjectMgr->GetCreatureTemplate(*summonedData->CreatureIDVisibleToSummoner));
-                m_displayIdVisibleToSummoner = ObjectMgr::ChooseDisplayId(creatureTemplateVisibleToSummoner, nullptr)->CreatureDisplayID;
+                CreatureModel const* model = ObjectMgr::ChooseDisplayId(creatureTemplateVisibleToSummoner);
+                m_displayIdVisibleToSummoner = sObjectMgr->GetRealDisplayId(model->CreatureDisplayID);
             }
         }
     }

@@ -329,6 +329,22 @@ public:
         if (!spell)
             return false;
 
+        // The aura only marks the chosen appearance. Applying it directly
+        // would bypass the slot checks and leave the body unchanged.
+        if (uint8 slot = RpsAppearance::SlotForSpell(spell->Id))
+        {
+            Player* player = target->ToPlayer();
+            if (!player || !player->HasSpell(spell->Id))
+            {
+                handler->SendSysMessage("Выберите игрока, который знает это заклинание облика.");
+                handler->SetSentErrorMessage(true);
+                return false;
+            }
+            if (player->GetActiveAppearanceSlot() != slot)
+                return player->CastSpell(player, spell->Id, true) == SPELL_CAST_OK;
+            return true;
+        }
+
         target->AddAura(spell, MAX_EFFECT_MASK, target);
         return true;
     }

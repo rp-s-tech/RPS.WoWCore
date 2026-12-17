@@ -3143,11 +3143,12 @@ class spell_gen_two_forms : public SpellScript
 
         // Player cannot transform to human form if he is forced to be worgen for some reason (Darkflight)
         Unit::AuraEffectList const& alteredFormAuras = GetCaster()->GetAuraEffectsByType(SPELL_AURA_WORGEN_ALTERED_FORM);
-        if (std::distance(alteredFormAuras.begin(), alteredFormAuras.end()) > 1)
-        {
-            SetCustomCastResultMessage(SPELL_CUSTOM_ERROR_CANT_TRANSFORM);
-            return SPELL_FAILED_CUSTOM_ERROR;
-        }
+        for (AuraEffect const* effect : alteredFormAuras)
+            if (effect->GetId() != SPELL_ALTERED_FORM || effect->GetCasterGUID() != GetCaster()->GetGUID())
+            {
+                SetCustomCastResultMessage(SPELL_CUSTOM_ERROR_CANT_TRANSFORM);
+                return SPELL_FAILED_CUSTOM_ERROR;
+            }
 
         return SPELL_CAST_OK;
     }
@@ -3156,8 +3157,8 @@ class spell_gen_two_forms : public SpellScript
     {
         Unit* target = GetHitUnit();
         PreventHitDefaultEffect(effIndex);
-        if (target->HasAuraType(SPELL_AURA_WORGEN_ALTERED_FORM))
-            target->RemoveAurasByType(SPELL_AURA_WORGEN_ALTERED_FORM);
+        if (target->GetOwnedAura(SPELL_ALTERED_FORM, target->GetGUID()))
+            target->RemoveOwnedAura(SPELL_ALTERED_FORM, target->GetGUID());
         else    // Basepoints 1 for this aura control whether to trigger transform transition animation or not.
             target->CastSpell(target, SPELL_ALTERED_FORM, CastSpellExtraArgs(TRIGGERED_FULL_MASK).AddSpellMod(SPELLVALUE_BASE_POINT0, 1));
     }

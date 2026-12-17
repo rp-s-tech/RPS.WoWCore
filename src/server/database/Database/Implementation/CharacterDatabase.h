@@ -839,6 +839,7 @@ enum CharacterDatabaseStatements : uint32
     // break partially rebuilt binaries (the prepared-statement arrays are index-addressed).
     CHAR_SEL_ACTIVE_CHARS_BY_ACCOUNT,
 
+    CHAR_SEL_RPS_REPUTATION_SERVICE,
     MAX_CHARACTERDATABASE_STATEMENTS
 };
 

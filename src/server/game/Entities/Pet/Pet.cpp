@@ -279,7 +279,9 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petEntry, uint32 petnumber, bool c
 
     m_charmInfo->SetPetNumber(petInfo->PetNumber, IsPermanentPetFor(owner));
 
-    SetDisplayId(petInfo->DisplayId, true);
+    // Keep the template model if a saved outfit has since been deleted.
+    if (sCreatureDisplayInfoStore.HasRecord(petInfo->DisplayId))
+        SetDisplayId(petInfo->DisplayId, true);
     uint8 petlevel = petInfo->Level;
     ReplaceAllNpcFlags(UNIT_NPC_FLAG_NONE);
     ReplaceAllNpcFlags2(UNIT_NPC_FLAG_2_NONE);
@@ -526,7 +528,7 @@ void Pet::SavePetToDB(PetSaveMode mode, bool stampeded /*= false*/)
         stmt->setUInt32(0, m_charmInfo->GetPetNumber());
         stmt->setUInt32(1, GetEntry());
         stmt->setUInt64(2, ownerLowGUID);
-        stmt->setUInt32(3, GetNativeDisplayId());
+        stmt->setUInt32(3, GetNativeModelId());
         stmt->setUInt8(4, GetLevel());
         stmt->setUInt32(5, m_unitData->PetExperience);
         stmt->setUInt8(6, owner->GetTemporaryPetReactState().value_or(GetReactState()));
@@ -556,7 +558,7 @@ void Pet::FillPetInfo(PetStable::PetInfo* petInfo, Optional<ReactStates> forcedR
 {
     petInfo->PetNumber = m_charmInfo->GetPetNumber();
     petInfo->CreatureId = GetEntry();
-    petInfo->DisplayId = GetNativeDisplayId();
+    petInfo->DisplayId = GetNativeModelId();
     petInfo->Level = GetLevel();
     petInfo->Experience = m_unitData->PetExperience;
     petInfo->ReactState = forcedReactState.value_or(GetReactState());
@@ -799,7 +801,9 @@ bool Pet::CreateBaseAtCreature(Creature* creature)
         return false;
     }
 
-    SetDisplayId(creature->GetDisplayId());
+    // Taming must pin the individual animal, not the template's second
+    // random roll or a temporary transformation of the source.
+    SetDisplayId(creature->GetNativeModelId(), true);
 
     if (CreatureFamilyEntry const* cFamily = sCreatureFamilyStore.LookupEntry(cinfo->family))
         SetName(cFamily->Name[GetOwner()->GetSession()->GetSessionDbcLocale()]);

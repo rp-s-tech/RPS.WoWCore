@@ -17,11 +17,28 @@
 
 #include "RoleplayDatabase.h"
 #include "MySQLPreparedStatement.h"
+#include "Config.h"
 
 void RoleplayDatabaseConnection::DoPrepareStatements()
 {
     if (!m_reconnecting)
         m_stmts.resize(MAX_RoleplayDATABASE_STATEMENTS);
+
+    static bool const reputation = sConfigMgr->GetBoolDefault("Roleplay.Reputation.Enable", false, true);
+    if (reputation)
+    {
+        PrepareStatement(Roleplay_SEL_REP_CATALOG, "SELECT revision, payload FROM rps_reputation_catalog WHERE realm_id=? AND revision>? ORDER BY revision DESC LIMIT 1", CONNECTION_ASYNC);
+        PrepareStatement(Roleplay_SEL_REP_PROFILES, "SELECT e.character_guid, e.revision, e.snapshot FROM (SELECT 1) sentinel LEFT JOIN "
+            "(SELECT character_guid, MAX(revision) AS rev FROM rps_reputation_event WHERE realm_id=? AND character_guid IN (?,?) GROUP BY character_guid) latest ON TRUE "
+            "LEFT JOIN rps_reputation_event e ON e.realm_id=? AND e.character_guid=latest.character_guid AND e.revision=latest.rev", CONNECTION_ASYNC);
+        PrepareStatement(Roleplay_SEL_REP_RECEIPT, "SELECT character_guid, revision, signature FROM (SELECT 1) sentinel LEFT JOIN rps_reputation_event ON realm_id=? AND account_id=? AND request_id=?", CONNECTION_ASYNC);
+        PrepareStatement(Roleplay_SEL_REP_HISTORY, "SELECT revision, operation, organization, reason, account_id, created_at, summary FROM (SELECT 1) sentinel "
+            "LEFT JOIN rps_reputation_event ON realm_id=? AND character_guid=? AND revision<? "
+            "AND (?=1 OR (was_secret=0 AND FIND_IN_SET(organization,?)>0)) ORDER BY revision DESC LIMIT 20", CONNECTION_ASYNC);
+        PrepareStatement(Roleplay_INS_REP_EVENT, "INSERT INTO rps_reputation_event (realm_id,character_guid,revision,catalog_revision,account_id,actor_guid,request_id,signature,operation,organization,reason,created_at,summary,snapshot,was_secret) "
+            "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM rps_reputation_catalog c WHERE c.realm_id=? AND c.revision=? "
+            "AND NOT EXISTS (SELECT 1 FROM rps_reputation_catalog newer WHERE newer.realm_id=c.realm_id AND newer.revision>c.revision)", CONNECTION_ASYNC);
+    }
 
     // SELECTS
     PrepareStatement(Roleplay_SEL_CREATUREEXTRA, "SELECT guid, scale, id_creator_bnet, id_creator_player, id_modifier_bnet, id_modifier_player, UNIX_TIMESTAMP(created), UNIX_TIMESTAMP(modified), phaseMask, displayLock, displayId, nativeDisplayId, genderLock, gender, swim, gravity, fly FROM creature_extra", CONNECTION_SYNCH);

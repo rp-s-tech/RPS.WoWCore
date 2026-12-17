@@ -2472,26 +2472,25 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
         _player->_justPassedBarberChecks = true;
     }
 
+    bool const genderChanged = !packet.CustomizedChrModelID && _player->GetNativeGender() != packet.NewSex;
     if (packet.CustomizedChrModelID)
-    {
         _player->ClearPreviousModelCustomizations(packet.CustomizedChrModelID);
-        _player->SetCustomizations(Trinity::Containers::MakeIteratorPair(packet.Customizations.begin(), packet.Customizations.end()));
-    }
     else
     {
         _player->ClearPreviousRaceGenderCustomizations(_player->GetRace(), packet.NewSex);
-        if (_player->GetNativeGender() != packet.NewSex)
+        if (genderChanged)
         {
             _player->ClearPreviousRaceGenderCustomizations(_player->GetRace(), _player->GetNativeGender());
             _player->SetNativeGender(Gender(packet.NewSex));
             _player->InitDisplayIds();
-            _player->RestoreDisplayId(false);
         }
-
-        _player->SetCustomizations(Trinity::Containers::MakeIteratorPair(packet.Customizations.begin(), packet.Customizations.end()));
 
         sCharacterCache->UpdateCharacterGender(_player->GetGUID(), packet.NewSex);
     }
+
+    _player->SetCustomizations(Trinity::Containers::MakeIteratorPair(packet.Customizations.begin(), packet.Customizations.end()));
+    if ((genderChanged || _player->GetShapeshiftForm() != FORM_NONE) && !_player->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+        _player->RestoreDisplayId(_player->IsMounted());
 }
 
 void WorldSession::HandleCharCustomizeOpcode(WorldPackets::Character::CharCustomize& packet)

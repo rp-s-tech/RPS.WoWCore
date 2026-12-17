@@ -322,24 +322,23 @@ class spell_evo_cosmic_visage : public SpellScript
     {
         Unit* caster = GetCaster();
 
-        if (caster->HasAura(SPELL_VISAGE))
+        // Visage is also a party aura. Only our own source toggles our form.
+        if (caster->GetOwnedAura(SPELL_VISAGE, caster->GetGUID()))
         {
-            // Dracthyr Form
-            caster->RemoveAurasDueToSpell(SPELL_VISAGE);
+            caster->RemoveOwnedAura(SPELL_VISAGE, caster->GetGUID());
             caster->CastSpell(caster, SPELL_ALTERED_FORM, true);
-            caster->SendPlaySpellVisual(caster, SPELL_HATRED, 0, 0, 60, false);
-            caster->SetDisplayId(108590);
         }
         else
         {
-            // Visage Form
-            if (caster->HasAura(SPELL_ALTERED_FORM))
-                caster->RemoveAurasDueToSpell(SPELL_ALTERED_FORM);
-
+            caster->RemoveOwnedAura(SPELL_ALTERED_FORM, caster->GetGUID());
             caster->CastSpell(caster, SPELL_VISAGE, true);
-            caster->SendPlaySpellVisual(caster, SPELL_HATRED, 0, 0, 60, false);
-            caster->SetDisplayId(104597);
         }
+        caster->SendPlaySpellVisual(caster, SPELL_HATRED, 0, 0, 60, false);
+
+        // The altered-form aura selects the racial customization. A fixed NPC
+        // display would replace both the player's choices and any RP appearance.
+        if (!caster->GetTransformSpell() && caster->GetShapeshiftForm() == FORM_NONE && !caster->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
+            caster->RestoreDisplayId(caster->IsMounted());
     }
 
     void Register()

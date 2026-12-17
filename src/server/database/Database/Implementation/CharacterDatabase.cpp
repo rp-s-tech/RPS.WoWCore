@@ -17,6 +17,7 @@
 
 #include "CharacterDatabase.h"
 #include "MySQLPreparedStatement.h"
+#include "Config.h"
 
 #define CharacterSelectEquipmentSlot(table_alias, slot_name) \
     table_alias slot_name "EquippedItemID," table_alias slot_name "VisibleItemID," \
@@ -124,6 +125,11 @@ void CharacterDatabaseConnection::DoPrepareStatements()
 {
     if (!m_reconnecting)
         m_stmts.resize(MAX_CHARACTERDATABASE_STATEMENTS);
+
+    static bool const reputation = sConfigMgr->GetBoolDefault("Roleplay.Reputation.Enable", false, true);
+    if (reputation)
+        PrepareStatement(CHAR_SEL_RPS_REPUTATION_SERVICE, "SELECT guid, guild_id, guild_instance, rank_id, rank_instance, joined_at, rank_since, left_at, membership_id "
+            "FROM (SELECT 1) sentinel LEFT JOIN rps_reputation_service ON guid IN (?, ?)", CONNECTION_ASYNC);
 
     PrepareStatement(CHAR_SEL_AUCTIONHOUSE_COUNT_ITEM, "SELECT COUNT(*) FROM auction_items ai INNER JOIN item_instance ii ON ii.guid = ai.itemGuid WHERE ii.itemEntry = ?", CONNECTION_SYNCH);
     PrepareStatement(CHAR_SEL_AUCTIONHOUSE_ITEM_BY_ENTRY, "SELECT ai.itemGuid, c.guid, c.account, c.name FROM auctionhouse ah INNER JOIN auction_items ai ON ah.id = ai.auctionId INNER JOIN characters c ON c.guid = ah.owner INNER JOIN item_instance ii ON ii.guid = ai.itemGuid WHERE ii.itemEntry = ? LIMIT ?", CONNECTION_SYNCH);

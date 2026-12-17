@@ -284,7 +284,8 @@ EnumCharactersResult::CharacterInfoBasic::CharacterInfoBasic(Field const* fields
     {
         if (CreatureTemplate const* creatureInfo = sObjectMgr->GetCreatureTemplate(fields[14].GetUInt32()))
         {
-            PetCreatureDisplayID = fields[15].GetUInt32();
+            if (CreatureDisplayInfoEntry const* display = sCreatureDisplayInfoStore.LookupEntry(fields[15].GetUInt32()))
+                PetCreatureDisplayID = display->ID;
             PetExperienceLevel = fields[16].GetUInt16();
             PetCreatureFamilyID = creatureInfo->family;
         }

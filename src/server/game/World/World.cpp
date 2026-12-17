@@ -20,6 +20,7 @@
 */
 
 #include "World.h"
+#include "RpsReputationMgr.h"
 #include "AccountMgr.h"
 #include "AchievementMgr.h"
 #include "ArchaeologyMgr.h"
@@ -3629,6 +3630,7 @@ void World::LoadPersistentWorldVariables()
 
 void World::ProcessAsyncCallbacks()
 {
+    RpsReputation::Update();
     _queryProcessor.ProcessReadyCallbacks();
     _coroutineExecutor->ResumeReadyCoroutines();
 }

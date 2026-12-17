@@ -20,6 +20,7 @@
 
 #include "Conversation.h"
 #include "Creature.h"
+#include "CreatureOutfit.h"
 #include "DB2Stores.h"
 #include "GameObject.h"
 #include "GameObjectSettingsAdapter.h"
@@ -170,6 +171,9 @@ public:
         value_type displayId = unitData->DisplayID;
         if (unit->IsCreature())
         {
+            if (unit->ToCreature()->IsOutfitHiddenFor(receiver->GetGUID()))
+                return CreatureOutfit::invisible_model;
+
             CreatureTemplate const* cinfo = unit->ToCreature()->GetCreatureTemplate();
 
             if (TempSummon const* summon = unit->ToTempSummon())
@@ -360,9 +364,12 @@ class ViewerDependentValue<UF::UnitData::Flags2Tag>
 public:
     using value_type = UF::UnitData::Flags2Tag::value_type;
 
-    static value_type GetValue(UF::UnitData const* unitData, Player const* receiver, Unit const* /*unit*/)
+    static value_type GetValue(UF::UnitData const* unitData, Player const* receiver, Unit const* unit)
     {
         value_type flags = unitData->Flags2;
+        if (Creature const* creature = unit->ToCreature(); creature && creature->IsOutfitHiddenFor(receiver->GetGUID()))
+            flags &= ~UNIT_FLAG2_MIRROR_IMAGE;
+
         // Gamemasters should be always able to interact with units - remove uninteractible flag
         if (receiver->IsGameMaster())
             flags &= ~UNIT_FLAG2_UNTARGETABLE_BY_CLIENT;

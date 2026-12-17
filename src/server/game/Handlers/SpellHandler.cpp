@@ -486,7 +486,16 @@ void WorldSession::HandleMirrorImageDataRequest(WorldPackets::Spells::GetMirrorI
     if (!unit)
         return;
 
-    if (Creature* creature = unit->ToCreature())
+    // A player cloning an outfitted NPC only stores the real body display.
+    // Supply the same customization and equipment as for the original NPC.
+    Unit* creator = unit->HasAuraType(SPELL_AURA_CLONE_CASTER)
+        ? unit->GetAuraEffectsByType(SPELL_AURA_CLONE_CASTER).front()->GetCaster() : nullptr;
+    Creature* creature = unit->ToCreature();
+    if (!creature && creator && creator->IsCreature() && creator->ToCreature()->GetOutfit() &&
+        unit->GetDisplayId() == creator->ToCreature()->GetOutfit()->GetDisplayId())
+        creature = creator->ToCreature();
+
+    if (creature)
     {
         if (std::shared_ptr<CreatureOutfit> const& outfit_ptr = creature->GetOutfit())
         {
@@ -517,16 +526,12 @@ void WorldSession::HandleMirrorImageDataRequest(WorldPackets::Spells::GetMirrorI
 
             // Model-swap outfits (upright orc) need a display cycle before the client applies
             // the data; the echoed DisplayID tells whether the client has a body built yet.
-            creature->HandleOutfitRevealRequest(_player, getMirrorImageData.DisplayID == 0);
+            if (unit == creature)
+                creature->HandleOutfitRevealRequest(_player, getMirrorImageData.DisplayID == 0);
             return;
         }
     }
 
-    if (!unit->HasAuraType(SPELL_AURA_CLONE_CASTER))
-        return;
-
-    // Get creator of the unit (SPELL_AURA_CLONE_CASTER does not stack)
-    Unit* creator = unit->GetAuraEffectsByType(SPELL_AURA_CLONE_CASTER).front()->GetCaster();
     if (!creator)
         return;
 
@@ -534,11 +539,11 @@ void WorldSession::HandleMirrorImageDataRequest(WorldPackets::Spells::GetMirrorI
     {
         WorldPackets::Spells::MirrorImageComponentedData mirrorImageComponentedData;
         mirrorImageComponentedData.UnitGUID = guid;
-        if (ChrModelEntry const* chrModel = sDB2Manager.GetChrModel(creator->GetRace(), creator->GetGender()))
+        if (ChrModelEntry const* chrModel = sDB2Manager.GetChrModel(player->GetRace(), player->GetNativeGender()))
             mirrorImageComponentedData.ChrModelID = chrModel->ID;
         mirrorImageComponentedData.DisplayScale = creator->GetDisplayScale();
         mirrorImageComponentedData.RaceID = creator->GetRace();
-        mirrorImageComponentedData.Gender = creator->GetGender();
+        mirrorImageComponentedData.Gender = player->GetNativeGender();
         mirrorImageComponentedData.ClassID = creator->GetClass();
         mirrorImageComponentedData.Customizations.assign(player->m_playerData->Customizations.begin(), player->m_playerData->Customizations.end());
 
@@ -579,7 +584,7 @@ void WorldSession::HandleMirrorImageDataRequest(WorldPackets::Spells::GetMirrorI
     {
         WorldPackets::Spells::MirrorImageCreatureData mirrorImageCreatureData;
         mirrorImageCreatureData.UnitGUID = guid;
-        mirrorImageCreatureData.DisplayID = creator->GetDisplayId();
+        mirrorImageCreatureData.DisplayID = sObjectMgr->GetRealDisplayId(creator->GetDisplayId());
         SendPacket(mirrorImageCreatureData.Write());
     }
 }

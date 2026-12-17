@@ -2314,7 +2314,7 @@ void AuraEffect::HandleAuraTransform(AuraApplication const* aurApp, uint8 mode, 
                     CreatureModel model = *ObjectMgr::ChooseDisplayId(ci);
                     sObjectMgr->GetCreatureModelRandomGender(&model, ci);
 
-                    target->SetMountDisplayId(model.CreatureDisplayID);
+                    target->SetMountDisplayId(sObjectMgr->GetRealDisplayId(model.CreatureDisplayID));
                 }
             }
         }
@@ -2350,10 +2350,7 @@ void AuraEffect::HandleAuraCloneCaster(AuraApplication const* aurApp, uint8 mode
     else
     {
         target->RemoveUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE);
-        if (target->IsPlayer() && sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE))
-            target->RestoreDisplayId(target->IsMounted());
-        else
-            target->SetDisplayId(target->GetNativeDisplayId());
+        target->RestoreDisplayId(target->IsMounted());
     }
 }
 
@@ -6912,7 +6909,7 @@ void AuraEffect::HandleCosmeticMounted(AuraApplication const* aurApp, uint8 mode
         return;
 
     if (apply)
-        aurApp->GetTarget()->SetCosmeticMountDisplayId(GetMiscValue());
+        aurApp->GetTarget()->SetCosmeticMountDisplayId(sObjectMgr->GetRealDisplayId(GetMiscValue()));
     else
         aurApp->GetTarget()->SetCosmeticMountDisplayId(0); // set cosmetic mount to 0, even if multiple auras are active; tested with zandalari racial + divine steed
 

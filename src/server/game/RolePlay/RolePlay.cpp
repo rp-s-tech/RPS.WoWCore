@@ -127,12 +127,16 @@ void Roleplay::LoadCreatureTemplateExtras()
     } while (result->NextRow());
 }
 
-void Roleplay::CreatureSetEmote(Creature* creature, uint32 emoteId)
+void Roleplay::CacheCreatureAnimation(ObjectGuid::LowType spawnId, uint32 entry, uint32 emoteId, uint8 sheath)
 {
-    uint32 spawnId = creature->GetSpawnId();
-    auto addonData = &(sObjectMgr->_creatureAddonStore[spawnId]);
-    addonData->emote = emoteId;
-    creature->SetEmoteState(Emote(emoteId));
+    // A spawn addon replaces (rather than overlays) the template on grid load.
+    auto [itr, inserted] = sObjectMgr->_creatureAddonStore.try_emplace(spawnId);
+    if (inserted)
+        if (CreatureAddon const* defaults = sObjectMgr->GetCreatureTemplateAddon(entry))
+            itr->second = *defaults;
+
+    itr->second.emote = emoteId;
+    itr->second.sheathState = sheath;
 }
 
 void Roleplay::CreatureSetMount(Creature* creature, uint32 mountId)
@@ -240,13 +244,18 @@ void Roleplay::CreatureSetAnimKitId(Creature* creature, uint16 animKitId)
     creature->SetAIAnimKitId(animKitId);
 }
 
-void Roleplay::CreatureSetModel(Creature* creature, uint32 displayId) {
+void Roleplay::CreatureSetModel(Creature* creature, uint32 displayId)
+{
     // SaveToDB and RestoreDisplayId use the native model, not the visible override.
     creature->SetDisplayId(displayId, true);
 
-    _creatureExtraStore[creature->GetSpawnId()].displayLock = true;
-    _creatureExtraStore[creature->GetSpawnId()].displayId = displayId;
-    _creatureExtraStore[creature->GetSpawnId()].nativeDisplayId = displayId;
+    if (auto const spawnId = creature->GetSpawnId())
+    {
+        CreatureExtraData& extra = _creatureExtraStore[spawnId];
+        extra.displayLock = true;
+        extra.displayId = displayId;
+        extra.nativeDisplayId = displayId;
+    }
 }
 
 bool Roleplay::CreatureCanSwim(Creature const* creature)
@@ -514,6 +523,10 @@ void Roleplay::CreatureRefresh(Creature* creature)
 
 CreatureExtraData const* Roleplay::GetCreatureExtraData(uint64 guid)
 {
+    // Older servers could persist a common row for all temporary creatures.
+    if (!guid)
+        return nullptr;
+
     auto it = _creatureExtraStore.find(guid);
 
     if (it != _creatureExtraStore.end())
@@ -779,7 +792,7 @@ bool Roleplay::PopulateOutfitFromPlayer(Player* player, CreatureOutfit& co)
     if (!maleModel || !femaleModel)
         return false;
 
-    co.gender = player->GetGender();
+    co.gender = player->GetNativeGender();
     switch (co.gender)
     {
     case GENDER_FEMALE: co.displayId = femaleModel->DisplayID; break;
@@ -1070,19 +1083,25 @@ void Roleplay::ApplyCreatureAddonState(Creature* creature, CreatureAddon const& 
     if (!creature)
         return;
 
-    creature->SetStandState(UnitStandStateType(addon.standState));
+    // Match Creature::LoadCreaturesAddon on a live template refresh. A saved
+    // individual pose is reapplied by the map script after this reset.
+    if (creature->Variables.Exist("NNPoseRevision"))
+        creature->Variables.Increment("NNPoseRevision");
+    CreatureAddon const* spawn = creature->GetSpawnId() ? sObjectMgr->GetCreatureAddon(creature->GetSpawnId()) : nullptr;
+    CreatureAddon const& pose = spawn ? *spawn : addon;
+    creature->SetStandState(UnitStandStateType(pose.standState));
     creature->ReplaceAllVisFlags(UnitVisFlags(addon.visFlags));
     creature->SetAnimTier(AnimTier(addon.animTier), false);
-    creature->SetSheath(SheathState(addon.sheathState));
+    creature->SetSheath(SheathState(pose.sheathState));
     creature->ReplaceAllPvpFlags(UnitPVPStateFlags(addon.pvpFlags));
 
-    if (addon.emote)
-        creature->SetEmoteState(Emote(addon.emote));
+    if (pose.emote)
+        creature->SetEmoteState(Emote(pose.emote));
     else
         creature->SetEmoteState(EMOTE_ONESHOT_NONE);
 
-    if (addon.mount)
-        creature->Mount(addon.mount);
+    if (pose.mount)
+        creature->Mount(pose.mount);
     else
         creature->Dismount();
 
