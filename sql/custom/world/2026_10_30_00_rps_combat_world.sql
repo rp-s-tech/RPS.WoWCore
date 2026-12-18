@@ -298,7 +298,7 @@ COMMIT;
 -- BEGIN RPS SECTION starter_vendor
 -- WORLD. Starter vendor near the common start point (playercreateinfo map 1, -8195.6 -4643.1 8.9).
 -- Sells basic weapons (not part of the starter loadout) and the RP starter kit as a fallback.
--- Everything is free via npc_vendor_extra_data.OverrideGoldCost = 0 (RoleplayCore table; needs the core fix
+-- Everything is free via npc_vendor.OverrideGoldCost = 0 (RoleplayCore column; needs the core fix
 -- in Player::BuyItemFromVendorSlot so the purchase honours the override, not only the vendor list).
 -- Requires starter_cloth (kit items 1800001..1800011). An existing starter quartermaster keeps its spawn, stock and settings.
 -- Weapon types and damage follow the item_equip_type section below.
@@ -309,8 +309,8 @@ CREATE PROCEDURE rps_starter_vendor_20261027()
 vendor: BEGIN
   DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
   IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE()
-      AND table_name = 'npc_vendor_extra_data' AND column_name = 'OverrideGoldCost') THEN
-    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Install RoleplayCore WORLD extra data tables first';
+      AND table_name = 'npc_vendor' AND column_name = 'OverrideGoldCost') THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'npc_vendor.OverrideGoldCost is missing (RoleplayCore 4.1 world misc column)';
   END IF;
   IF (SELECT COUNT(*) FROM item_template_addon WHERE Id BETWEEN 1800001 AND 1800011 AND FlagsCu = 8) <> 11 THEN
     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Install the starter kit v2 item definitions first';
@@ -330,7 +330,6 @@ vendor: BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM creature WHERE id = 1800101)
      OR EXISTS (SELECT 1 FROM npc_vendor WHERE entry = 1800101)
-     OR EXISTS (SELECT 1 FROM npc_vendor_extra_data WHERE entry = 1800101)
      OR EXISTS (SELECT 1 FROM creature_template_locale WHERE entry = 1800101)
      OR EXISTS (SELECT 1 FROM creature_template_difficulty WHERE Entry = 1800101)
      OR EXISTS (SELECT 1 FROM creature_template_model WHERE CreatureID = 1800101) THEN
@@ -348,31 +347,28 @@ vendor: BEGIN
   INSERT INTO creature_template_difficulty (Entry,DifficultyID,ContentTuningID)
     VALUES (1800101,0,73);
 
-  INSERT INTO npc_vendor (entry,slot,item,maxcount,incrtime,ExtendedCost,type) VALUES
-    (1800101, 1,   25,0,0,0,1),  -- Worn Shortsword
-    (1800101, 2,   36,0,0,0,1),  -- Worn Mace
-    (1800101, 3,   37,0,0,0,1),  -- Worn Axe
-    (1800101, 4, 2092,0,0,0,1),  -- Worn Dagger
-    (1800101, 5, 2362,0,0,0,1),  -- Worn Wooden Shield
-    (1800101, 6,   35,0,0,0,1),  -- Bent Staff
-    (1800101, 7, 1194,0,0,0,1),  -- Bastard Sword
-    (1800101, 8,12282,0,0,0,1),  -- Worn Battleaxe
-    (1800101, 9, 2361,0,0,0,1),  -- Battleworn Hammer
-    (1800101,10, 2504,0,0,0,1),  -- Worn Shortbow
-    (1800101,11, 2508,0,0,0,1),  -- Old Blunderbuss
-    (1800101,12,57243,0,0,0,1),  -- Old Spear (two-handed long)
-    (1800101,13,23347,0,0,0,1),  -- Weathered Crossbow (two-handed ranged)
-    (1800101,14,223425,0,0,0,1), -- Simple Crimson Wand (one-handed magic)
-    (1800101,15,152866,0,0,0,1), -- Kul Tiran Halberd (one-handed long)
-    (1800101,16, 2129,0,0,0,1),  -- Large Round Shield (medium, rps_item_equip_type)
-    (1800101,17, 1200,0,0,0,1),  -- Large Wooden Shield (large, rps_item_equip_type)
-    (1800101,20,1800001,0,0,0,1),(1800101,21,1800002,0,0,0,1),(1800101,22,1800003,0,0,0,1),
-    (1800101,23,1800004,0,0,0,1),(1800101,24,1800005,0,0,0,1),(1800101,25,1800006,0,0,0,1),
-    (1800101,26,1800007,0,0,0,1),(1800101,27,1800008,0,0,0,1),(1800101,28,1800009,0,0,0,1),
-    (1800101,29,1800010,0,0,0,1),(1800101,30,1800011,0,0,0,1);
-
-  INSERT INTO npc_vendor_extra_data (entry,slot,item,ExtendedCost,type,OverrideGoldCost)
-    SELECT entry,slot,item,ExtendedCost,type,0 FROM npc_vendor WHERE entry = 1800101;
+  INSERT INTO npc_vendor (entry,slot,item,maxcount,incrtime,ExtendedCost,type,OverrideGoldCost) VALUES
+    (1800101, 1,   25,0,0,0,1,0),  -- Worn Shortsword
+    (1800101, 2,   36,0,0,0,1,0),  -- Worn Mace
+    (1800101, 3,   37,0,0,0,1,0),  -- Worn Axe
+    (1800101, 4, 2092,0,0,0,1,0),  -- Worn Dagger
+    (1800101, 5, 2362,0,0,0,1,0),  -- Worn Wooden Shield
+    (1800101, 6,   35,0,0,0,1,0),  -- Bent Staff
+    (1800101, 7, 1194,0,0,0,1,0),  -- Bastard Sword
+    (1800101, 8,12282,0,0,0,1,0),  -- Worn Battleaxe
+    (1800101, 9, 2361,0,0,0,1,0),  -- Battleworn Hammer
+    (1800101,10, 2504,0,0,0,1,0),  -- Worn Shortbow
+    (1800101,11, 2508,0,0,0,1,0),  -- Old Blunderbuss
+    (1800101,12,57243,0,0,0,1,0),  -- Old Spear (two-handed long)
+    (1800101,13,23347,0,0,0,1,0),  -- Weathered Crossbow (two-handed ranged)
+    (1800101,14,223425,0,0,0,1,0), -- Simple Crimson Wand (one-handed magic)
+    (1800101,15,152866,0,0,0,1,0), -- Kul Tiran Halberd (one-handed long)
+    (1800101,16, 2129,0,0,0,1,0),  -- Large Round Shield (medium, rps_item_equip_type)
+    (1800101,17, 1200,0,0,0,1,0),  -- Large Wooden Shield (large, rps_item_equip_type)
+    (1800101,20,1800001,0,0,0,1,0),(1800101,21,1800002,0,0,0,1,0),(1800101,22,1800003,0,0,0,1,0),
+    (1800101,23,1800004,0,0,0,1,0),(1800101,24,1800005,0,0,0,1,0),(1800101,25,1800006,0,0,0,1,0),
+    (1800101,26,1800007,0,0,0,1,0),(1800101,27,1800008,0,0,0,1,0),(1800101,28,1800009,0,0,0,1,0),
+    (1800101,29,1800010,0,0,0,1,0),(1800101,30,1800011,0,0,0,1,0);
 
   -- Five yards in front of the start point, facing it. Adjust in game with `.npc move` if needed.
   INSERT INTO creature (guid,id,map,spawnDifficulties,position_x,position_y,position_z,orientation,spawntimesecs)
@@ -416,10 +412,9 @@ ON DUPLICATE KEY UPDATE `entry` = rps_item_equip_type.`entry`;
 SET NAMES utf8mb4;
 START TRANSACTION;
 INSERT INTO item_template_addon (Id, FlagsCu)
-SELECT DISTINCT offer.item, 16 FROM npc_vendor offer
-JOIN npc_vendor_extra_data price USING (entry, item, ExtendedCost, type)
-WHERE offer.entry = 1800101 AND offer.type = 1 AND price.OverrideGoldCost = 0 AND offer.ExtendedCost = 0
-  AND (offer.slot, offer.item) IN ((1,25),(2,36),(3,37),(4,2092),(5,2362),(6,35),(7,1194),(8,12282),
+SELECT DISTINCT item, 16 FROM npc_vendor
+WHERE entry = 1800101 AND type = 1 AND OverrideGoldCost = 0 AND ExtendedCost = 0
+  AND (slot, item) IN ((1,25),(2,36),(3,37),(4,2092),(5,2362),(6,35),(7,1194),(8,12282),
                        (9,2361),(10,2504),(11,2508),(12,57243),(13,23347),(14,223425),
                        (15,152866),(16,2129),(17,1200))
 ON DUPLICATE KEY UPDATE FlagsCu = item_template_addon.FlagsCu | 16;
@@ -447,23 +442,14 @@ INSERT INTO `rps_consumables_item_template_addon` (`Id`, `FlagsCu`, `FoodType`, 
     (1801006, 16, 0, 0, 0, 0, 0, 0),
     (1801007, 16, 0, 0, 0, 0, 0, 0);
 CREATE TEMPORARY TABLE `rps_consumables_npc_vendor` ENGINE=InnoDB AS SELECT * FROM `npc_vendor` WHERE 0;
-INSERT INTO `rps_consumables_npc_vendor` (`entry`, `slot`, `item`, `maxcount`, `incrtime`, `ExtendedCost`, `type`, `BonusListIDs`, `PlayerConditionID`, `IgnoreFiltering`, `VerifiedBuild`) VALUES
-    (1800101, 40, 1801001, 0, 0, 0, 1, '', 0, 0, 0),
-    (1800101, 41, 1801002, 0, 0, 0, 1, '', 0, 0, 0),
-    (1800101, 42, 1801003, 0, 0, 0, 1, '', 0, 0, 0),
-    (1800101, 43, 1801004, 0, 0, 0, 1, '', 0, 0, 0),
-    (1800101, 44, 1801005, 0, 0, 0, 1, '', 0, 0, 0),
-    (1800101, 45, 1801006, 0, 0, 0, 1, '', 0, 0, 0),
-    (1800101, 46, 1801007, 0, 0, 0, 1, '', 0, 0, 0);
-CREATE TEMPORARY TABLE `rps_consumables_npc_vendor_extra_data` ENGINE=InnoDB AS SELECT * FROM `npc_vendor_extra_data` WHERE 0;
-INSERT INTO `rps_consumables_npc_vendor_extra_data` (`entry`, `slot`, `item`, `ExtendedCost`, `type`, `OverrideGoldCost`) VALUES
-    (1800101, 40, 1801001, 0, 1, 0),
-    (1800101, 41, 1801002, 0, 1, 0),
-    (1800101, 42, 1801003, 0, 1, 0),
-    (1800101, 43, 1801004, 0, 1, 0),
-    (1800101, 44, 1801005, 0, 1, 0),
-    (1800101, 45, 1801006, 0, 1, 0),
-    (1800101, 46, 1801007, 0, 1, 0);
+INSERT INTO `rps_consumables_npc_vendor` (`entry`, `slot`, `item`, `maxcount`, `incrtime`, `ExtendedCost`, `type`, `BonusListIDs`, `PlayerConditionID`, `IgnoreFiltering`, `VerifiedBuild`, `OverrideGoldCost`) VALUES
+    (1800101, 40, 1801001, 0, 0, 0, 1, '', 0, 0, 0, 0),
+    (1800101, 41, 1801002, 0, 0, 0, 1, '', 0, 0, 0, 0),
+    (1800101, 42, 1801003, 0, 0, 0, 1, '', 0, 0, 0, 0),
+    (1800101, 43, 1801004, 0, 0, 0, 1, '', 0, 0, 0, 0),
+    (1800101, 44, 1801005, 0, 0, 0, 1, '', 0, 0, 0, 0),
+    (1800101, 45, 1801006, 0, 0, 0, 1, '', 0, 0, 0, 0),
+    (1800101, 46, 1801007, 0, 0, 0, 1, '', 0, 0, 0, 0);
 START TRANSACTION;
 IF NOT EXISTS (SELECT 1 FROM creature_template WHERE entry=1800101) THEN
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Install the starter vendor first'; END IF;
@@ -478,26 +464,20 @@ IF NOT EXISTS (SELECT 1 FROM rps_custom_data_packages WHERE package_key='rps-con
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Consumable checksum changed; reviewed upgrade required'; END IF;
 IF (SELECT COUNT(*) FROM `item_template_addon` WHERE `Id` BETWEEN 1801001 AND 1801007) <> 7 OR EXISTS (SELECT 1 FROM `rps_consumables_item_template_addon` e WHERE NOT EXISTS (SELECT 1 FROM `item_template_addon` a WHERE a.`Id` <=> e.`Id` AND a.`FlagsCu` <=> e.`FlagsCu` AND a.`FoodType` <=> e.`FoodType` AND a.`MinMoneyLoot` <=> e.`MinMoneyLoot` AND a.`MaxMoneyLoot` <=> e.`MaxMoneyLoot` AND a.`SpellPPMChance` <=> e.`SpellPPMChance` AND a.`RandomBonusListTemplateId` <=> e.`RandomBonusListTemplateId` AND a.`QuestLogItemId` <=> e.`QuestLogItemId`)) THEN
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Consumable row drift: item_template_addon'; END IF;
-IF (SELECT COUNT(*) FROM `npc_vendor` WHERE `entry`=1800101 AND (`item` BETWEEN 1801001 AND 1801007 OR `slot` BETWEEN 40 AND 46)) <> 7 OR EXISTS (SELECT 1 FROM `rps_consumables_npc_vendor` e WHERE NOT EXISTS (SELECT 1 FROM `npc_vendor` a WHERE a.`entry` <=> e.`entry` AND a.`slot` <=> e.`slot` AND a.`item` <=> e.`item` AND a.`maxcount` <=> e.`maxcount` AND a.`incrtime` <=> e.`incrtime` AND a.`ExtendedCost` <=> e.`ExtendedCost` AND a.`type` <=> e.`type` AND CAST(a.`BonusListIDs` AS BINARY) <=> CAST(e.`BonusListIDs` AS BINARY) AND a.`PlayerConditionID` <=> e.`PlayerConditionID` AND a.`IgnoreFiltering` <=> e.`IgnoreFiltering` AND a.`VerifiedBuild` <=> e.`VerifiedBuild`)) THEN
+IF (SELECT COUNT(*) FROM `npc_vendor` WHERE `entry`=1800101 AND (`item` BETWEEN 1801001 AND 1801007 OR `slot` BETWEEN 40 AND 46)) <> 7 OR EXISTS (SELECT 1 FROM `rps_consumables_npc_vendor` e WHERE NOT EXISTS (SELECT 1 FROM `npc_vendor` a WHERE a.`entry` <=> e.`entry` AND a.`slot` <=> e.`slot` AND a.`item` <=> e.`item` AND a.`maxcount` <=> e.`maxcount` AND a.`incrtime` <=> e.`incrtime` AND a.`ExtendedCost` <=> e.`ExtendedCost` AND a.`type` <=> e.`type` AND CAST(a.`BonusListIDs` AS BINARY) <=> CAST(e.`BonusListIDs` AS BINARY) AND a.`PlayerConditionID` <=> e.`PlayerConditionID` AND a.`IgnoreFiltering` <=> e.`IgnoreFiltering` AND a.`VerifiedBuild` <=> e.`VerifiedBuild` AND a.`OverrideGoldCost` <=> e.`OverrideGoldCost`)) THEN
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Consumable row drift: npc_vendor'; END IF;
-IF (SELECT COUNT(*) FROM `npc_vendor_extra_data` WHERE `entry`=1800101 AND (`item` BETWEEN 1801001 AND 1801007 OR `slot` BETWEEN 40 AND 46)) <> 7 OR EXISTS (SELECT 1 FROM `rps_consumables_npc_vendor_extra_data` e WHERE NOT EXISTS (SELECT 1 FROM `npc_vendor_extra_data` a WHERE a.`entry` <=> e.`entry` AND a.`slot` <=> e.`slot` AND a.`item` <=> e.`item` AND a.`ExtendedCost` <=> e.`ExtendedCost` AND a.`type` <=> e.`type` AND a.`OverrideGoldCost` <=> e.`OverrideGoldCost`)) THEN
-SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Consumable row drift: npc_vendor_extra_data'; END IF;
 ELSE
 IF EXISTS (SELECT 1 FROM `item_template_addon` WHERE `Id` BETWEEN 1801001 AND 1801007) THEN
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Consumable collision: item_template_addon'; END IF;
 IF EXISTS (SELECT 1 FROM `npc_vendor` WHERE `entry`=1800101 AND (`item` BETWEEN 1801001 AND 1801007 OR `slot` BETWEEN 40 AND 46)) THEN
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Consumable collision: npc_vendor'; END IF;
-IF EXISTS (SELECT 1 FROM `npc_vendor_extra_data` WHERE `entry`=1800101 AND (`item` BETWEEN 1801001 AND 1801007 OR `slot` BETWEEN 40 AND 46)) THEN
-SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Consumable collision: npc_vendor_extra_data'; END IF;
-INSERT INTO `item_template_addon` (`Id`, `FlagsCu`, `FoodType`, `MinMoneyLoot`, `MaxMoneyLoot`, `SpellPPMChance`, `RandomBonusListTemplateId`, `QuestLogItemId`) SELECT `Id`, `FlagsCu`, `FoodType`, `MinMoneyLoot`, `MaxMoneyLoot`, `SpellPPMChance`, `RandomBonusListTemplateId`, `QuestLogItemId` FROM `rps_consumables_item_template_addon`;
-INSERT INTO `npc_vendor` (`entry`, `slot`, `item`, `maxcount`, `incrtime`, `ExtendedCost`, `type`, `BonusListIDs`, `PlayerConditionID`, `IgnoreFiltering`, `VerifiedBuild`) SELECT `entry`, `slot`, `item`, `maxcount`, `incrtime`, `ExtendedCost`, `type`, `BonusListIDs`, `PlayerConditionID`, `IgnoreFiltering`, `VerifiedBuild` FROM `rps_consumables_npc_vendor`;
-INSERT INTO `npc_vendor_extra_data` (`entry`, `slot`, `item`, `ExtendedCost`, `type`, `OverrideGoldCost`) SELECT `entry`, `slot`, `item`, `ExtendedCost`, `type`, `OverrideGoldCost` FROM `rps_consumables_npc_vendor_extra_data`;
+INSERT INTO `item_template_addon` SELECT * FROM `rps_consumables_item_template_addon`;
+INSERT INTO `npc_vendor` SELECT * FROM `rps_consumables_npc_vendor`;
 INSERT INTO rps_custom_data_packages (package_key,payload_sha256) VALUES ('rps-consumables-v1-world','83d57abae4d74db73f8a33f975371a04e27e9a09cfd55938a57129194472b1cc');
 END IF;
 COMMIT;
 DROP TEMPORARY TABLE `rps_consumables_item_template_addon`;
 DROP TEMPORARY TABLE `rps_consumables_npc_vendor`;
-DROP TEMPORARY TABLE `rps_consumables_npc_vendor_extra_data`;
 END$$
 DELIMITER ;
 CALL rps_consumables_20261028_world_vendor_fix();
