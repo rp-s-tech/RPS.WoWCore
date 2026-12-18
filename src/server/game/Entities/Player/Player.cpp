@@ -136,6 +136,7 @@
 #include "RealmList.h"
 #include "ReputationMgr.h"
 #include "RestMgr.h"
+#include "RpsClassSpells.h"
 #include "Scenario.h"
 #include "SkillDiscovery.h"
 #include "SocialMgr.h"
@@ -537,9 +538,14 @@ bool Player::Create(ObjectGuid::LowType guidlow, WorldPackets::Character::Charac
     LearnDefaultSkills();
     LearnCustomSpells();
 
-    // original action bar
-    for (PlayerCreateInfoActions::const_iterator action_itr = info->action.begin(); action_itr != info->action.end(); ++action_itr)
-        AddActionButton(action_itr->button, action_itr->action, action_itr->type);
+    // Apply the same starter policy to buttons without editing saved action bars.
+    for (PlayerCreateInfoAction const& action : info->action)
+    {
+        if (action.type == ACTION_BUTTON_SPELL && RpsClassSpells::IsBlocked(uint32(action.action), GetClass()))
+            continue;
+
+        AddActionButton(action.button, action.action, action.type);
+    }
 
     if (ChrSpecializationEntry const* defaultSpec = sDB2Manager.GetDefaultChrSpecializationForClass(GetClass()))
     {
@@ -27453,6 +27459,38 @@ void Player::ResetSpells(bool myClassOnly)
     LearnQuestRewardedSpells();
 }
 
+bool RpsClassSpells::Enabled()
+{
+    static bool const enabled = sConfigMgr->GetBoolDefault("Roleplay.DisableAutomaticClassSpells", false);
+    return enabled;
+}
+
+static bool BlockAutomaticClassSpell(uint32 spellId)
+{
+    // Some mounts (e.g. Felsteed) also have a class skill line.
+    return RpsClassSpells::Enabled() && !RpsClassSpells::Preserve(spellId) && !sDB2Manager.GetMount(spellId);
+}
+
+bool RpsClassSpells::IsBlocked(uint32 spellId, uint8 playerClass)
+{
+    if (!BlockAutomaticClassSpell(spellId))
+        return false;
+
+    auto const [begin, end] = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
+    for (auto itr = begin; itr != end; ++itr)
+        if (IsClassSkill(itr->second->SkillLine))
+            return true;
+
+    for (uint32 i = 0; i < MAX_SPECIALIZATIONS; ++i)
+        if (ChrSpecializationEntry const* spec = sDB2Manager.GetChrSpecializationByIndex(playerClass, i))
+            if (auto const* spells = sDB2Manager.GetSpecializationSpells(spec->ID))
+                for (SpecializationSpellsEntry const* entry : *spells)
+                    if (uint32(entry->SpellID) == spellId)
+                        return true;
+
+    return false;
+}
+
 void Player::LearnCustomSpells()
 {
     if (!sWorld->getBoolConfig(CONFIG_START_ALL_SPELLS))
@@ -27464,6 +27502,9 @@ void Player::LearnCustomSpells()
     for (PlayerCreateInfoSpells::const_iterator itr = info->customSpells.begin(); itr != info->customSpells.end(); ++itr)
     {
         uint32 tspell = *itr;
+        if (RpsClassSpells::IsBlocked(tspell, GetClass()))
+            continue;
+
         TC_LOG_DEBUG("entities.player.loading", "Player::LearnCustomSpells: Player '{}' ({}, Class: {} Race: {}): Adding initial spell (SpellID: {})",
             GetName(), GetGUID().ToString(), uint32(GetClass()), uint32(GetRace()), tspell);
         if (!IsInWorld())                                    // will send in INITIAL_SPELLS in list anyway at map add
@@ -27614,6 +27655,9 @@ void Player::LearnSkillRewardedSpells(uint32 skillId, uint32 skillValue, Races r
 
     for (SkillLineAbilityEntry const* ability : *skillLineAbilities)
     {
+        if (RpsClassSpells::IsClassSkill(skillId) && BlockAutomaticClassSpell(ability->Spell))
+            continue;
+
         SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(ability->Spell, DIFFICULTY_NONE);
         if (!spellInfo)
             continue;
@@ -31808,7 +31852,7 @@ void Player::ActivateTalentGroup(ChrSpecializationEntry const* spec)
 
     LearnSpecializationSpells();
 
-    if (CanUseMastery())
+    if (CanUseMastery() && !RpsClassSpells::Enabled())
         for (uint32 i = 0; i < MAX_MASTERY_SPELLS; ++i)
             if (uint32 mastery = spec->MasterySpellID[i])
                 LearnSpell(mastery, true);
@@ -32290,6 +32334,11 @@ void Player::ApplyTraitEntry(int32 traitNodeEntryId, int32 rank, int32 grantedRa
 
     if (traitDefinition->SpellID)
     {
+        // A free class rank can otherwise re-teach a filtered spell at login.
+        // Keep purchased ranks and unrelated (e.g. profession) grants intact.
+        if (!rank && grantedRanks > 0 && RpsClassSpells::IsBlocked(traitDefinition->SpellID, GetClass()))
+            return;
+
         ASSERT(traitNodeEntry->TraitDefinitionID <= 0xFFFFFF && rank + grantedRanks <= 0xFF);
 
         if (apply)
@@ -34070,6 +34119,9 @@ void Player::LearnSpecializationSpells()
         for (size_t j = 0; j < specSpells->size(); ++j)
         {
             SpecializationSpellsEntry const* specSpell = (*specSpells)[j];
+            if (BlockAutomaticClassSpell(specSpell->SpellID))
+                continue;
+
             SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(specSpell->SpellID, DIFFICULTY_NONE);
             if (!spellInfo || spellInfo->SpellLevel > GetLevel())
                 continue;
@@ -34092,6 +34144,10 @@ void Player::RemoveSpecializationSpells()
                 for (size_t j = 0; j < specSpells->size(); ++j)
                 {
                     SpecializationSpellsEntry const* specSpell = (*specSpells)[j];
+                    // This spec did not grant it. Leave existing and explicit grants alone.
+                    if (BlockAutomaticClassSpell(specSpell->SpellID))
+                        continue;
+
                     RemoveSpell(specSpell->SpellID);
                     if (specSpell->OverridesSpellID)
                         RemoveOverrideSpell(specSpell->OverridesSpellID, specSpell->SpellID);

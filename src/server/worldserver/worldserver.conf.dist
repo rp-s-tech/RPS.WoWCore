@@ -4632,6 +4632,13 @@ Eluna.ReloadSecurityLevel = 3
 #                     Takes effect at startup.
 #        Default:     0 - (Disabled)
 #
+#    Roleplay.DisableAutomaticClassSpells
+#        Description: Skip automatic class and specialization spells on the RP realm.
+#                     Keep appearance forms, mounts, pet controls and explicit grants.
+#                     Existing saved spells are not purged. Takes effect at startup.
+#                     Enable explicitly on RP realms. If absent, the native rules apply.
+#        Default:     0 - (Disabled)
+#
 #    Roleplay.WorldSettings.GameObjectTypes
 #        Description: Comma separated gameobject types (GameobjectTypes ids) a player may configure
 #                     in the world settings mode (.worldsettings): 5 = generic (decor), 10 = goober,
@@ -4670,6 +4677,7 @@ Roleplay.GameEvents.Enabled = 0
 Roleplay.CustomNpc.OutfitIdStart = 200001
 Roleplay.CustomNpc.CreatureTemplateIdStart = 400000
 Roleplay.PermanentAppearance.Enabled = 0
+Roleplay.DisableAutomaticClassSpells = 1
 Roleplay.WorldSettings.GameObjectTypes = "5,10"
 Roleplay.Collection.GameObjectTypes = "5,7,10,19"
 Roleplay.Collection.MaxPlacedPerAccount = 300

@@ -65,11 +65,14 @@
 #include "ReputationMgr.h"
 #include "RBAC.h"
 #include "RoleplayPhaseMgr.h"
+#include "RpsClassSpells.h"
+#include "RpsFirstLoginPet.h"
 #include "ScriptMgr.h"
 #include "SocialMgr.h"
 #include "StringConvert.h"
 #include "SystemPackets.h"
 #include "SpellAuraEffects.h"
+#include "SpellMgr.h"
 #include "TransmogMgr.h"
 #include "Util.h"
 #include "World.h"
@@ -2018,8 +2021,15 @@ void WorldSession::HandlePlayerLogin(LoginQueryHolder const& holder)
         pCurrChar->RemoveAtLoginFlag(AT_LOGIN_FIRST);
 
         PlayerInfo const* info = sObjectMgr->GetPlayerInfo(pCurrChar->GetRace(), pCurrChar->GetClass());
+        bool const disableClassSpells = RpsClassSpells::Enabled();
         for (uint32 spellId : info->castSpells[AsUnderlyingType(pCurrChar->GetCreateMode())])
-            pCurrChar->CastSpell(pCurrChar, spellId, true);
+        {
+            if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId, pCurrChar->GetMap()->GetDifficultyID()))
+                spellId = RpsFirstLoginPet::Resolve(disableClassSpells, pCurrChar->GetClass(), *spell);
+
+            if (spellId)
+                pCurrChar->CastSpell(pCurrChar, spellId, true);
+        }
 
         // start with every map explored
         if (sWorld->getBoolConfig(CONFIG_START_ALL_EXPLORED))
