@@ -29,6 +29,7 @@
 #include "PhasingHandler.h"
 #include "Player.h"
 #include "QueryHolder.h"
+#include "RpsBarberShop.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
@@ -66,11 +67,28 @@ Pet::Pet(Player* owner, PetType type) :
 
 Pet::~Pet() = default;
 
+void RpsBarberShop::ApplySummonDisplay(Pet& pet, uint32 editedModel)
+{
+    Player const* owner = pet.GetOwner();
+    if (pet.getPetType() != SUMMON_PET || !owner || owner->GetClass() != CLASS_WARLOCK)
+        return;
+
+    uint32 display = ResolveSummonDisplay(GetSummonDisplays(pet.GetEntry()), editedModel,
+        [owner](uint32 option) { return owner->GetCustomizationChoice(option); });
+    if (!display || !sCreatureDisplayInfoStore.LookupEntry(display))
+        return;
+
+    // Creature::SetDisplayId keeps active transformations until they expire.
+    pet.SetDisplayId(display, true);
+}
+
 void Pet::AddToWorld()
 {
     ///- Register the pet for guid lookup
     if (!IsInWorld())
     {
+        RpsBarberShop::ApplySummonDisplay(*this);
+
         ///- Register the pet for guid lookup
         GetMap()->GetObjectsStore().Insert<Pet>(this);
         Unit::AddToWorld();

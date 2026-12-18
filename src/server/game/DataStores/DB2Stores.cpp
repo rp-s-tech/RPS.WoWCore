@@ -26,6 +26,7 @@
 #include "MapUtils.h"
 #include "Random.h"
 #include "Regex.h"
+#include "RpsBarberShop.h"
 #include "Timer.h"
 #include "Util.h"
 #include "World.h"
@@ -620,6 +621,7 @@ namespace
     std::unordered_map<uint32 /*chrCustomizationReqId*/, std::vector<std::pair<uint32 /*chrCustomizationOptionId*/, std::vector<uint32>>>> _chrCustomizationRequiredChoices;
     ChrSpecializationByIndexContainer _chrSpecializationsByIndex;
     std::unordered_map<int32, ConditionalChrModelEntry const*> _conditionalChrModelsByChrModelId;
+    std::unordered_map<uint32, std::vector<RpsBarberShop::SummonDisplay>> _summonDisplaysByCreature;
     std::unordered_map<uint32 /*contentTuningId*/, std::vector<ConditionalContentTuningEntry const*>> _conditionalContentTuning;
     std::unordered_set<std::pair<uint32, int32>> _contentTuningLabels;
     std::unordered_map<uint32 /*creatureDifficultyId*/, std::vector<int32>> _creatureLabels;
@@ -1417,6 +1419,12 @@ void DB2Manager::IndexLoadedStores()
     std::unordered_multimap<uint8, std::pair<uint32, uint8>> shapeshiftFormByRace;
     std::unordered_map<uint32, ChrCustomizationDisplayInfoEntry const*> displayInfoByCustomizationChoice;
 
+    // Glyph rows identify the base summon by its model's preview display, not by color.
+    std::unordered_map<uint32, uint32> summonByDisplay;
+    for (ChrCustomizationGlyphPetEntry const* glyph : sChrCustomizationGlyphPetStore)
+        if (glyph->CreatureID > 0 && glyph->CreatureDisplayInfoID > 0)
+            summonByDisplay.emplace(glyph->CreatureDisplayInfoID, glyph->CreatureID);
+
     // build shapeshift form model lookup
     std::array<uint8, 9> const druidRaces = { RACE_NIGHTELF, RACE_TAUREN, RACE_TROLL, RACE_WORGEN, RACE_HIGHMOUNTAIN_TAUREN, RACE_ZANDALARI_TROLL, RACE_KUL_TIRAN, RACE_HARANIR_HORDE, RACE_HARANIR_ALLIANCE };
     for (ChrCustomizationElementEntry const* customizationElement : sChrCustomizationElementStore)
@@ -1428,7 +1436,21 @@ void DB2Manager::IndexLoadedStores()
                 displayInfoByCustomizationChoice[customizationElement->ChrCustomizationChoiceID] = customizationDisplayInfo;
                 if (ChrCustomizationOptionEntry const* customizationOption = sChrCustomizationOptionStore.LookupEntry(customizationChoice->ChrCustomizationOptionID))
                 {
-                    if (customizationDisplayInfo->ShapeshiftFormID)
+                    if (!customizationDisplayInfo->ShapeshiftFormID)
+                    {
+                        ChrModelEntry const* model = sChrModelStore.LookupEntry(customizationOption->ChrModelID);
+                        if (!model || !summonByDisplay.contains(model->DisplayID) || customizationDisplayInfo->DisplayID <= 0)
+                            continue;
+
+                        ChrCustomizationChoiceEntry const* related = sChrCustomizationChoiceStore.LookupEntry(customizationElement->RelatedChrCustomizationChoiceID);
+                        if (customizationElement->RelatedChrCustomizationChoiceID && !related)
+                            continue;
+
+                        _summonDisplaysByCreature[summonByDisplay.at(model->DisplayID)].push_back({ model->ID, customizationOption->ID,
+                            customizationChoice->ID, related ? related->ChrCustomizationOptionID : 0, related ? related->ID : 0,
+                            uint32(customizationDisplayInfo->DisplayID) });
+                    }
+                    else
                     {
                         if (ChrCustomizationReqEntry const* customizationReq = sChrCustomizationReqStore.LookupEntry(customizationChoice->ChrCustomizationReqID))
                         {
@@ -2577,6 +2599,13 @@ std::vector<std::pair<uint32, std::vector<uint32>>> const* DB2Manager::GetRequir
 ChrModelEntry const* DB2Manager::GetChrModel(uint8 race, uint8 gender) const
 {
     return Trinity::Containers::MapGetValuePtr(_chrModelsByRaceAndGender, { race, gender });
+}
+
+std::span<RpsBarberShop::SummonDisplay const> RpsBarberShop::GetSummonDisplays(uint32 creatureId)
+{
+    if (auto const* displays = Trinity::Containers::MapGetValuePtr(_summonDisplaysByCreature, creatureId))
+        return *displays;
+    return {};
 }
 
 ConditionalChrModelEntry const* DB2Manager::GetConditionalChrModel(int32 chrModelId)

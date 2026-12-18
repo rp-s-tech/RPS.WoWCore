@@ -58,6 +58,7 @@
 #include "ObjectMgr.h"
 #include "Pet.h"
 #include "Player.h"
+#include "RpsBarberShop.h"
 #include "PlayerDump.h"
 #include "QueryHolder.h"
 #include "QueryPackets.h"
@@ -2479,6 +2480,39 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
     if (!ValidateAppearance(Races(_player->GetRace()), Classes(_player->GetClass()), Gender(packet.NewSex), customizations))
         return;
 
+    // Each barber packet replaces exactly one model. Validate the entire selection
+    // before clearing its previous choices or acknowledging the change.
+    ConditionalChrModelEntry const* model = DB2Manager::GetConditionalChrModel(packet.CustomizedChrModelID);
+    if (packet.CustomizedChrModelID && (!model || customizations.begin() == customizations.end()))
+        return;
+
+    uint32 previousOption = 0;
+    for (UF::ChrCustomizationChoice const& selected : customizations)
+    {
+        if (selected.ChrCustomizationOptionID == previousOption ||
+            sDB2Manager.GetZeroIfOptionUsedForPlayerModel(selected.ChrCustomizationOptionID) != packet.CustomizedChrModelID)
+            return;
+
+        previousOption = selected.ChrCustomizationOptionID;
+        if (!model || !(model->Flags & (RpsBarberShop::Forms | RpsBarberShop::Summons)))
+            continue;
+
+        ChrCustomizationChoiceEntry const* choice = sChrCustomizationChoiceStore.LookupEntry(selected.ChrCustomizationChoiceID);
+        if (!choice || choice->ChrCustomizationOptionID != selected.ChrCustomizationOptionID)
+            return;
+
+        if (ChrCustomizationReqEntry const* req = sChrCustomizationReqStore.LookupEntry(choice->ChrCustomizationReqID))
+        {
+            // The character-selection validator cannot check achievements. Here
+            // the player is in world, so verify them before checking the rest.
+            ChrCustomizationReqEntry requirements = *req;
+            if (requirements.AchievementID && _player->HasAchieved(requirements.AchievementID))
+                requirements.AchievementID = 0;
+            if (!MeetsChrCustomizationReq(&requirements, Races(_player->GetRace()), Classes(_player->GetClass()), true, customizations))
+                return;
+        }
+    }
+
     if (!_player->_justPassedBarberChecks)
     {
         /*GameObject* go = _player->FindNearestGameObjectOfType(GAMEOBJECT_TYPE_BARBER_CHAIR, 5.0f);
@@ -2520,6 +2554,10 @@ void WorldSession::HandleAlterAppearance(WorldPackets::Character::AlterApperance
     }
 
     _player->SetCustomizations(Trinity::Containers::MakeIteratorPair(packet.Customizations.begin(), packet.Customizations.end()));
+    if (packet.CustomizedChrModelID && _player->GetClass() == CLASS_WARLOCK)
+        if (Pet* pet = _player->GetPet())
+            RpsBarberShop::ApplySummonDisplay(*pet, packet.CustomizedChrModelID);
+
     if ((genderChanged || _player->GetShapeshiftForm() != FORM_NONE) && !_player->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
         _player->RestoreDisplayId(_player->IsMounted());
 }

@@ -32,6 +32,7 @@
 #include "WorldPacket.h"
 #include "GameTime.h"
 #include "RoleplayDatabase.h"
+#include "RpsBarberShop.h"
 
 class StaticTimeManager
 {
@@ -283,14 +284,10 @@ public:
     // custom command .barber
     static bool HandleBarberCommand(ChatHandler* handler, Optional<uint32> featureMask)
     {
-        if (!featureMask) {
-            featureMask = 0;
-        }
-
         if (WorldSession* session = handler->GetSession())
         {
             WorldPackets::Misc::EnableBarberShop enableBarberShop;
-            enableBarberShop.CustomizationFeatureMask = 0;
+            enableBarberShop.CustomizationFeatureMask = RpsBarberShop::Features(featureMask.value_or(0));
             session->GetPlayer()->SendDirectMessage(enableBarberShop.Write());
             return true;
         }
