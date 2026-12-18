@@ -27,6 +27,7 @@
 #include "RealmList.h"
 #include "SocialMgr.h"
 #include "SocialPackets.h"
+#include "Util.h"
 
 void WorldSession::HandleContactListOpcode(WorldPackets::Social::SendContactList& packet)
 {
@@ -34,15 +35,35 @@ void WorldSession::HandleContactListOpcode(WorldPackets::Social::SendContactList
     _player->GetSocial()->SendSocialList(_player, packet.Flags);
 }
 
+static bool IsLocalFriendRealm(std::string const& suffix)
+{
+    auto realm = sRealmList->GetCurrentRealm();
+    if (!realm || suffix.empty())
+        return false;
+
+    if (StringEqualI(suffix, realm->Name) || StringEqualI(suffix, realm->NormalizedName))
+        return true;
+
+    // The client may omit hyphens as well as spaces in the unit's realm suffix.
+    std::string compact = realm->NormalizedName;
+    std::erase(compact, '-');
+    return StringEqualI(suffix, compact);
+}
+
 void WorldSession::HandleAddFriendOpcode(WorldPackets::Social::AddFriend& packet)
 {
-    if (!normalizePlayerName(packet.Name))
+    // Never resolve a foreign Name-Realm to a local namesake.
+    ExtendedPlayerName contact = ExtractExtendedPlayerName(packet.Name);
+    if ((contact.Name != packet.Name && !IsLocalFriendRealm(contact.Realm)) || !normalizePlayerName(contact.Name))
+    {
+        sSocialMgr->SendFriendStatus(GetPlayer(), FRIEND_NOT_FOUND, ObjectGuid::Empty);
         return;
+    }
 
     TC_LOG_DEBUG("network", "WorldSession::HandleAddFriendOpcode: {} asked to add friend: {}",
         GetPlayerInfo(), packet.Name);
 
-    CharacterCacheEntry const* friendCharacterInfo = sCharacterCache->GetCharacterCacheByName(packet.Name);
+    CharacterCacheEntry const* friendCharacterInfo = sCharacterCache->GetCharacterCacheByName(contact.Name);
     if (!friendCharacterInfo)
     {
         sSocialMgr->SendFriendStatus(GetPlayer(), FRIEND_NOT_FOUND, ObjectGuid::Empty);

@@ -231,10 +231,6 @@ void SocialMgr::GetFriendInfo(Player* player, ObjectGuid const& friendGUID, Frie
     if (!target)
         return;
 
-    PlayerSocial::PlayerSocialMap::iterator itr = player->GetSocial()->_playerSocialMap.find(friendGUID);
-    if (itr != player->GetSocial()->_playerSocialMap.end())
-        friendInfo.Note = itr->second.Note;
-
     // PLAYER see his team only and PLAYER can't see MODERATOR, GAME MASTER, ADMINISTRATOR characters
     // MODERATOR, GAME MASTER, ADMINISTRATOR can see all
 
@@ -273,11 +269,22 @@ void SocialMgr::SendFriendStatus(Player* player, FriendsResult result, ObjectGui
 
     WorldPackets::Social::FriendStatus friendStatus;
     friendStatus.VirtualRealmAddress = GetVirtualRealmAddress();
-    friendStatus.Notes = fi.Note;
+    // Match the full contact list even when the new friend is offline. Notes are private to the list owner.
+    if (broadcast)
+        friendStatus.WowAccountGuid = player->GetSession()->GetAccountGUID();
+    else if (result == FRIEND_ADDED_ONLINE || result == FRIEND_ADDED_OFFLINE || result == FRIEND_ALREADY)
+    {
+        auto const& contacts = player->GetSocial()->_playerSocialMap;
+        if (auto itr = contacts.find(friendGuid); itr != contacts.end())
+        {
+            friendStatus.WowAccountGuid = itr->second.WowAccountGuid;
+            friendStatus.Notes = itr->second.Note;
+        }
+    }
+
     friendStatus.ClassID = fi.Class;
     friendStatus.Status = fi.Status;
     friendStatus.Guid = friendGuid;
-    friendStatus.WowAccountGuid = fi.WowAccountGuid;
     friendStatus.Level = fi.Level;
     friendStatus.AreaID = fi.Area;
     friendStatus.FriendResult = result;
