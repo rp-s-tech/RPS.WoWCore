@@ -32,7 +32,6 @@
 #include "WorldSession.h"
 #include <CharacterCache.h>
 #include "ObjectAccessor.h"
-#include <algorithm>
 #include <cctype>
 #include <sstream>
 

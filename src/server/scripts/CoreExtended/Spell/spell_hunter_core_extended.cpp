@@ -512,7 +512,7 @@ class spell_hun_bloodshed : public SpellScript
             pet->ToCreature()->AI()->AttackStart(GetExplTargetUnit());
             pet->CastSpell(GetExplTargetUnit(), SPELL_BLOODSHED_PROC, true);
 
-        
+
     }
 
     void Register() override

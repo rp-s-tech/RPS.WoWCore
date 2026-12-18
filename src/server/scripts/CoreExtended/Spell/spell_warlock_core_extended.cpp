@@ -2094,7 +2094,7 @@ struct npc_warl_diabolist_mother_of_chaos : public ScriptedAI
 
         me->SetControlled(true, UNIT_STATE_ROOT);
         me->CastSpell(me, SPELL_WARLOCK_DIABOLIST_VISUAL, true);
-        
+
         ObjectGuid ownerGuid = owner->GetGUID();
         scheduler.Schedule(100ms, [this, ownerGuid](TaskContext& /*context*/)
         {
@@ -2117,8 +2117,8 @@ struct npc_warl_diabolist_mother_of_chaos : public ScriptedAI
             me->DespawnOrUnsummon(1500ms);
         }
     }
-    void UpdateAI(uint32 diff) override 
-    { 
+    void UpdateAI(uint32 diff) override
+    {
         scheduler.Update(diff);
     }
 };
@@ -2181,8 +2181,8 @@ struct npc_warl_avatar_of_destruction_overfiend : public ScriptedAI
         }
     }
 
-    void UpdateAI(uint32 diff) override 
-    { 
+    void UpdateAI(uint32 diff) override
+    {
         scheduler.Update(diff);
     }
 };
@@ -2259,7 +2259,7 @@ class spell_warl_overlord_wicked_cleave : public SpellScript
 
         float scalingCoeff = (effect.BonusCoefficient > 0.0f) ? effect.BonusCoefficient : 18.0f;
         int32 spellPower = owner->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_SHADOW);
-        
+
         damage += int32(scalingCoeff * spellPower);
 
         SetHitDamage(damage);
@@ -2372,7 +2372,7 @@ class spell_warl_overfiend_chaos_bolt : public SpellScript
 
         int32 damage = effect.CalcValue(owner);
         damage += int32(effect.BonusCoefficient * owner->SpellBaseDamageBonusDone(chaosBoltInfo->GetSchoolMask()));
-        
+
         damage += CalculatePct(damage, owner->ToPlayer()->m_activePlayerData->SpellCritPercentage);
 
         // Overfiend does 80% of player's Chaos Bolt damage
@@ -2380,7 +2380,7 @@ class spell_warl_overfiend_chaos_bolt : public SpellScript
 
         SetHitDamage(damage);
     }
-    
+
     void CalcCritChance(Unit const* /*victim*/, float& critChance)
     {
         critChance = 100.0f;

@@ -1,6 +1,6 @@
 # RPS.WoWCore
 
-Game server for the NobleNext WoW RP project: TrinityCore master + RoleplayCore + Eluna (C++23, CMake). Branch: `develop`. Retail client (not 3.3.5).
+Game server for the NobleNext WoW RP project: TrinityCore master + RoleplayCore + Eluna (C++20, CMake). Branch: `develop`. Retail client (not 3.3.5).
 This file is self-contained: do not go above this repository folder unless the user asks.
 
 ## Build / run
@@ -18,7 +18,7 @@ This file is self-contained: do not go above this repository folder unless the u
 - `src/server/game/LuaEngine/` - Eluna engine.
 - `src/server/scripts/Custom/` - **our C++ scripts**: `NobleNext/` (GM commands: Army, Battle, Gob*, Master, Pet, Phase, Time, Waypoints, Weather), `Poi/`, `RolePlayFunction/`; loader is `custom_script_loader.cpp`.
 - `src/server/scripts/CoreExtended/`, `DarkmoonIsland/` - custom zones and mini-games.
-- `sql/custom/<db>/` - incremental SQL (`auth, characters, hotfixes, roleplay, world`), including RoleplayCore files under each database's `Roleplay/` directory. Manual RoleplayCore SQL is in `sql/(MANUAL) RoleplayCore/`.
+- `sql/custom/<db>/` - our incremental SQL (`auth, characters, hotfixes, roleplay, world`); `sql/RoleplayCore/` - full RP install, run in order 1 -> 5.
 - `dep/`, `cmake/`, `contrib/` - upstream. Avoid edits unless required.
 
 ## Databases
