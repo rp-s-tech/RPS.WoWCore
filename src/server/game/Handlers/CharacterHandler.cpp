@@ -27,6 +27,7 @@
 #include "BattlegroundPackets.h"
 #include "CalendarMgr.h"
 #include "CharacterCache.h"
+#include "CharacterChange.h"
 #include "CharacterPackets.h"
 #include "HousingMgr.h"
 #include "Chat.h"
@@ -75,6 +76,7 @@
 #include "WorldSocket.h"
 #include <boost/circular_buffer.hpp>
 #include <sstream>
+#include <unordered_map>
 
 class LoginQueryHolder : public CharacterDatabaseQueryHolder
 {
@@ -1647,12 +1649,31 @@ void WorldSession::HandleCharDeleteOpcode(WorldPackets::Character::CharDelete& c
         SendRegionwideCharacterRestrictionsData(GuidVector(_legitCharacters.begin(), _legitCharacters.end()));
 }
 
+namespace
+{
+    // Both entry points run on the world thread. Session callbacks own the request,
+    // so even disconnecting during a query cannot leave a permanent lock.
+    std::unordered_map<uint32, std::weak_ptr<WorldPackets::Character::CharRaceOrFactionChangeInfo>> PendingCharacterChanges;
+
+    bool HasPendingCharacterChange(uint32 account)
+    {
+        auto itr = PendingCharacterChanges.find(account);
+        return itr != PendingCharacterChanges.end() && !itr->second.expired();
+    }
+}
+
 void WorldSession::HandlePlayerLoginOpcode(WorldPackets::Character::PlayerLogin& playerLogin)
 {
     if (PlayerLoading() || GetPlayer() != nullptr)
     {
         TC_LOG_ERROR("network", "Player tries to login again, AccountId = {}", GetAccountId());
         KickPlayer("WorldSession::HandlePlayerLoginOpcode Another client logging in");
+        return;
+    }
+
+    if (HasPendingCharacterChange(GetAccountId()))
+    {
+        SendPacket(WorldPackets::Character::CharacterLoginFailed(WorldPackets::Character::LoginFailureReason::Failed).Write());
         return;
     }
 
@@ -2781,8 +2802,15 @@ void WorldSession::HandleCharRaceOrFactionChangeOpcode(WorldPackets::Character::
         return;
     }
 
+    // A second confirmation must not run conversions against the same snapshot.
+    if (HasPendingCharacterChange(GetAccountId()))
+        return;
+
+    std::erase_if(PendingCharacterChanges, [](auto const& entry) { return entry.second.expired(); });
+    PendingCharacterChanges[GetAccountId()] = packet.RaceOrFactionChangeInfo;
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_RACE_OR_FACTION_CHANGE_INFOS);
     stmt->setUInt64(0, packet.RaceOrFactionChangeInfo->Guid.GetCounter());
+    stmt->setUInt32(1, GetAccountId());
 
     _queryProcessor.AddCallback(CharacterDatabase.AsyncQuery(stmt)
         .WithPreparedCallback([this, factionChangeInfo = std::move(packet.RaceOrFactionChangeInfo)](PreparedQueryResult result) mutable
@@ -2793,27 +2821,8 @@ void WorldSession::HandleCharRaceOrFactionChangeOpcode(WorldPackets::Character::
 
 void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPackets::Character::CharRaceOrFactionChangeInfo> factionChangeInfo, PreparedQueryResult result)
 {
-    if (!result)
-    {
-        SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
-        return;
-    }
-
-    // get the players old (at this moment current) race
     CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(factionChangeInfo->Guid);
-    if (!characterInfo)
-    {
-        SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
-        return;
-    }
-
-    std::string oldName = characterInfo->Name;
-    uint8 oldRace = characterInfo->Race;
-    uint8 oldGender = characterInfo->Sex;
-    uint8 playerClass = characterInfo->Class;
-    uint8 level = characterInfo->Level;
-
-    if (!sObjectMgr->GetPlayerInfo(factionChangeInfo->RaceID, playerClass))
+    if (!result || GetPlayer() || PlayerLoading() || !characterInfo || characterInfo->IsDeleted || characterInfo->AccountId != GetAccountId())
     {
         SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
         return;
@@ -2822,31 +2831,43 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
     Field* fields = result->Fetch();
     uint16 atLoginFlags = fields[0].GetUInt16();
     std::string knownTitlesStr = fields[1].GetString();
-    uint32 groupId             = fields[2].GetUInt32();
-    uint32 mapId               = fields[3].GetUInt16();
+    uint32 groupId = fields[2].GetUInt32();
+    uint32 mapId = fields[3].GetUInt16();
+    uint8 level = fields[4].GetUInt8();
+    uint8 playerClass = fields[5].GetUInt8();
+    std::string oldName = fields[6].GetString();
+    uint8 oldRace = fields[7].GetUInt8();
+    uint8 oldGender = fields[8].GetUInt8();
 
-    uint16 usedLoginFlag = (factionChangeInfo->FactionChange ? AT_LOGIN_CHANGE_FACTION : AT_LOGIN_CHANGE_RACE);
-    if (!(atLoginFlags & usedLoginFlag))
+    AtLoginFlags usedLoginFlag = factionChangeInfo->FactionChange ? AT_LOGIN_CHANGE_FACTION : AT_LOGIN_CHANGE_RACE;
+    if (!CharacterChange::CanApply(atLoginFlags, usedLoginFlag))
     {
         SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
         return;
     }
 
-    if (level < 10)
+    // A previously issued service can become impossible after a level or map change.
+    // Release just that service. Invalid choices below can instead be retried.
+    bool eligible = CharacterChange::IsEligible(level, playerClass, mapId);
+    if (!eligible || sArenaTeamMgr->GetArenaTeamByCaptain(factionChangeInfo->Guid))
+    {
+        ResponseCodes reason = eligible ? CHAR_CREATE_CHARACTER_ARENA_LEADER : CHAR_CREATE_RESTRICTED_RACECLASS;
+        CharacterDatabaseTransaction cancel = CharacterDatabase.BeginTransaction();
+        CharacterDatabasePreparedStatement* remove = CharacterDatabase.GetPreparedStatement(CHAR_UPD_REM_AT_LOGIN_FLAG);
+        remove->setUInt16(0, usedLoginFlag);
+        remove->setUInt64(1, factionChangeInfo->Guid.GetCounter());
+        cancel->Append(remove);
+        AddTransactionCallback(CharacterDatabase.AsyncCommitTransaction(cancel)).AfterComplete([this, factionChangeInfo, reason](bool success)
+        {
+            SendCharFactionChange(success ? reason : CHAR_CREATE_ERROR, factionChangeInfo.get());
+        });
+        return;
+    }
+
+    if (!sObjectMgr->GetPlayerInfo(factionChangeInfo->RaceID, playerClass) || !Player::IsValidGender(factionChangeInfo->SexID) ||
+        !ValidateAppearance(Races(factionChangeInfo->RaceID), Classes(playerClass), Gender(factionChangeInfo->SexID), MakeChrCustomizationChoiceRange(factionChangeInfo->Customizations)))
     {
         SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
-        return;
-    }
-
-    if (playerClass == CLASS_DEATH_KNIGHT && (level < 60 || mapId == 609))
-    {
-        SendCharFactionChange(CHAR_CREATE_RESTRICTED_RACECLASS, factionChangeInfo.get());
-        return;
-    }
-
-    if (MapEntry const* mapEntry = sMapStore.LookupEntry(mapId); mapEntry && mapEntry->GetFlags().HasFlag(MapFlags::NoRaceChangeOnThisMap))
-    {
-        SendCharFactionChange(CHAR_CREATE_RESTRICTED_RACECLASS, factionChangeInfo.get());
         return;
     }
 
@@ -2912,12 +2933,6 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
         }
     }
 
-    if (sArenaTeamMgr->GetArenaTeamByCaptain(factionChangeInfo->Guid))
-    {
-        SendCharFactionChange(CHAR_CREATE_CHARACTER_ARENA_LEADER, factionChangeInfo.get());
-        return;
-    }
-
     // All checks are fine, deal with race change now
     ObjectGuid::LowType lowGuid = factionChangeInfo->Guid.GetCounter();
 
@@ -2929,13 +2944,15 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
 
     // Name Change and update atLogin flags
     {
-        CharacterDatabase.EscapeString(factionChangeInfo->Name);
-
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_NAME_AT_LOGIN);
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NAME_BY_GUID);
         stmt->setString(0, factionChangeInfo->Name);
-        stmt->setUInt16(1, uint16((atLoginFlags | AT_LOGIN_RESURRECT) & ~usedLoginFlag));
-        stmt->setUInt64(2, lowGuid);
+        stmt->setUInt64(1, lowGuid);
+        trans->Append(stmt);
 
+        // OfflineResurrect already adds AT_LOGIN_RESURRECT. Keep all other pending flags.
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_REM_AT_LOGIN_FLAG);
+        stmt->setUInt16(0, usedLoginFlag);
+        stmt->setUInt64(1, lowGuid);
         trans->Append(stmt);
 
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHAR_DECLINED_NAME);
@@ -2952,20 +2969,9 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
     // Race Change
     {
         stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_RACE);
-        stmt->setUInt8(0, factionChangeInfo->RaceID);
-        stmt->setUInt16(1, PLAYER_EXTRA_HAS_RACE_CHANGED);
-        stmt->setUInt64(2, lowGuid);
-
-        trans->Append(stmt);
-
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_GENDER);
-        stmt->setUInt8(0, factionChangeInfo->SexID);
-        stmt->setUInt64(1, lowGuid);
-
+        CharacterChange::BindRaceUpdate(*stmt, factionChangeInfo->RaceID, factionChangeInfo->SexID, lowGuid);
         trans->Append(stmt);
     }
-
-    sCharacterCache->UpdateCharacterData(factionChangeInfo->Guid, factionChangeInfo->Name, factionChangeInfo->SexID, factionChangeInfo->RaceID);
 
     if (oldRace != factionChangeInfo->RaceID)
     {
@@ -3350,11 +3356,35 @@ void WorldSession::HandleCharRaceOrFactionChangeCallback(std::shared_ptr<WorldPa
         }
     }
 
-    CharacterDatabase.CommitTransaction(trans);
+    AddTransactionCallback(CharacterDatabase.AsyncCommitTransaction(trans)).AfterComplete([this, factionChangeInfo, oldRace, usedLoginFlag](bool success)
+    {
+        if (!success)
+        {
+            SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
+            return;
+        }
 
-    TC_LOG_DEBUG("entities.player", "{} (IP: {}) changed race from {} to {}", GetPlayerInfo(), GetRemoteAddress(), oldRace, factionChangeInfo->RaceID);
+        // A successful commit alone does not guarantee that the UPDATE matched the character.
+        CharacterDatabasePreparedStatement* verify = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_RACE_OR_FACTION_CHANGE_INFOS);
+        verify->setUInt64(0, factionChangeInfo->Guid.GetCounter());
+        verify->setUInt32(1, GetAccountId());
+        _queryProcessor.AddCallback(CharacterDatabase.AsyncQuery(verify).WithPreparedCallback([this, factionChangeInfo, oldRace, usedLoginFlag](PreparedQueryResult saved)
+        {
+            Field const* row = saved ? saved->Fetch() : nullptr;
+            if (!row || (row[0].GetUInt16() & usedLoginFlag) || row[6].GetStringView() != factionChangeInfo->Name ||
+                row[7].GetUInt8() != factionChangeInfo->RaceID || row[8].GetUInt8() != factionChangeInfo->SexID ||
+                !(row[9].GetUInt16() & PLAYER_EXTRA_HAS_RACE_CHANGED))
+            {
+                TC_LOG_ERROR("entities.player", "Could not verify race change for {}", factionChangeInfo->Guid.ToString());
+                SendCharFactionChange(CHAR_CREATE_ERROR, factionChangeInfo.get());
+                return;
+            }
 
-    SendCharFactionChange(RESPONSE_SUCCESS, factionChangeInfo.get());
+            sCharacterCache->UpdateCharacterData(factionChangeInfo->Guid, factionChangeInfo->Name, factionChangeInfo->SexID, factionChangeInfo->RaceID);
+            TC_LOG_DEBUG("entities.player", "{} changed race from {} to {}", factionChangeInfo->Guid.ToString(), oldRace, factionChangeInfo->RaceID);
+            SendCharFactionChange(RESPONSE_SUCCESS, factionChangeInfo.get());
+        }));
+    });
 }
 
 void WorldSession::HandleRandomizeCharNameOpcode(WorldPackets::Character::GenerateRandomCharacterName& packet)

@@ -22568,7 +22568,9 @@ void RemoveShapeshiftFormRaceCustomizations(CharacterDatabaseTransaction trans, 
     {
         if (ChrCustomizationReqEntry const* customizationReq = sChrCustomizationReqStore.LookupEntry(choice->ChrCustomizationReqID))
         {
-            if (!customizationReq->RaceMask.HasRace(newRace))
+            // An empty mask is unrestricted. A race change must not discard
+            // a shared barber appearance just because it has other requirements.
+            if (!customizationReq->RaceMask.IsEmpty() && !customizationReq->RaceMask.HasRace(newRace))
             {
                 CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_CUSTOMIZATION_CHOICE);
                 stmt->setUInt64(0, guid);

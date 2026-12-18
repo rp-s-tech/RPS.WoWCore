@@ -24,12 +24,15 @@ EndScriptData */
 
 #include "ScriptMgr.h"
 #include "AccountMgr.h"
+#include "ArenaTeamMgr.h"
 #include "CharacterCache.h"
+#include "CharacterChange.h"
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
 #include "Log.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "PlayerDump.h"
@@ -416,67 +419,123 @@ public:
 
     static bool HandleCharacterChangeFactionCommand(ChatHandler* handler, Optional<PlayerIdentifier> player)
     {
-        if (!player)
-            player = PlayerIdentifier::FromTarget(handler);
-        if (!player)
-            return false;
-
-        CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(player->GetGUID());
-        if (!characterInfo)
-            return false;
-
-        if (characterInfo->Level < 10)
-        {
-            handler->PSendSysMessage(LANG_CHANGEFACTION_NOT_ELIGIBLE_10);
-            handler->SetSentErrorMessage(true);
-            return false;
-        }
-
-        if (characterInfo->Class == CLASS_DEATH_KNIGHT && characterInfo->Level < 60)
-        {
-            handler->PSendSysMessage(LANG_CHANGEFACTION_NOT_ELIGIBLE_60);
-            handler->SetSentErrorMessage(true);
-            return false;
-        }
-
-        if (Player* target = player->GetConnectedPlayer())
-        {
-            handler->PSendSysMessage(LANG_CUSTOMIZE_PLAYER, handler->GetNameLink(target).c_str());
-            target->SetAtLoginFlag(AT_LOGIN_CHANGE_FACTION);
-        }
-        else
-        {
-            handler->PSendSysMessage(LANG_CUSTOMIZE_PLAYER_GUID, handler->playerLink(*player).c_str(), player->GetGUID().ToString().c_str());
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_ADD_AT_LOGIN_FLAG);
-            stmt->setUInt16(0, uint16(AT_LOGIN_CHANGE_FACTION));
-            stmt->setUInt64(1, player->GetGUID().GetCounter());
-            CharacterDatabase.Execute(stmt);
-        }
-
-        return true;
+        return RequestCharacterChange(handler, std::move(player), AT_LOGIN_CHANGE_FACTION);
     }
 
     static bool HandleCharacterChangeRaceCommand(ChatHandler* handler, Optional<PlayerIdentifier> player)
+    {
+        return RequestCharacterChange(handler, std::move(player), AT_LOGIN_CHANGE_RACE);
+    }
+
+    static bool RequestCharacterChange(ChatHandler* handler, Optional<PlayerIdentifier> player, AtLoginFlags service)
     {
         if (!player)
             player = PlayerIdentifier::FromTarget(handler);
         if (!player)
             return false;
 
-        if (Player* target = player->GetConnectedPlayer())
+        ObjectGuid guid = player->GetGUID();
+        CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(guid);
+        if (!characterInfo || characterInfo->IsDeleted)
+            return false;
+
+        Player* target = player->GetConnectedPlayer();
+        uint8 level = target ? target->GetLevel() : characterInfo->Level;
+        uint8 playerClass = target ? target->GetClass() : characterInfo->Class;
+        if (level < 10 || (playerClass == CLASS_DEATH_KNIGHT && level < 60))
         {
-            handler->PSendSysMessage(LANG_CUSTOMIZE_PLAYER, handler->GetNameLink(target).c_str());
-            target->SetAtLoginFlag(AT_LOGIN_CHANGE_RACE);
-        }
-        else
-        {
-            handler->PSendSysMessage(LANG_CUSTOMIZE_PLAYER_GUID, handler->playerLink(*player).c_str(), player->GetGUID().ToString().c_str());
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_ADD_AT_LOGIN_FLAG);
-            stmt->setUInt16(0, uint16(AT_LOGIN_CHANGE_RACE));
-            stmt->setUInt64(1, player->GetGUID().GetCounter());
-            CharacterDatabase.Execute(stmt);
+            handler->SendSysMessage(level < 10 ? LANG_CHANGEFACTION_NOT_ELIGIBLE_10 : LANG_CHANGEFACTION_NOT_ELIGIBLE_60);
+            handler->SetSentErrorMessage(true);
+            return false;
         }
 
+        if (sArenaTeamMgr->GetArenaTeamByCaptain(guid))
+        {
+            handler->SendSysMessage("Сначала передайте капитанство в команде арены.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        if (target)
+        {
+            if (target->HasAtLoginFlag(CharacterChange::Services) || !CharacterChange::IsEligible(level, playerClass, target->GetMapId()))
+            {
+                handler->SendSysMessage("На текущей карте смена недоступна или персонажу уже назначено изменение внешности, расы или фракции.");
+                handler->SetSentErrorMessage(true);
+                return false;
+            }
+
+            target->SetAtLoginFlag(service);
+            handler->PSendSysMessage(LANG_CUSTOMIZE_PLAYER, handler->GetNameLink(target).c_str());
+            return true;
+        }
+
+        // Offline map and pending services are not in CharacterCache. Never retain the command handler.
+        uint32 account = characterInfo->AccountId;
+        if (!handler->GetSession())
+        {
+            // Console has no session queue. Recheck the map when the service is redeemed.
+            CharacterDatabase.Execute(Trinity::StringFormat(
+                "UPDATE characters SET at_login = at_login | {} WHERE guid = {} AND account = {} AND online = 0 AND deleteDate IS NULL "
+                "AND (at_login & {}) = 0 AND level >= 10 AND (class <> {} OR (level >= 60 AND map <> 609))",
+                uint16(service), guid.GetCounter(), account, uint16(CharacterChange::Services), uint8(CLASS_DEATH_KNIGHT)).c_str());
+            handler->PSendSysMessage("Запрос на смену для %s передан в очередь.", handler->playerLink(*player).c_str());
+            return true;
+        }
+
+        ObjectGuid issuer = handler->GetPlayer()->GetGUID();
+        auto readTarget = [guid, account]()
+        {
+            CharacterDatabasePreparedStatement* query = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHAR_RACE_OR_FACTION_CHANGE_INFOS);
+            query->setUInt64(0, guid.GetCounter());
+            query->setUInt32(1, account);
+            return CharacterDatabase.AsyncQuery(query);
+        };
+        WorldSession* session = handler->GetSession();
+        session->GetQueryProcessor().AddCallback(readTarget().WithPreparedCallback([guid, account, issuer, service, session, readTarget](PreparedQueryResult result)
+        {
+            Field const* row = result ? result->Fetch() : nullptr;
+            if (!row || ObjectAccessor::FindConnectedPlayer(guid) || (row[0].GetUInt16() & CharacterChange::Services) ||
+                !CharacterChange::IsEligible(row[4].GetUInt8(), row[5].GetUInt8(), row[3].GetUInt16()))
+            {
+                if (Player* gm = ObjectAccessor::FindConnectedPlayer(issuer))
+                    ChatHandler(gm->GetSession()).PSendSysMessage("Смена недоступна для %s. Проверьте карту, уровень и уже назначенные изменения.", guid.ToString().c_str());
+                else
+                    TC_LOG_INFO("commands.gm", "Character change unavailable for {}", guid.ToString());
+                return;
+            }
+
+            // All substitutions are numbers. Recheck the snapshot if a second GM or login raced this request.
+            CharacterDatabaseTransaction grant = CharacterDatabase.BeginTransaction();
+            grant->PAppend(
+                "UPDATE characters SET at_login = at_login | {} WHERE guid = {} AND account = {} AND online = 0 AND deleteDate IS NULL "
+                "AND (at_login & {}) = 0 AND map = {} AND level = {} AND class = {}",
+                uint16(service), guid.GetCounter(), account, uint16(CharacterChange::Services),
+                row[3].GetUInt16(), row[4].GetUInt8(), row[5].GetUInt8());
+
+            session->AddTransactionCallback(CharacterDatabase.AsyncCommitTransaction(grant)).AfterComplete([session, issuer, service, readTarget, guid](bool success)
+            {
+                if (!success)
+                {
+                    if (Player* gm = ObjectAccessor::FindConnectedPlayer(issuer))
+                        ChatHandler(gm->GetSession()).SendSysMessage("Не удалось сохранить изменение персонажа.");
+                    return;
+                }
+
+                session->GetQueryProcessor().AddCallback(readTarget().WithPreparedCallback([issuer, service, guid](PreparedQueryResult saved)
+                {
+                    if (Player* gm = ObjectAccessor::FindConnectedPlayer(issuer))
+                    {
+                        ChatHandler reply(gm->GetSession());
+                        if (saved && CharacterChange::CanApply(saved->Fetch()[0].GetUInt16(), service))
+                            reply.PSendSysMessage(LANG_CUSTOMIZE_PLAYER_GUID, saved->Fetch()[6].GetString().c_str(), guid.ToString().c_str());
+                        else
+                            reply.SendSysMessage("Не удалось подтвердить назначение. Проверьте, не вошёл ли персонаж в игру.");
+                    }
+                }));
+            });
+        }));
+        handler->PSendSysMessage("Запрос на смену для %s отправлен на проверку.", handler->playerLink(*player).c_str());
         return true;
     }
 
