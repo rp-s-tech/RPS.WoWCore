@@ -43,6 +43,7 @@
 #include "Pet.h"
 #include "PhasingHandler.h"
 #include "ReputationMgr.h"
+#include "RpsRacialForm.h"
 #include "PathGenerator.h"
 #include "SkillDiscovery.h"
 #include "SpellAuraEffects.h"
@@ -3084,7 +3085,7 @@ class spell_gen_revive_self : public SpellScript
 };
 enum RunningWildMountIds
 {
-    SPELL_ALTERED_FORM          = 97709
+    SPELL_ALTERED_FORM          = RpsRacialForm::AlteredForm
 };
 
 class spell_gen_running_wild : public SpellScript
@@ -3133,6 +3134,11 @@ class spell_gen_running_wild_aura : public AuraScript
 
 class spell_gen_two_forms : public SpellScript
 {
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_ALTERED_FORM });
+    }
+
     SpellCastResult CheckCast()
     {
         if (GetCaster()->IsInCombat())
@@ -3157,6 +3163,9 @@ class spell_gen_two_forms : public SpellScript
     {
         Unit* target = GetHitUnit();
         PreventHitDefaultEffect(effIndex);
+        if (target != GetCaster())
+            return;
+
         if (target->GetOwnedAura(SPELL_ALTERED_FORM, target->GetGUID()))
             target->RemoveOwnedAura(SPELL_ALTERED_FORM, target->GetGUID());
         else    // Basepoints 1 for this aura control whether to trigger transform transition animation or not.

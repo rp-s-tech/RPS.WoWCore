@@ -72,6 +72,7 @@
 #include "PlayerAI.h"
 #include "QuestDef.h"
 #include "RBAC.h"
+#include "RpsRacialForm.h"
 #include "Spell.h"
 #include "ScheduledChangeAI.h"
 #include "SpellAuraEffects.h"
@@ -3571,6 +3572,19 @@ Aura* Unit::_TryStackingOrRefreshingExistingAura(AuraCreateInfo& createInfo)
     return nullptr;
 }
 
+static void RefreshRacialForm(Unit* unit)
+{
+    Player* player = unit->ToPlayer();
+    if (!player || !player->IsInWorld() || player->IsDuringRemoveFromWorld() || !RpsRacialForm::ToggleSpell(player->GetRace()))
+        return;
+
+    // The racial state still changes underneath another appearance. Its removal
+    // will resolve the current form without having to cancel or reapply the morph.
+    if (!player->GetTransformSpell() && player->GetShapeshiftForm() == FORM_NONE &&
+        !player->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE) && !player->GetAppearanceMorph())
+        player->RestoreDisplayId(player->IsMounted());
+}
+
 void Unit::_AddAura(UnitAura* aura, Unit* caster)
 {
     ASSERT(!m_cleanupDone);
@@ -3580,6 +3594,11 @@ void Unit::_AddAura(UnitAura* aura, Unit* caster)
 
     if (aura->IsRemoved())
         return;
+
+    // The party buff can be supplied by another Dracthyr. Track ownership of
+    // the source aura, independently of which buff reaches the caster.
+    if (aura->GetId() == RpsRacialForm::Visage && aura->GetCasterGUID() == GetGUID() && !HasAuraType(SPELL_AURA_WORGEN_ALTERED_FORM))
+        RefreshRacialForm(this);
 
     aura->SetIsSingleTarget(caster && aura->GetSpellInfo()->IsSingleTarget());
     if (aura->IsSingleTarget())
@@ -3869,6 +3888,10 @@ void Unit::_RegisterAuraEffect(AuraEffect* aurEff, bool apply)
     }
     else
         Trinity::Containers::Lists::RemoveUnique(m_modAuras[aurEff->GetAuraType()], aurEff);
+
+    // Includes forced forms (Darkflight) as well as manual toggles.
+    if (aurEff->GetAuraType() == SPELL_AURA_WORGEN_ALTERED_FORM)
+        RefreshRacialForm(this);
 }
 
 // All aura base removes should go through this function!
@@ -3883,6 +3906,9 @@ void Unit::RemoveOwnedAura(AuraMap::iterator& i, AuraRemoveMode removeMode)
 
     m_ownedAuras.erase(i);
     m_removedAuras.push_front(aura);
+
+    if (aura->GetId() == RpsRacialForm::Visage && aura->GetCasterGUID() == GetGUID() && !HasAuraType(SPELL_AURA_WORGEN_ALTERED_FORM))
+        RefreshRacialForm(this);
 
     // Unregister single target aura
     if (aura->IsSingleTarget())
@@ -11144,11 +11170,27 @@ void Unit::RestoreDisplayId(bool ignorePositiveAurasPreventingMounting /*= false
     }
 
     if (Player const* player = ToPlayer())
+    {
         if (uint32 displayId = player->GetAppearanceMorph())
         {
             SetDisplayIdInternal(displayId, false, player->GetActiveAppearanceSlot() != 0);
             return;
         }
+
+        // Keep the native display and RP slots intact. Use the character model
+        // for the race's alternate customization, including its original gender.
+        uint8 race = player->GetRace();
+        if (RpsRacialForm::ToggleSpell(race) && RpsRacialForm::UseUnalteredModel(race,
+            HasAuraType(SPELL_AURA_WORGEN_ALTERED_FORM), GetOwnedAura(RpsRacialForm::Visage, GetGUID()) != nullptr))
+        {
+            if (ChrRacesEntry const* entry = sChrRacesStore.LookupEntry(race); entry && entry->UnalteredVisualRaceID > 0)
+                if (ChrModelEntry const* model = sDB2Manager.GetChrModel(uint8(entry->UnalteredVisualRaceID), player->GetNativeGender()); model && model->DisplayID)
+                {
+                    SetDisplayId(model->DisplayID);
+                    return;
+                }
+        }
+    }
 
     SetDisplayId(GetNativeDisplayId());
 }

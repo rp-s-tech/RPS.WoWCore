@@ -21,6 +21,7 @@
 #include "DB2Stores.h"
 #include "PathGenerator.h"
 #include "Player.h"
+#include "RpsRacialForm.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
@@ -34,7 +35,7 @@
 
 enum EvokerSpells
 {
-	SPELL_EVOKER_AZURE_SWEEP_BUFF               = 1265871,
+    SPELL_EVOKER_AZURE_SWEEP_BUFF               = 1265871,
     SPELL_EVOKER_AZURE_SWEEP                    = 1265872,
     SPELL_EVOKER_ETERNITY_SURGE_VISUAL          = 359090,
     SPELL_EVOKER_RISING_FURY_TALENT             = 1271687,
@@ -51,13 +52,13 @@ enum EvokerSpells
     SPELL_EVOKER_ETERNITY_SURGE_DAMAGE          = 359077,
     SPELL_EVOKER_ETERNITYS_SPAN                 = 375757,
     SPELL_EVOKER_PYRE_DAMAGE                    = 357212,
-	SPELL_EVOKER_CONSUME_FLAME                  = 444088,
+    SPELL_EVOKER_CONSUME_FLAME                  = 444088,
     SPELL_EVOKER_CONSUME_FLAME_DAMAGE           = 444089,
     SPELL_EVOKER_FIRE_BREATH_DOT                = 357209,
-    SPELL_VISAGE                                = 372014,
-    SPELL_ALTERED_FORM                          = 97709,
+    SPELL_VISAGE                                = RpsRacialForm::Visage,
+    SPELL_ALTERED_FORM                          = RpsRacialForm::AlteredForm,
     SPELL_HATRED                                = 118328,
-	SPELL_EVOKER_DEEP_BREATH                    = 357210,
+    SPELL_EVOKER_DEEP_BREATH                    = 357210,
     SPELL_EVOKER_DEEP_BREATH_INFLIGHT           = 362010,
 };
 
@@ -318,30 +319,27 @@ class spell_evo_soar : public SpellScript
 // 351239 - Visage (Racial)
 class spell_evo_cosmic_visage : public SpellScript
 {
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_VISAGE, SPELL_ALTERED_FORM });
+    }
+
     void HandleOnCast()
     {
         Unit* caster = GetCaster();
 
-        // Visage is also a party aura. Only our own source toggles our form.
-        if (caster->GetOwnedAura(SPELL_VISAGE, caster->GetGUID()))
-        {
-            caster->RemoveOwnedAura(SPELL_VISAGE, caster->GetGUID());
-            caster->CastSpell(caster, SPELL_ALTERED_FORM, true);
-        }
-        else
-        {
-            caster->RemoveOwnedAura(SPELL_ALTERED_FORM, caster->GetGUID());
-            caster->CastSpell(caster, SPELL_VISAGE, true);
-        }
-        caster->SendPlaySpellVisual(caster, SPELL_HATRED, 0, 0, 60, false);
+        // Keep our previous form if the new aura fails. A party member's
+        // Visage is not our source and must never be toggled or removed.
+        bool ownVisage = caster->GetOwnedAura(SPELL_VISAGE, caster->GetGUID()) != nullptr;
+        uint32 next = ownVisage ? SPELL_ALTERED_FORM : SPELL_VISAGE;
+        if (caster->CastSpell(caster, next, true) != SPELL_CAST_OK || !caster->GetOwnedAura(next, caster->GetGUID()))
+            return;
 
-        // The altered-form aura selects the racial customization. A fixed NPC
-        // display would replace both the player's choices and any RP appearance.
-        if (!caster->GetTransformSpell() && caster->GetShapeshiftForm() == FORM_NONE && !caster->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE))
-            caster->RestoreDisplayId(caster->IsMounted());
+        caster->RemoveOwnedAura(ownVisage ? SPELL_VISAGE : SPELL_ALTERED_FORM, caster->GetGUID());
+        caster->SendPlaySpellVisual(caster, SPELL_HATRED, 0, 0, 60, false);
     }
 
-    void Register()
+    void Register() override
     {
         OnCast += SpellCastFn(spell_evo_cosmic_visage::HandleOnCast);
     }
@@ -430,9 +428,9 @@ class spell_evo_eternity_surge : public SpellScript
             CastSpellExtraArgs(TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_DONT_REPORT_CAST_ERROR)
                 .SetTriggeringSpell(GetSpell()));
     }
-	
-	mutable bool _fired = false;
-	
+
+    mutable bool _fired = false;
+
     void Register() override
     {
         OnEmpowerCompleted += SpellOnEmpowerStageCompletedFn(spell_evo_eternity_surge::OnComplete);
@@ -693,15 +691,15 @@ class spell_evo_deep_breath : public SpellScript
 
 void AddSC_evoker_spell_scripts_core_extended()
 {
-	RegisterSpellScript(spell_evo_pyre_damage);
+    RegisterSpellScript(spell_evo_pyre_damage);
     RegisterSpellScript(spell_evo_consume_flame_damage);
     RegisterSpellScript(spell_evo_soar);
     RegisterSpellScript(spell_evo_cosmic_visage);
-	RegisterSpellScript(spell_evo_scintillation);
+    RegisterSpellScript(spell_evo_scintillation);
     RegisterSpellScript(spell_evo_scintillation_proc);
     RegisterSpellScript(spell_evo_eternity_surge_base);
     RegisterSpellScript(spell_evo_eternity_surge);
-	RegisterSpellScript(spell_evo_eternity_surge_damage);
+    RegisterSpellScript(spell_evo_eternity_surge_damage);
     RegisterSpellScript(spell_evo_azure_sweep);
 #ifdef RPS_ENABLE_LEGACY_COREEXTENDED_SPELL_CONFLICTS
     RegisterSpellScript(spell_evo_landslide);

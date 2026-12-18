@@ -15,6 +15,7 @@
 #ifdef ELUNA
 #include "ElunaTemplate.h"
 #include "LuaEngine.h"
+#include "RpsRacialForm.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "SpellScript.h"
@@ -80,6 +81,19 @@ namespace RoleplayCore::NobleNext
         {
             bool enabled = sWorld->getBoolConfig(CONFIG_RPS_PERMANENT_APPEARANCE);
             player->RestoreSavedAppearanceSlot(enabled);
+
+            if (uint32 toggle = RpsRacialForm::ToggleSpell(player->GetRace()))
+            {
+                // RP characters skip the racial introduction. Keep this fallback
+                // dependent so it cannot follow a character through a race change.
+                if (!player->HasSpell(toggle) && sSpellMgr->GetSpellInfo(toggle, DIFFICULTY_NONE))
+                    player->LearnSpell(toggle, true, 0, true);
+
+                if (!player->GetTransformSpell() && player->GetShapeshiftForm() == FORM_NONE &&
+                    !player->HasUnitFlag2(UNIT_FLAG2_MIRROR_IMAGE) && !player->GetAppearanceMorph())
+                    player->RestoreDisplayId(player->IsMounted());
+            }
+
             if (!enabled)
                 return;
 

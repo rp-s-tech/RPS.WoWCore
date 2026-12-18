@@ -55,12 +55,21 @@ enum RunningWildMountIds
 // 406090 - Calm the Wolf
 class spell_gen_calm_the_wolf : public AuraScript
 {
+    bool _wasInCombat = false;
+
     void HandlePeriodic(AuraEffect const* /*aurEff*/)
     {
         PreventDefaultAction();
 
         Unit* target = GetTarget();
-        if (target->IsInCombat())
+        // Calm the Wolf reverts on leaving combat, not on every tick after
+        // a manual Two Forms cast or a login outside combat.
+        bool const inCombat = target->IsInCombat();
+        if (_wasInCombat == inCombat)
+            return;
+
+        _wasInCombat = inCombat;
+        if (inCombat)
             target->CastSpell(target, SPELL_ALTERED_FORM, true);
         else
             target->RemoveOwnedAura(SPELL_ALTERED_FORM, target->GetGUID());
