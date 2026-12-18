@@ -63,7 +63,7 @@ namespace RoleplayCore::NobleNext
             return;
 
         creature->SetEmoteState(static_cast<Emote>(pose.Animation));
-        // The spawn's scale is loaded separately. Replaying a pose must not undo .npc set scale.
+        // Replaying a pose must not undo the current spawn scale.
 
         if (pose.Mount)
             creature->Mount(pose.Mount);
@@ -221,8 +221,7 @@ namespace RoleplayCore::NobleNext
         auto transaction = WorldDatabase.BeginTransaction();
         transaction->PAppend(
             "INSERT INTO creature_extra_data (guid, size) SELECT guid, {} FROM creature WHERE guid = {} AND id = {} "
-            "ON DUPLICATE KEY UPDATE size = VALUES(size)",
-            pose.Size, pose.SpawnId, pose.Entry);
+            "ON DUPLICATE KEY UPDATE size = VALUES(size)", pose.Size, pose.SpawnId, pose.Entry);
         transaction->PAppend(
             "REPLACE INTO `saved_npc` (`entry`, `guid`, `animation`, `size`, `mount`, `byte1`, `byte2`, `auras`, `gm_account_id`) "
             "SELECT id, guid, {}, {}, {}, {}, {}, '0', {} FROM creature WHERE guid = {} AND id = {}",

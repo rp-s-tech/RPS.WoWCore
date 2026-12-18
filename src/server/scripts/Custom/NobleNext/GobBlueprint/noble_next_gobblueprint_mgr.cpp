@@ -46,14 +46,15 @@ namespace
         return Trinity::StringFormat("{}", int32(difficulty));
     }
 
-    void AppendGameObjectInsert(WorldDatabaseTransaction& trans, ObjectGuid::LowType spawnId, uint32 entry,
-        uint32 mapId, Difficulty difficulty, Position const& pos, QuaternionData const& rot)
+    void AppendGameObjectInsert(WorldDatabaseTransaction& trans, GameObjectData const& data, Difficulty difficulty)
     {
+        Position const& pos = data.spawnPoint;
+        QuaternionData const& rot = data.rotation;
         WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_INS_GAMEOBJECT);
         uint8 index = 0;
-        stmt->setUInt64(index++, spawnId);
-        stmt->setUInt32(index++, entry);
-        stmt->setUInt16(index++, uint16(mapId));
+        stmt->setUInt64(index++, data.spawnId);
+        stmt->setUInt32(index++, data.id);
+        stmt->setUInt16(index++, uint16(data.mapId));
         stmt->setString(index++, DifficultyCsv(difficulty));
         stmt->setUInt8(index++, 0);          // phaseUseFlags
         stmt->setUInt32(index++, 0);         // PhaseId (legacy)
@@ -71,12 +72,17 @@ namespace
         stmt->setUInt8(index++, 255);        // animprogress
         stmt->setUInt8(index++, uint8(GO_STATE_READY));
         stmt->setString(index++, std::string()); // ScriptName
-        stmt->setNull(index);                // StringId
-        // Blueprint spawns use the default size and visibility without an extra-data row.
+        stmt->setNull(index++);              // StringId
+        trans->Append(stmt);
+
+        stmt = WorldDatabase.GetPreparedStatement(WORLD_REP_GAMEOBJECT_EXTRA_DATA);
+        stmt->setUInt64(0, data.spawnId);
+        stmt->setFloat(1, data.size);
+        stmt->setFloat(2, data.visibility);
         trans->Append(stmt);
     }
 
-    void FillStagedGameObjectData(ObjectGuid::LowType spawnId, uint32 entry, uint32 mapId,
+    GameObjectData const& FillStagedGameObjectData(ObjectGuid::LowType spawnId, uint32 entry, uint32 mapId,
         Difficulty difficulty, Position const& pos, QuaternionData const& rot)
     {
         GameObjectData& data = sObjectMgr->NewOrExistGameObjectData(spawnId);
@@ -93,6 +99,7 @@ namespace
         data.size = -1.0f;
         if (!data.spawnGroupData)
             data.spawnGroupData = sObjectMgr->GetDefaultSpawnGroup();
+        return data;
     }
 
     char const* PartTypeToSql(GobBlueprintPartType type)
@@ -1703,9 +1710,6 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
         return false;
     }
 
-    for (StagedSpawn const& s : job->Staged)
-        FillStagedGameObjectData(s.SpawnId, s.Entry, job->MapId, job->Difficulty, s.WorldPos, s.WorldRot);
-
     job->SqlChunks = uint32((job->Staged.size() + GOBGROUP_SQL_CHUNK_SIZE - 1) / GOBGROUP_SQL_CHUNK_SIZE);
     if (!StartWorldTransaction(*job))
     {
@@ -1730,7 +1734,8 @@ bool GobBlueprintMgr::StartWorldTransaction(SpawnJob& job)
         for (size_t i = offset; i < end; ++i)
         {
             StagedSpawn const& s = job.Staged[i];
-            AppendGameObjectInsert(trans, s.SpawnId, s.Entry, job.MapId, job.Difficulty, s.WorldPos, s.WorldRot);
+            GameObjectData const& data = FillStagedGameObjectData(s.SpawnId, s.Entry, job.MapId, job.Difficulty, s.WorldPos, s.WorldRot);
+            AppendGameObjectInsert(trans, data, job.Difficulty);
         }
     }
 
@@ -1869,6 +1874,9 @@ void GobBlueprintMgr::CompensateWorld(SpawnJob& job)
     for (StagedSpawn const& s : job.Staged)
     {
         WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_GAMEOBJECT);
+        stmt->setUInt64(0, s.SpawnId);
+        trans->Append(stmt);
+        stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_GAMEOBJECT_EXTRA_DATA);
         stmt->setUInt64(0, s.SpawnId);
         trans->Append(stmt);
     }

@@ -1866,7 +1866,7 @@ bool GobGroupMgr::StartJobDb(GroupJob& job)
     {
         size_t const end = std::min(offset + GOBGROUP_SQL_CHUNK_SIZE, job.PendingSizes.size());
         std::ostringstream sizeCase, inList;
-        sizeCase << "size = CASE guid";
+        sizeCase << "CASE guid";
         for (size_t i = offset; i < end; ++i)
         {
             std::string const guid = Trinity::StringFormat("{}", job.PendingSizes[i].first);
@@ -1877,7 +1877,10 @@ bool GobGroupMgr::StartJobDb(GroupJob& job)
             inList << guid;
         }
         sizeCase << " END";
-        trans->Append(Trinity::StringFormat("UPDATE gameobject SET {} WHERE guid IN ({})",
+        // Only existing spawns get a size override. Preserve any per-spawn visibility.
+        trans->Append(Trinity::StringFormat(
+            "INSERT INTO gameobject_extra_data (guid, size) SELECT guid, {} FROM gameobject WHERE guid IN ({}) "
+            "ON DUPLICATE KEY UPDATE size = VALUES(size)",
             sizeCase.str(), inList.str()).c_str());
     }
     job.Phase = JobPhase::DbPending;
