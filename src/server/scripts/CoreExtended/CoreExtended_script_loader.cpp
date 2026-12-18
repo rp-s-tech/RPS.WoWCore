@@ -39,7 +39,6 @@ void AddSC_rogue_spell_scripts_core_extended();
 void AddSC_shaman_spell_scripts_core_extended();
 void AddSC_warlock_spell_scripts_core_extended();
 void AddSC_warrior_spell_scripts_core_extended();
-void AddSC_housing_spell_scripts_core_extended();
 
 // #################################################### //
 // Add in AddCoreExtendedScripts(){ .. } without void. //
@@ -85,5 +84,4 @@ void AddCoreExtendedScripts()
     AddSC_shaman_spell_scripts_core_extended();
     AddSC_warlock_spell_scripts_core_extended();
     AddSC_warrior_spell_scripts_core_extended();
-    AddSC_housing_spell_scripts_core_extended();
 }
