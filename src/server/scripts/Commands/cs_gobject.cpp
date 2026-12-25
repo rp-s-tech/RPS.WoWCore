@@ -118,7 +118,7 @@ class gobject_commandscript : public CommandScript
         return "none";
     }
 
-    static void PrintGameObjectSpawnDetail(ChatHandler* handler, Player* player, ObjectGuid::LowType guidLow,
+    static void PrintGameObjectSpawnDetail(ChatHandler* handler, ObjectGuid::LowType guidLow,
         uint32 entry, float x, float y, float z, float o, uint32 mapId, uint32 phaseId, uint32 phaseGroup)
     {
         GameObjectTemplate const* objectInfo = sObjectMgr->GetGameObjectTemplate(entry);
@@ -130,8 +130,7 @@ class gobject_commandscript : public CommandScript
 
         handler->PSendSysMessage(LANG_GAMEOBJECT_DETAIL, std::to_string(guidLow).c_str(), objectInfo->name.c_str(),
             std::to_string(guidLow).c_str(), entry, x, y, z, mapId, o, phaseId, phaseGroup);
-        handler->PSendSysMessage("%s", RoleplayCommandPhaseGuard::FormatPhaseTag(
-            RoleplayCommandPhaseGuard::GetSpawnPhaseId(player, RoleplayPhaseSpawnType::GameObject, guidLow)).c_str());
+        handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, guidLow, mapId));
         handler->PSendSysMessage("Owner account: %s", ResolveOwnerAccountLabel(guidLow).c_str());
         if (Optional<GameObjectTeleport> const teleport = sGameObjectSettingsMgr.GetTeleport(guidLow))
             handler->PSendSysMessage("Поведение: телепорт (карта %u, X: %.2f Y: %.2f Z: %.2f)",
@@ -207,7 +206,7 @@ class gobject_commandscript : public CommandScript
             return false;
         }
 
-        PrintGameObjectSpawnDetail(handler, player, guidLow, data->id,
+        PrintGameObjectSpawnDetail(handler, guidLow, data->id,
             data->spawnPoint.GetPositionX(), data->spawnPoint.GetPositionY(), data->spawnPoint.GetPositionZ(),
             data->spawnPoint.GetOrientation(), data->mapId, data->phaseId, data->phaseGroup);
         std::string deleteError;
@@ -286,7 +285,8 @@ public:
             return false;
         }
 
-        uint64 const activePhaseId = sRoleplayPhaseMgr.GetPlayerPhaseId(player->GetGUID().GetCounter(), player->GetMapId());
+        auto const creator = sRoleplayPhaseMgr.GetPlayerContext(player->GetGUID().GetCounter(), player->GetMapId());
+        uint64 const activePhaseId = creator.PhaseId;
         bool const staffAccess = player->GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_RP_PHASE_ALL_PHASES);
         bool const serverStaff = sRoleplayPhaseMgr.CanMutateCommonWorld(player->GetSession()->GetSecurity());
         if (!activePhaseId && !serverStaff)
@@ -336,18 +336,17 @@ public:
         object->SaveToDB(map->GetId(), { map->GetDifficultyID() });
         ObjectGuid::LowType spawnId = object->GetSpawnId();
         sGameObjectSettingsMgr.RecordAuthor(spawnId, { player->GetSession()->GetBattlenetAccountId(), player->GetGUID().GetCounter() });
-        uint64 const phaseId = activePhaseId;
-        if (phaseId && !sRoleplayPhaseMgr.AssignPersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId, map->GetId(), phaseId))
+        if (!sRoleplayPhaseMgr.InitializePersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId, creator))
         {
             delete object;
             GameObject::DeleteFromDB(spawnId);
-            handler->SendSysMessage("Failed to assign the game object to the active RP phase.");
+            handler->SendSysMessage("Не удалось сохранить RP-фазу и слои объекта.");
             handler->SetSentErrorMessage(true);
             return false;
         }
         sRoleplayPhaseMgr.WriteAudit(player->GetGUID().GetCounter(), player->GetSession()->GetAccountId(),
-            "gobject_add_spawn", phaseId, fmt::format(R"({{"spawn_id":{},"common_world":{}}})",
-                spawnId, phaseId ? "false" : "true"));
+            "gobject_add_spawn", activePhaseId, fmt::format(R"({{"spawn_id":{},"common_world":{},"layer_mask":{}}})",
+                spawnId, !activePhaseId, creator.LayerMask));
 
         // delete the old object and do a clean load from DB with a fresh new GameObject instance.
         // this is required to avoid weird behavior and memory leaks
@@ -479,13 +478,13 @@ public:
             if (!data)
                 continue;
 
-            uint64 const spawnPhase = sRoleplayPhaseMgr.GetSpawnPhaseId(RoleplayPhaseSpawnType::GameObject, spawnId);
-            if (!allPhases && spawnPhase != filterPhaseId)
+            auto const context = sRoleplayPhaseMgr.GetSpawnContext(RoleplayPhaseSpawnType::GameObject, spawnId, data->mapId);
+            if (!allPhases && context.PhaseId != filterPhaseId)
                 continue;
 
             GameObjectTemplate const* goInfo = sObjectMgr->GetGameObjectTemplate(data->id);
             char const* name = goInfo ? goInfo->name.c_str() : "<unknown>";
-            std::string const phaseTag = RoleplayCommandPhaseGuard::FormatPhaseTag(spawnPhase);
+            std::string const phaseTag = RoleplayCommandPhaseGuard::FormatContextTag(context);
             handler->PSendSysMessage(LANG_GO_LIST_CHAT, std::to_string(spawnId).c_str(), data->id,
                 std::to_string(spawnId).c_str(), name,
                 data->spawnPoint.GetPositionX(), data->spawnPoint.GetPositionY(), data->spawnPoint.GetPositionZ(),
@@ -624,7 +623,7 @@ public:
         player->SetLastTargetedGO(guidLow);
         player->SetLastTargetedGO2(guidLow);
 
-        PrintGameObjectSpawnDetail(handler, player, guidLow, id, x, y, z, o, mapId, phaseId, phaseGroup);
+        PrintGameObjectSpawnDetail(handler, guidLow, id, x, y, z, o, mapId, phaseId, phaseGroup);
         return true;
     }
 
@@ -840,8 +839,7 @@ public:
                 if (!AllowsGameObjectListContext(player, guid))
                     continue;
 
-                std::string const phaseTag = RoleplayCommandPhaseGuard::FormatPhaseTag(
-                    RoleplayCommandPhaseGuard::GetSpawnPhaseId(player, RoleplayPhaseSpawnType::GameObject, guid));
+                std::string const phaseTag = RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, guid, mapId);
 
                 handler->PSendSysMessage(LANG_GO_LIST_CHAT, std::to_string(guid).c_str(), entry, std::to_string(guid).c_str(), gameObjectInfo->name.c_str(), x, y, z, mapId, "", phaseTag.c_str());
 
@@ -933,11 +931,7 @@ public:
             spawnData->rotation.toEulerAnglesZYX(yaw, pitch, roll);
             handler->PSendSysMessage(LANG_SPAWNINFO_SPAWNID_LOCATION, std::to_string(spawnData->spawnId).c_str(), spawnData->spawnPoint.GetPositionX(), spawnData->spawnPoint.GetPositionY(), spawnData->spawnPoint.GetPositionZ());
             handler->PSendSysMessage(LANG_SPAWNINFO_ROTATION, yaw, pitch, roll);
-            if (Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr)
-            {
-                handler->PSendSysMessage("%s", RoleplayCommandPhaseGuard::FormatPhaseTag(
-                    RoleplayCommandPhaseGuard::GetSpawnPhaseId(player, RoleplayPhaseSpawnType::GameObject, spawnId)).c_str());
-            }
+            handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, spawnId, spawnData->mapId));
         }
 
         handler->PSendSysMessage(LANG_GOINFO_ENTRY, entry);

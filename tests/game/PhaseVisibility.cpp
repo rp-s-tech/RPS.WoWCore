@@ -109,6 +109,46 @@ TEST_CASE("Logical exclusive context truth table", "[PhaseVisibility][logical]")
     REQUIRE_FALSE(RoleplayPhaseMgr::SharesExclusiveContext(42, 43));
 }
 
+TEST_CASE("Shared layers are symmetric, phase-scoped and not transitive", "[PhaseVisibility][layers]")
+{
+    using RoleplayLayer::Context;
+    REQUIRE(Context{}.LayerMask == 1);
+    for (uint64 phase : { 0u, 42u })
+    {
+        Context const first{ phase }, second{ phase, 2 }, both{ phase, 3 }, third{ phase, 4 };
+        REQUIRE(first.Shares(first));
+        REQUIRE_FALSE(first.Shares(second));
+        REQUIRE_FALSE(second.Shares(first));
+        REQUIRE(first.Shares(both));
+        REQUIRE(both.Shares(first));
+        REQUIRE(second.Shares(both));
+        REQUIRE(both.Shares(second));
+        REQUIRE_FALSE(both.Shares(third));
+        REQUIRE_FALSE(both.Shares(Context{ phase + 1, 3 }));
+        REQUIRE_FALSE(both.Shares(Context{ phase, 0 }));
+    }
+}
+
+TEST_CASE("Layer commands distinguish layer numbers from masks", "[PhaseVisibility][layers]")
+{
+    using namespace RoleplayLayer;
+    REQUIRE(Change(1, "set", "2") == 2u);
+    REQUIRE(Change(2, "add", "1") == 3u);
+    REQUIRE(Change(3, "add", "2") == 3u);
+    REQUIRE(Change(1, "set", "1+2") == 3u);
+    REQUIRE(Change(3, "set", "3") == 4u);
+    REQUIRE(Change(3, "remove", "1") == 2u);
+    REQUIRE(Change(2, "reset", "") == 1u);
+    REQUIRE_FALSE(Change(2, "reset", "3"));
+    REQUIRE_FALSE(Change(3, "remove", "2+1"));
+    REQUIRE_FALSE(Change(1, "unknown", "2"));
+    REQUIRE(Parse("32+1+32") == 0x80000001u);
+    REQUIRE(Format(0x80000001u) == "1+32");
+    REQUIRE(Parse(Format(0xFFFFFFFFu)) == 0xFFFFFFFFu);
+    for (auto invalid : { "", "0", "33", "-1", "1+", "1++2", "+2", "1+0", "2.5", "1+33", "4294967297" })
+        REQUIRE_FALSE(Parse(invalid));
+}
+
 TEST_CASE("Public and private RP phase discovery truth table", "[PhaseVisibility][logical]")
 {
     REQUIRE(RoleplayPhaseMgr::CanDiscoverUsablePhase(true, true, false));

@@ -10,7 +10,10 @@
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "ChatCommandTags.h"
+#include "Creature.h"
 #include "Language.h"
+#include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
 #include "StringConvert.h"
@@ -18,6 +21,7 @@
 
 #include <algorithm>
 #include <fmt/format.h>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,18 +53,9 @@ namespace RoleplayCore::NobleNext
                 { "enter-spawn", HandleSetEnterSpawn, LANG_COMMAND_RP_PHASE_SET_ENTER_SPAWN_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_SET_ENTER_SPAWN, Console::No },
             };
 
-            // Short GM path `.rps pha set owner <id> <character>` without force token.
-            static ChatCommandTable phaSetTable =
-            {
-                { "owner", HandleSetOwnerShort, LANG_COMMAND_RP_PHASE_SET_OWNER_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_SET_OWNER, Console::No },
-            };
-            static ChatCommandTable phaTable =
-            {
-                { "set", phaSetTable },
-            };
-
             static ChatCommandTable phaseTable =
             {
+                { "",        HandleHelp,    LANG_COMMAND_RP_PHASE_HELP,    rbac::RBAC_PERM_COMMAND_RP_PHASE_HELP,    Console::No },
                 { "help",    HandleHelp,    LANG_COMMAND_RP_PHASE_HELP,    rbac::RBAC_PERM_COMMAND_RP_PHASE_HELP,    Console::No },
                 { "create",  HandleCreate,  LANG_COMMAND_RP_PHASE_CREATE_HELP,  rbac::RBAC_PERM_COMMAND_RP_PHASE_CREATE,  Console::No },
                 { "list",    HandleList,    LANG_COMMAND_RP_PHASE_LIST_HELP,    rbac::RBAC_PERM_COMMAND_RP_PHASE_LIST,    Console::No },
@@ -73,20 +68,24 @@ namespace RoleplayCore::NobleNext
                 { "unarchive", HandleUnarchive, LANG_COMMAND_RP_PHASE_UNARCHIVE_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_ARCHIVE,   Console::No },
                 { "reload",    HandleReload,    LANG_COMMAND_RP_PHASE_RELOAD_HELP,    rbac::RBAC_PERM_COMMAND_RP_PHASE_RELOAD,    Console::No },
                 { "spawn",   spawnTable },
+                { "layer",   HandleLayerCommand, LANG_COMMAND_RP_PHASE_LAYER_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_LAYER, Console::No },
                 { "set",     setTable },
                 { "goto",    HandleGoto, LANG_COMMAND_RP_PHASE_GOTO_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_GOTO, Console::No },
             };
 
-            // Canonical root is .rps (Role Play Systems). `pha` = short alias for set owner.
+            // Leave prefixes to the command parser so all abbreviations use the same checks.
             static ChatCommandTable rpsTable =
             {
                 { "phase", phaseTable },
-                { "pha",   phaTable },
             };
 
             static ChatCommandTable commandTable =
             {
                 { "rps", rpsTable },
+                { "npc set rps layer", HandleSpawnLayers<RoleplayPhaseSpawnType::Creature>, LANG_COMMAND_RP_PHASE_LAYER_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_LAYER, Console::No },
+                { "gobject set rps layer", HandleSpawnLayers<RoleplayPhaseSpawnType::GameObject>, LANG_COMMAND_RP_PHASE_LAYER_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_LAYER, Console::No },
+                { "npc set rps phase", HandleSpawnPhase<RoleplayPhaseSpawnType::Creature>, LANG_COMMAND_RP_PHASE_SPAWN_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_SPAWN_INFO, Console::No },
+                { "gobject set rps phase", HandleSpawnPhase<RoleplayPhaseSpawnType::GameObject>, LANG_COMMAND_RP_PHASE_SPAWN_HELP, rbac::RBAC_PERM_COMMAND_RP_PHASE_SPAWN_INFO, Console::No },
             };
             return commandTable;
         }
@@ -252,6 +251,196 @@ namespace RoleplayCore::NobleNext
             return type == RoleplayPhaseSpawnType::Creature ? "creature" : "gameobject";
         }
 
+        static bool HandleLayer(ChatHandler* handler, std::string type, std::string target,
+            std::string action, Optional<std::string> layers, Optional<std::string> expected)
+        {
+            Player* actor = nullptr;
+            if (!RequirePlayer(handler, actor))
+                return false;
+
+            uint32 const mapId = actor->GetMapId();
+            uint64 const phase = sRoleplayPhaseMgr.GetPlayerPhaseId(CharacterGuid(actor), mapId);
+            bool const isPlayer = type == "player";
+            if (!isPlayer && !ParseSpawnType(type))
+                return Fail(handler, handler->GetTrinityString(LANG_COMMAND_RP_PHASE_LAYER_HELP));
+            auto const permission = isPlayer ? rbac::RBAC_PERM_COMMAND_RP_PHASE_LAYER_PLAYER : rbac::RBAC_PERM_COMMAND_RP_PHASE_LAYER_SPAWN;
+            bool const allowed = !phase ? ServerStaff(actor) : isPlayer
+                ? sRoleplayPhaseMgr.CanManage(phase, CharacterGuid(actor), AccountId(actor), StaffAccess(actor), ServerStaff(actor))
+                : sRoleplayPhaseMgr.CanEdit(phase, CharacterGuid(actor), AccountId(actor), StaffAccess(actor), ServerStaff(actor));
+            if (!allowed)
+                return Fail(handler, "Недостаточно прав в текущей фазе. Для игроков нужен управляющий, для спавнов редактор. В общем мире и серверных фазах нужен GM.");
+            bool const canWrite = actor->GetSession()->HasPermission(permission);
+            if (action != "info" && !canWrite)
+                return Fail(handler, isPlayer ? "Нет права менять слои игроков (RBAC 3101)." : "Нет права менять слои НИП и объектов (RBAC 3102).");
+
+            RoleplayLayer::Kind kind;
+            uint64 id;
+            RoleplayLayer::Context context;
+            // Explicit names/ids also let the operator bring back a target hidden by the last change.
+            if (isPlayer)
+            {
+                Player* player = target == "self" ? actor : ObjectAccessor::FindPlayerByName(target);
+                if (!player || !actor->IsInMap(player))
+                    return Fail(handler, "Игрок не найден на вашей карте.");
+                if (player != actor && handler->HasLowerSecurity(player, ObjectGuid::Empty))
+                    return false;
+                kind = RoleplayLayer::Kind::Player;
+                id = CharacterGuid(player);
+                context = sRoleplayPhaseMgr.GetPlayerContext(id, mapId);
+            }
+            else
+            {
+                auto spawnType = ParseSpawnType(type);
+                // Only resolve the live selection for reads. Writes always name the pinned database spawn.
+                if (type == "creature" && target == "target" && action == "info")
+                {
+                    Creature* selected = handler->getSelectedCreature();
+                    if (!selected || !selected->IsInWorld() || !actor->HaveAtClient(selected)
+                        || !actor->CanSeeInPhaseContexts(selected) || !actor->CanSeeOrDetect(selected) || !selected->GetSpawnId())
+                        return Fail(handler, "Выберите видимого постоянного НИП или укажите GUID спавна.");
+                    target = std::to_string(selected->GetSpawnId());
+                }
+                auto spawnId = Trinity::StringTo<uint64>(target);
+                if (!spawnType || !spawnId || !*spawnId)
+                    return Fail(handler, handler->GetTrinityString(LANG_COMMAND_RP_PHASE_LAYER_HELP));
+                bool const creature = *spawnType == RoleplayPhaseSpawnType::Creature;
+                kind = creature ? RoleplayLayer::Kind::Creature : RoleplayLayer::Kind::GameObject;
+                id = *spawnId;
+                SpawnData const* data = sObjectMgr->GetSpawnData(creature ? SPAWN_TYPE_CREATURE : SPAWN_TYPE_GAMEOBJECT, id);
+                if (!data || data->mapId != mapId)
+                    return Fail(handler, "Постоянный спавн не найден на вашей карте.");
+                context = sRoleplayPhaseMgr.GetSpawnContext(*spawnType, id, mapId);
+            }
+            if (context.PhaseId != phase)
+                return Fail(handler, "Цель находится в другой RP-фазе.");
+            // The editor echoes the original context to avoid overwriting a concurrent change.
+            auto version = [&] { return fmt::format("{}:{}:{}", phase, id, context.LayerMask); };
+            if (action == "info" && !layers && !expected)
+            {
+                if (!handler->IsHumanReadable())
+                {
+                    handler->SendSysMessage(fmt::format("L1 {} {} {}{}", type, version(), RoleplayLayer::Format(context.LayerMask),
+                        canWrite ? "" : " view"));
+                    return true;
+                }
+                handler->SendSysMessage(fmt::format("RP {} / {} {}: слои {}", phase, type, id, RoleplayLayer::Format(context.LayerMask)));
+                return true;
+            }
+            if (expected && (action != "set" || *expected != version()))
+                return Fail(handler, "Цель, фаза или слои изменились. Проверьте слои заново.");
+            if (action != "reset" && action != "set" && action != "add" && action != "remove")
+                return Fail(handler, handler->GetTrinityString(LANG_COMMAND_RP_PHASE_LAYER_HELP));
+            auto mask = RoleplayLayer::Change(context.LayerMask, action, layers.value_or(""));
+            if (!mask)
+                return Fail(handler, "Укажите номера 1–32 через +. Нельзя снять последний слой. Для возврата в слой 1 используйте reset.");
+            switch (sRoleplayPhaseMgr.QueueLayerChange(actor, kind, id, context, *mask))
+            {
+                case RoleplayLayer::Result::Queued:
+                    return true;
+                case RoleplayLayer::Result::Unchanged:
+                    handler->SendSysMessage("Эти слои уже установлены.");
+                    return true;
+                case RoleplayLayer::Result::Busy:
+                    return Fail(handler, "Предыдущее изменение ещё обрабатывается. Дождитесь ответа и проверьте слои через info.");
+                default:
+                    return Fail(handler, "Изменение слоёв недоступно. Проверьте миграцию rp_phase_layer и журнал roleplay.phase.");
+            }
+        }
+
+        static bool ApplyNumbers(ChatHandler* handler, std::string type, std::string target,
+            std::string action, std::istringstream& args)
+        {
+            if (action == "del")
+                action = "remove";
+            std::string list;
+            for (std::string word; args >> word; )
+            {
+                if (!list.empty())
+                    list += '+';
+                list += word;
+            }
+            if ((action == "info" || action == "reset") && !list.empty())
+                return Fail(handler, "После info или reset не указывайте номера слоёв.");
+            return HandleLayer(handler, type, target, action, list.empty() ? Optional<std::string>{} : Optional<std::string>{list}, {});
+        }
+
+        static bool HandleLayerCommand(ChatHandler* handler, std::string action, Optional<Tail> tail)
+        {
+            std::istringstream args(tail ? std::string(*tail) : std::string{});
+            // The editor pins a subject and an optional optimistic concurrency token.
+            if (action == "player" || ParseSpawnType(action))
+            {
+                std::string target, operation, list, expected, extra;
+                if (!(args >> target >> operation))
+                    return false;
+                Optional<std::string> layers, version;
+                if (args >> list)
+                    layers = list;
+                if (args >> expected)
+                    version = expected;
+                if (args >> extra)
+                    return false;
+                return HandleLayer(handler, action, target, operation, layers, version);
+            }
+            if (action != "add" && action != "set" && action != "del" && action != "info" && action != "reset")
+                return false;
+            Player* actor = nullptr;
+            if (!RequirePlayer(handler, actor))
+                return false;
+            if (!actor->GetTarget())
+                return ApplyNumbers(handler, "player", "self", action, args);
+            // getSelectedUnit() falls back to self when a stale target cannot be resolved.
+            if (Player* player = handler->getSelectedPlayer())
+            {
+                if (player != actor && (!actor->HaveAtClient(player) || !actor->CanSeeInPhaseContexts(player) || !actor->CanSeeOrDetect(player)))
+                    return Fail(handler, "Игрок больше не виден. Выберите цель заново.");
+                return ApplyNumbers(handler, "player", player == actor ? "self" : player->GetName(), action, args);
+            }
+            Creature* npc = handler->getSelectedCreature();
+            if (!npc || !npc->IsInWorld() || !actor->HaveAtClient(npc) || !actor->CanSeeInPhaseContexts(npc)
+                || !actor->CanSeeOrDetect(npc) || !npc->GetSpawnId())
+                return Fail(handler, "Выберите игрока или постоянного НИП. Для себя снимите цель.");
+            return ApplyNumbers(handler, "creature", std::to_string(npc->GetSpawnId()), action, args);
+        }
+
+        template<RoleplayPhaseSpawnType Type>
+        static bool HandleSpawnLayers(ChatHandler* handler, std::string action, uint64 spawnId, Optional<Tail> tail)
+        {
+            std::istringstream args(tail ? std::string(*tail) : std::string{});
+            return ApplyNumbers(handler, std::string(SpawnTypeName(Type)), std::to_string(spawnId), action, args);
+        }
+
+        template<RoleplayPhaseSpawnType Type>
+        static bool HandleSpawnPhase(ChatHandler* handler, std::string action, uint64 spawnId, uint64 phaseId, Optional<Tail> extra)
+        {
+            if (extra || !phaseId || !spawnId)
+                return Fail(handler, "Укажите GUID и один ID фазы. Несколько номеров допустимы только для слоёв.");
+            if (action != "set" && action != "add" && action != "del")
+                return false;
+            Player* player = nullptr;
+            if (!RequirePlayer(handler, player))
+                return false;
+            bool const remove = action == "del";
+            if (!player->GetSession()->HasPermission(remove ? rbac::RBAC_PERM_COMMAND_RP_PHASE_SPAWN_CLEAR : rbac::RBAC_PERM_COMMAND_RP_PHASE_SPAWN_ASSIGN))
+                return Fail(handler, "Нет права менять привязку к RP-фазе.");
+            std::vector<uint64> ids{ spawnId };
+            if constexpr (Type == RoleplayPhaseSpawnType::GameObject)
+                if (!sGobGroupMgr.TryGetGroupSpawnIds(spawnId, ids))
+                    ids = { spawnId };
+            for (uint64 id : ids)
+            {
+                uint64 const old = sRoleplayPhaseMgr.GetSpawnPhaseId(Type, id);
+                if (remove && old != phaseId)
+                    return Fail(handler, "Спавн не привязан к указанной фазе.");
+                if (action == "add" && old && old != phaseId)
+                    return Fail(handler, "Спавн уже в другой фазе. Для переноса используйте set.");
+                if (old && old != phaseId && !sRoleplayPhaseMgr.CanEdit(old, CharacterGuid(player), AccountId(player), StaffAccess(player), ServerStaff(player)))
+                    return Fail(handler, "Нет прав на исходную фазу.");
+            }
+            std::string type(SpawnTypeName(Type));
+            return remove ? HandleSpawnClear(handler, type, spawnId, {}) : HandleSpawnAssign(handler, phaseId, type, spawnId, {});
+        }
+
         static bool HandleHelp(ChatHandler* handler)
         {
             Player* player = nullptr;
@@ -261,6 +450,8 @@ namespace RoleplayCore::NobleNext
             handler->SendSysMessage(LANG_COMMAND_RP_PHASE_HELP);
             handler->SendSysMessage(LANG_COMMAND_RP_PHASE_SET_HELP);
             handler->SendSysMessage(LANG_COMMAND_RP_PHASE_GOTO_HELP);
+            if (player->GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_RP_PHASE_LAYER))
+                handler->SendSysMessage(LANG_COMMAND_RP_PHASE_LAYER_HELP);
             return true;
         }
 
@@ -523,8 +714,12 @@ namespace RoleplayCore::NobleNext
             return true;
         }
 
-        static bool ApplySetOwner(ChatHandler* handler, Player* player, uint64 phaseId, std::string const& target)
+        static bool HandleSetOwner(ChatHandler* handler, uint64 phaseId, std::string target, EXACT_SEQUENCE("force"))
         {
+            Player* player = nullptr;
+            if (!RequirePlayer(handler, player))
+                return false;
+
             uint32 ownerAccountId = 0;
             uint64 managerGuid = 0;
             if (target != "0")
@@ -543,24 +738,6 @@ namespace RoleplayCore::NobleNext
             Audit(player, "command_set_owner", phaseId);
             handler->SendSysMessage(fmt::format("Owner RP phase {}: {}.", phaseId, ownerAccountId ? target : "Server").c_str());
             return true;
-        }
-
-        // Canonical: `.rps phase set owner <id> <character|0> force`
-        static bool HandleSetOwner(ChatHandler* handler, uint64 phaseId, std::string target, EXACT_SEQUENCE("force"))
-        {
-            Player* player = nullptr;
-            if (!RequirePlayer(handler, player))
-                return false;
-            return ApplySetOwner(handler, player, phaseId, target);
-        }
-
-        // Short GM: `.rps pha set owner <id> <character|0>` (no force token)
-        static bool HandleSetOwnerShort(ChatHandler* handler, uint64 phaseId, std::string target)
-        {
-            Player* player = nullptr;
-            if (!RequirePlayer(handler, player))
-                return false;
-            return ApplySetOwner(handler, player, phaseId, target);
         }
 
         static bool HandleSetRole(ChatHandler* handler, uint64 phaseId, PlayerIdentifier target, std::string role)
@@ -672,8 +849,9 @@ namespace RoleplayCore::NobleNext
             if (!bypass && !RequireRole(handler, player, info.PhaseId, RoleplayPhaseRole::Viewer))
                 return false;
 
-            handler->SendSysMessage(fmt::format("{} spawn {}: RP phase {}, map {}.",
-                SpawnTypeName(info.Type), info.SpawnId, info.PhaseId, info.MapId).c_str());
+            auto const context = sRoleplayPhaseMgr.GetSpawnContext(info.Type, info.SpawnId, info.MapId);
+            handler->SendSysMessage(fmt::format("{} spawn {}: RP phase {}, map {}. [RP Layers: {}]",
+                SpawnTypeName(info.Type), info.SpawnId, info.PhaseId, info.MapId, RoleplayLayer::Format(context.LayerMask)));
             return true;
         }
 
@@ -691,6 +869,8 @@ namespace RoleplayCore::NobleNext
             std::vector<uint64> spawnIds{ spawnId };
             bool const isGroup = *spawnType == RoleplayPhaseSpawnType::GameObject
                 && sGobGroupMgr.TryGetGroupSpawnIds(spawnId, spawnIds);
+            if (!isGroup)
+                spawnIds = { spawnId };
             if (!sRoleplayPhaseMgr.AssignSpawns(phaseId, *spawnType, spawnIds, CharacterGuid(player), AccountId(player),
                 StaffAccess(player), ServerStaff(player)))
                 return Fail(handler, "Не удалось назначить spawn: нужен editor ACL, существующий spawn и подходящий map scope.");
@@ -718,6 +898,8 @@ namespace RoleplayCore::NobleNext
             std::vector<uint64> spawnIds{ spawnId };
             bool const isGroup = *spawnType == RoleplayPhaseSpawnType::GameObject
                 && sGobGroupMgr.TryGetGroupSpawnIds(spawnId, spawnIds);
+            if (!isGroup)
+                spawnIds = { spawnId };
             if (!sRoleplayPhaseMgr.ClearSpawns(*spawnType, spawnIds, CharacterGuid(player), AccountId(player),
                 StaffAccess(player), ServerStaff(player)))
                 return Fail(handler, "Не удалось снять mapping: нужен editor ACL в назначенной RP phase.");

@@ -19,6 +19,7 @@
 
 #include "RolePlay.h"
 #include "RoleplayPhaseMgr.h"
+#include "RBAC.h"
 #include "DB2Stores.h"
 #include "TransmogMgr.h"
 #include <boost/algorithm/string.hpp>
@@ -427,37 +428,83 @@ void Roleplay::CreatureDelete(Creature* creature)
     }
 }
 
-Creature* Roleplay::CreatureCreate(Player* creator, CreatureTemplate const* creatureTemplate)
+Creature* Roleplay::CreatePersistentCreature(Player* chr, uint32 id, std::string& error)
 {
-    uint32 entryId = creatureTemplate->Entry;
-    Map* map = creator->GetMap();
+    error = "Не удалось создать постоянного НИП.";
+    auto const creator = sRoleplayPhaseMgr.GetPlayerContext(chr->GetGUID().GetCounter(), chr->GetMapId());
+    uint64 const activePhaseId = creator.PhaseId;
+    bool const staffAccess = chr->GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_RP_PHASE_ALL_PHASES);
+    bool const serverStaff = sRoleplayPhaseMgr.CanMutateCommonWorld(chr->GetSession()->GetSecurity());
+    if (!activePhaseId && !serverStaff)
+    {
+        error = "Создание постоянных существ в общем мире доступно только GM1+.";
+        return nullptr;
+    }
+    if (activePhaseId && !sRoleplayPhaseMgr.CanEdit(activePhaseId, chr->GetGUID().GetCounter(),
+        chr->GetSession()->GetAccountId(), staffAccess, serverStaff))
+    {
+        error = "Создание существ в RP phase требует роль editor, manager или owner.";
+        return nullptr;
+    }
 
-    if (Transport* trans = dynamic_cast<Transport*>(creator->GetTransport()))
+    if (!sObjectMgr->GetCreatureTemplate(id))
+        return nullptr;
+
+    Map* map = chr->GetMap();
+
+    if (Transport* trans = dynamic_cast<Transport*>(chr->GetTransport()))
     {
         ObjectGuid::LowType guid = sObjectMgr->GenerateCreatureSpawnId();
         CreatureData& data = sObjectMgr->NewOrExistCreatureData(guid);
         data.spawnId = guid;
         data.spawnGroupData = sObjectMgr->GetDefaultSpawnGroup();
-        data.id = entryId;
-        data.spawnPoint.Relocate(creator->GetTransOffsetX(), creator->GetTransOffsetY(), creator->GetTransOffsetZ(), creator->GetTransOffsetO());
-        if (Creature* creature = trans->CreateNPCPassenger(guid, &data))
+        data.id = id;
+        data.spawnPoint.Relocate(chr->GetTransOffsetX(), chr->GetTransOffsetY(), chr->GetTransOffsetZ(), chr->GetTransOffsetO());
+        // CreateNPCPassenger adds the creature to the map immediately.
+        data.mapId = trans->GetGOInfo()->GetSpawnMap();
+        if (!sRoleplayPhaseMgr.InitializePersistentSpawn(RoleplayPhaseSpawnType::Creature, guid, creator))
         {
-            creature->SaveToDB(trans->GetGOInfo()->GetSpawnMap(), { map->GetDifficultyID() });
-            sObjectMgr->AddCreatureToGrid(&data);
-            return creature;
+            sRoleplayPhaseMgr.ClearPersistentSpawn(RoleplayPhaseSpawnType::Creature, guid);
+            sObjectMgr->DeleteCreatureData(guid);
+            error = "Не удалось сохранить RP-фазу и слои НИП на транспорте.";
+            return nullptr;
         }
+        Creature* creature = trans->CreateNPCPassenger(guid, &data);
+        if (!creature)
+        {
+            sRoleplayPhaseMgr.ClearPersistentSpawn(RoleplayPhaseSpawnType::Creature, guid);
+            sObjectMgr->DeleteCreatureData(guid);
+            error = "Не удалось создать НИП на транспорте.";
+            return nullptr;
+        }
+        creature->SaveToDB(data.mapId, { map->GetDifficultyID() });
+        sRoleplayPhaseMgr.WriteAudit(chr->GetGUID().GetCounter(), chr->GetSession()->GetAccountId(),
+            "npc_add_spawn", activePhaseId, fmt::format(R"({{"spawn_id":{},"common_world":{},"layer_mask":{}}})",
+                guid, !activePhaseId, creator.LayerMask));
+        sObjectMgr->AddCreatureToGrid(&data);
+        if (IsCustomNpcEntry(id))
+            LoadCustomNpcSpawn(id, guid);
+        return creature;
     }
 
-    Creature* creature = Creature::CreateCreature(entryId, map, creator->GetPosition(), InitialPhaseShift(creator));
+    Creature* creature = Creature::CreateCreature(id, map, chr->GetPosition(), InitialPhaseShift(chr));
     if (!creature)
-        return creature;
+        return nullptr;
 
     creature->SaveToDB(map->GetId(), { map->GetDifficultyID() });
 
     ObjectGuid::LowType db_guid = creature->GetSpawnId();
-
-    sRoleplay->CreatureScale(creature, creature->GetObjectScale());
-    sRoleplay->CreatureSetFly(creature, creature->CanFly());
+    if (!sRoleplayPhaseMgr.InitializePersistentSpawn(RoleplayPhaseSpawnType::Creature, db_guid, creator))
+    {
+        creature->CleanupsBeforeDelete();
+        delete creature;
+        Creature::DeleteFromDB(db_guid);
+        error = "Не удалось сохранить RP-фазу и слои НИП.";
+        return nullptr;
+    }
+    sRoleplayPhaseMgr.WriteAudit(chr->GetGUID().GetCounter(), chr->GetSession()->GetAccountId(),
+        "npc_add_spawn", activePhaseId, fmt::format(R"({{"spawn_id":{},"common_world":{},"layer_mask":{}}})",
+            db_guid, !activePhaseId, creator.LayerMask));
 
     // To call _LoadGoods(); _LoadQuests(); CreateTrainerSpells()
     // current "creature" variable is deleted and created fresh new, otherwise old values might trigger asserts or cause undefined behavior
@@ -466,7 +513,25 @@ Creature* Roleplay::CreatureCreate(Player* creator, CreatureTemplate const* crea
 
     creature = Creature::CreateCreatureFromDB(db_guid, map, true, true);
     if (!creature)
+    {
+        Creature::DeleteFromDB(db_guid);
+        return nullptr;
+    }
+    sObjectMgr->AddCreatureToGrid(sObjectMgr->GetCreatureData(db_guid));
+    if (IsCustomNpcEntry(id))
+        LoadCustomNpcSpawn(id, db_guid);
+    return creature;
+}
+
+Creature* Roleplay::CreatureCreate(Player* creator, CreatureTemplate const* creatureTemplate)
+{
+    std::string error;
+    Creature* creature = CreatePersistentCreature(creator, creatureTemplate->Entry, error);
+    if (!creature || creature->GetTransport())
         return creature;
+
+    CreatureScale(creature, creature->GetObjectScale());
+    CreatureSetFly(creature, creature->CanFly());
 
     // Creation history and straight update
     CreatureExtraData data;
@@ -501,7 +566,6 @@ Creature* Roleplay::CreatureCreate(Player* creator, CreatureTemplate const* crea
 
     RoleplayDatabase.Execute(stmt);
 
-    sObjectMgr->AddCreatureToGrid(sObjectMgr->GetCreatureData(db_guid));
     return creature;
 }
 

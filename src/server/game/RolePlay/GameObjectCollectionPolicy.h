@@ -41,6 +41,7 @@ namespace GameObjectCollection
         uint64 RpPhaseId = 0;
         // The actor may edit that RP phase; not looked at in the common world.
         bool CanEditRpPhase = false;
+        uint32 LayerMask = 1;
     };
 
     struct Point

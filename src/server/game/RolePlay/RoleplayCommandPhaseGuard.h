@@ -26,6 +26,8 @@ namespace RoleplayCommandPhaseGuard
 
     // Formats the shared "[RP phase: N]" suffix for command output.
     TC_GAME_API std::string FormatPhaseTag(uint64 phaseId);
+    TC_GAME_API std::string FormatContextTag(RoleplayLayer::Context context);
+    TC_GAME_API std::string FormatSpawnTag(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId);
 
     TC_GAME_API uint64 GetViewerPhaseId(Player const* viewer);
     TC_GAME_API uint64 GetSpawnPhaseId(Player const* viewer, RoleplayPhaseSpawnType type, uint64 spawnId);

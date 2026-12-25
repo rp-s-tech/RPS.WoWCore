@@ -147,6 +147,7 @@ public:
     bool CreatureCanSwim(Creature const* creature);
     bool CreatureCanWalk(Creature const* creature);
     bool CreatureCanFly(Creature const* creature);
+    Creature* CreatePersistentCreature(Player* chr, uint32 id, std::string& error);
     Creature* CreatureCreate(Player* creator, CreatureTemplate const* creatureTemplate);
     void CreatureRefresh(Creature* creature);
     CreatureExtraData const* GetCreatureExtraData(uint64 guid);

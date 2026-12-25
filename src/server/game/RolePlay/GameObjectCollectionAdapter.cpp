@@ -93,7 +93,9 @@ namespace
         place.MapId = map->GetId();
         place.Instanced = map->Instanceable() || player->GetInstanceId() != 0;
         place.Housing = map->IsHouseInterior() || (map->GetEntry() && map->GetEntry()->IsNeighborhood());
-        place.RpPhaseId = sRoleplayPhaseMgr.GetPlayerPhaseId(playerGuid, place.MapId);
+        auto const creator = sRoleplayPhaseMgr.GetPlayerContext(playerGuid, place.MapId);
+        place.RpPhaseId = creator.PhaseId;
+        place.LayerMask = creator.LayerMask;
         // The same right .gob add asks for in an RP phase.
         if (place.RpPhaseId)
             place.CanEditRpPhase = sRoleplayPhaseMgr.CanEdit(place.RpPhaseId, playerGuid, session->GetAccountId(),
@@ -267,7 +269,7 @@ namespace
         // The gameobject exists before the collection pays for it. Whatever fails from here on, the
         // spawn is deleted again and the collection is as it was.
         Result result = Result::Ok;
-        if (place.RpPhaseId && !sRoleplayPhaseMgr.AssignPersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId, map->GetId(), place.RpPhaseId))
+        if (!sRoleplayPhaseMgr.InitializePersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId, { place.RpPhaseId, place.LayerMask }))
             result = Result::DbError;
 
         if (result == Result::Ok)

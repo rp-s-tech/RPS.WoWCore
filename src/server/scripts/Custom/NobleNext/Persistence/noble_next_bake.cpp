@@ -13,6 +13,7 @@
 #include "Player.h"
 #include "PhasingHandler.h"
 #include "RBAC.h"
+#include "RolePlay.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "RoleplayPhaseMgr.h"
 #include "RoleplayVisibilityContext.h"
@@ -33,7 +34,8 @@ struct Bake
     Routes::Key Source;
     ObjectGuid Author;
     RoleplayPhaseSpawnType Type;
-    uint64 SpawnId = 0, PhaseId = 0;
+    uint64 SpawnId = 0;
+    RoleplayLayer::Context Creator;
     uint32 Entry = 0, Elapsed = 0, Poll = 0, PreviousPathId = 0;
     Difficulty DifficultyId = DIFFICULTY_NONE;
     Routes::Snapshot Route;
@@ -75,14 +77,15 @@ WorldObject* Source(Bake const& job)
     return job.Type == RoleplayPhaseSpawnType::Creature ? static_cast<WorldObject*>(map->GetCreature(job.Source.Guid))
         : static_cast<WorldObject*>(map->GetGameObject(job.Source.Guid));
 }
-bool Authorize(ChatHandler* h, WorldObject* object, uint64& phase)
+bool Authorize(ChatHandler* h, WorldObject* object, RoleplayLayer::Context& creator)
 {
     Player* player = h->GetPlayer();
     if (!object || object->GetMap() != player->GetMap() || player->GetExactDist(object) > 30.0f)
         return Error(h, "Выберите временный объект не дальше 30 метров.");
     if (!player->GetMap()->IsWorldMap() || player->GetInstanceId() || object->GetTransport())
         return Error(h, "Фиксация доступна на общих картах вне транспорта.");
-    phase = sRoleplayPhaseMgr.GetPlayerPhaseId(player->GetGUID().GetCounter(), player->GetMapId());
+    creator = RoleplayVisibilityContext::ResolveContext(*player);
+    uint64 const phase = creator.PhaseId;
     bool staff = sRoleplayPhaseMgr.CanMutateCommonWorld(player->GetSession()->GetSecurity());
     if ((!phase && !staff) || (phase && !sRoleplayPhaseMgr.CanEdit(phase, player->GetGUID().GetCounter(),
         player->GetSession()->GetAccountId(), player->GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_RP_PHASE_ALL_PHASES), staff)))
@@ -93,8 +96,7 @@ bool Authorize(ChatHandler* h, WorldObject* object, uint64& phase)
             owner = summon->GetSummonerGUID();
     if (!owner.IsEmpty() && owner != player->GetGUID())
         return Error(h, "Нельзя фиксировать временный объект другого владельца.");
-    if (!player->GetPhaseShift().CanSee(object->GetPhaseShift())
-        || (RoleplayVisibilityContext::Resolve(*object) != phase && owner != player->GetGUID()))
+    if (!player->CanSeeInPhaseContexts(object))
         return Error(h, "Временный объект принадлежит другому контексту фазы.");
     return true;
 }
@@ -119,6 +121,8 @@ void Publish(std::shared_ptr<Bake> const& job)
     {
         CreatureData& data = sObjectMgr->NewOrExistCreatureData(job->SpawnId);
         data.spawnDifficulties = {job->DifficultyId};
+        if (sRoleplay->IsCustomNpcEntry(job->Entry))
+            sRoleplay->LoadCustomNpcSpawn(job->Entry, job->SpawnId);
         if (!job->Route.Points.empty()) Routes::Instance().RememberSaved(job->SpawnId, job->Source.MapId, job->Route);
         sObjectMgr->AddCreatureToGrid(&data);
         if (map)
@@ -168,10 +172,10 @@ void Activate(std::shared_ptr<Bake> const& job)
 {
     WorldObject* object = Source(*job);
     Player* author = ObjectAccessor::FindConnectedPlayer(job->Author);
-    uint64 phase = 0;
+    RoleplayLayer::Context creator;
     if (!object || !author) { Abort(job, "Сохранение отменено: исходник или автор вышел из мира."); return; }
     ChatHandler h(author->GetSession());
-    if (!Authorize(&h, object, phase) || phase != job->PhaseId)
+    if (!Authorize(&h, object, creator) || creator.PhaseId != job->Creator.PhaseId || creator.LayerMask != job->Creator.LayerMask)
     { Abort(job, "Контекст изменился до завершения сохранения."); return; }
     auto transaction = WorldDatabase.BeginTransaction();
     char const* table = job->Type == RoleplayPhaseSpawnType::Creature ? "creature" : "gameobject";
@@ -218,36 +222,23 @@ void PrepareActivation(std::shared_ptr<Bake> const& job)
 }
 void BindPhase(std::shared_ptr<Bake> const& job)
 {
-    if (!job->PhaseId) { PrepareActivation(job); return; }
-    auto transaction = RoleplayDatabase.BeginTransaction();
-    auto* statement = RoleplayDatabase.GetPreparedStatement(Roleplay_INS_RP_PHASE_SPAWN);
-    statement->setUInt64(0, job->PhaseId);
-    statement->setString(1, std::string(job->Type == RoleplayPhaseSpawnType::Creature ? "creature" : "gameobject"));
-    statement->setUInt64(2, job->SpawnId);
-    statement->setUInt32(3, job->Source.MapId);
-    transaction->Append(statement);
-    auto callback = RoleplayDatabase.AsyncCommitTransaction(transaction);
-    callback.AfterComplete([job](bool success)
+    sRoleplayPhaseMgr.InitializeStagedSpawns(job->Type, { job->SpawnId }, job->Creator, [job](bool success)
     {
-        // The existing public reload publishes verified roleplay mappings, including native map 0.
-        if (!success || !sRoleplayPhaseMgr.Reload()
-            || sRoleplayPhaseMgr.GetSpawnPhaseId(job->Type, job->SpawnId, job->Source.MapId) != job->PhaseId)
-        { Abort(job, "RP-фаза не сохранена."); return; }
+        if (!success) { Abort(job, "RP-фаза и слои не сохранены."); return; }
         PrepareActivation(job);
     });
-    Commits.AddCallback(std::move(callback));
 }
 bool Begin(ChatHandler* h, WorldObject* object, RoleplayPhaseSpawnType type, bool requireRoute)
 {
-    uint64 phase = 0;
-    if (!Authorize(h, object, phase)) return false;
+    RoleplayLayer::Context creator;
+    if (!Authorize(h, object, creator)) return false;
     Routes::Key key{object->GetMapId(), object->GetInstanceId(), object->GetGUID()};
     if (auto it = Completed.find(key); it != Completed.end())
         return Error(h, Trinity::StringFormat("Этот исходник уже обработан. GUID постоянной записи: {}.", it->second));
     if (Pending.contains(key)) return Error(h, "Дождитесь подтверждения текущей фиксации.");
     auto job = std::make_shared<Bake>();
     job->Source = key; job->Author = h->GetPlayer()->GetGUID(); job->Type = type;
-    job->PhaseId = phase; job->Entry = object->GetEntry(); job->DifficultyId = object->GetMap()->GetDifficultyID();
+    job->Creator = creator; job->Entry = object->GetEntry(); job->DifficultyId = object->GetMap()->GetDifficultyID();
     if (type == RoleplayPhaseSpawnType::Creature)
     {
         Creature* source = object->ToCreature();
@@ -294,10 +285,8 @@ bool HandleGoBakeList(ChatHandler* h)
 {
     std::vector<GameObject*> objects;
     h->GetPlayer()->GetGameObjectListWithOptionsInGrid(objects, 30.0f, {});
-    uint64 viewerPhase = RoleplayVisibilityContext::Resolve(*h->GetPlayer());
     for (GameObject* object : objects)
-        if (!object->GetSpawnId() && h->GetPlayer()->GetPhaseShift().CanSee(object->GetPhaseShift())
-            && (RoleplayVisibilityContext::Resolve(*object) == viewerPhase || object->GetOwnerGUID() == h->GetPlayer()->GetGUID()))
+        if (!object->GetSpawnId() && h->GetPlayer()->CanSeeInPhaseContexts(object))
             h->PSendSysMessage("Временный объект: ID %llu, entry %u, расстояние %.1f", object->GetGUID().GetCounter(), object->GetEntry(), h->GetPlayer()->GetExactDist(object));
     return true;
 }

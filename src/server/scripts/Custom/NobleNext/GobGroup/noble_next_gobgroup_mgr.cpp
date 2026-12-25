@@ -1108,6 +1108,7 @@ std::string GobGroupMgr::BuildInfo(Player const* viewer, ObjectGuid::LowType obj
         << " entry=" << objectData->id
         << " name='" << (objectTemplate ? objectTemplate->name : "<missing template>") << "'"
         << " map=" << objectData->mapId
+        << " " << RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, objectGuid, objectData->mapId)
         << " pos=(" << objectData->spawnPoint.GetPositionX() << ','
         << objectData->spawnPoint.GetPositionY() << ','
         << objectData->spawnPoint.GetPositionZ() << ','
@@ -1145,6 +1146,7 @@ std::string GobGroupMgr::BuildInfo(Player const* viewer, ObjectGuid::LowType obj
         oss << "\n  root guid=" << rootGuid
             << " entry=" << rootData->id
             << " name='" << (rootTemplate ? rootTemplate->name : "<missing template>") << "'"
+            << " " << RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, rootGuid, rootData->mapId)
             << " pos=(" << rootData->spawnPoint.GetPositionX() << ','
             << rootData->spawnPoint.GetPositionY() << ','
             << rootData->spawnPoint.GetPositionZ() << ','
@@ -1164,6 +1166,7 @@ std::string GobGroupMgr::BuildInfo(Player const* viewer, ObjectGuid::LowType obj
         GameObjectTemplate const* memberTemplate = sObjectMgr->GetGameObjectTemplate(memberData->id);
         oss << " entry=" << memberData->id
             << " name='" << (memberTemplate ? memberTemplate->name : "<missing template>") << "'"
+            << " " << RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, member, memberData->mapId)
             << " pos=(" << memberData->spawnPoint.GetPositionX() << ','
             << memberData->spawnPoint.GetPositionY() << ','
             << memberData->spawnPoint.GetPositionZ() << ','

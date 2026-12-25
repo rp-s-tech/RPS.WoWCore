@@ -234,6 +234,20 @@ LoginRESTService::RequestHandlerResult LoginRESTService::HandleGetPortal(std::sh
     return RequestHandlerResult::Handled;
 }
 
+// Use the same response for unknown accounts and rejected credentials.
+// DONE requires a login ticket and, for SRP, server evidence.
+static void SendLoginFailure(LoginHttpSession& session, Trinity::Net::Http::RequestContext& context)
+{
+    JSON::Login::LoginResult result;
+    result.set_authentication_state(JSON::Login::LOGIN);
+    result.set_error_code("LOGIN_FAILED");
+    result.set_error_message("Неверный логин или пароль.");
+
+    context.response.set(boost::beast::http::field::content_type, "application/json;charset=utf-8");
+    context.response.body() = ::JSON::Serialize(result);
+    session.SendResponse(context);
+}
+
 LoginRESTService::RequestHandlerResult LoginRESTService::HandlePostLogin(std::shared_ptr<LoginHttpSession> session, HttpRequestContext& context) const
 {
     std::shared_ptr<JSON::Login::LoginForm> loginForm = std::make_shared<JSON::Login::LoginForm>();
@@ -270,11 +284,7 @@ LoginRESTService::RequestHandlerResult LoginRESTService::HandlePostLogin(std::sh
     {
         if (!result)
         {
-            JSON::Login::LoginResult loginResult;
-            loginResult.set_authentication_state(JSON::Login::DONE);
-            context.response.set(boost::beast::http::field::content_type, "application/json;charset=utf-8");
-            context.response.body() = ::JSON::Serialize(loginResult);
-            session->SendResponse(context);
+            SendLoginFailure(*session, context);
             return;
         }
 
@@ -368,12 +378,7 @@ LoginRESTService::RequestHandlerResult LoginRESTService::HandlePostLogin(std::sh
                 }
             }
 
-            JSON::Login::LoginResult loginResult;
-            loginResult.set_authentication_state(JSON::Login::DONE);
-
-            context.response.set(boost::beast::http::field::content_type, "application/json;charset=utf-8");
-            context.response.body() = ::JSON::Serialize(loginResult);
-            session->SendResponse(context);
+            SendLoginFailure(*session, context);
             return;
         }
 
@@ -434,11 +439,7 @@ LoginRESTService::RequestHandlerResult LoginRESTService::HandlePostLoginSrpChall
     {
         if (!result)
         {
-            JSON::Login::LoginResult loginResult;
-            loginResult.set_authentication_state(JSON::Login::DONE);
-            context.response.set(boost::beast::http::field::content_type, "application/json;charset=utf-8");
-            context.response.body() = ::JSON::Serialize(loginResult);
-            session->SendResponse(context);
+            SendLoginFailure(*session, context);
             return;
         }
 

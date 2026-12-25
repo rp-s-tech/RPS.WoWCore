@@ -40,6 +40,8 @@
 #include "PhasingHandler.h"
 #include "Player.h"
 #include "RoleplayPhaseMgr.h"
+#include "RoleplayCommandPhaseGuard.h"
+#include "RoleplayVisibilityContext.h"
 #include "RealmList.h"
 #include "SpellAuras.h"
 #include "SpellHistory.h"
@@ -295,10 +297,10 @@ public:
         PhasingHandler::PrintToChat(handler, object);
 
         // Logical RP world-map context (not native PhaseShift phases).
-        if (Player const* rpPlayer = object->ToPlayer())
+        if (object->IsPlayer() || object->IsCreature() || object->IsGameObject())
         {
-            uint64 const rpPhaseId = sRoleplayPhaseMgr.GetPlayerPhaseId(
-                rpPlayer->GetGUID().GetCounter(), rpPlayer->GetMapId());
+            RoleplayLayer::Context const context = RoleplayVisibilityContext::ResolveContext(*object);
+            uint64 const rpPhaseId = context.PhaseId;
             if (rpPhaseId)
             {
                 RoleplayPhaseInfo phaseInfo;
@@ -311,6 +313,7 @@ public:
             }
             else
                 handler->SendSysMessage("RP Phase: 0 (common world)");
+            handler->SendSysMessage("RP Layers: " + RoleplayLayer::Format(context.LayerMask));
         }
 
         return true;
@@ -1807,6 +1810,8 @@ public:
         // Output XIII. phases
         if (target)
             PhasingHandler::PrintToChat(handler, target);
+        // mapId is the character's saved map when offline, regardless of the caller's location.
+        handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatContextTag(sRoleplayPhaseMgr.GetPlayerContext(lowguid, mapId)));
 
         // Output XIV. LANG_PINFO_CHR_MONEY
         uint32 gold                   = money / GOLD;

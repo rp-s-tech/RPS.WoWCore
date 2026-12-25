@@ -60,7 +60,8 @@ namespace RoleplayCore::NobleNext
             {
                 ObjectGuid::LowType const id = *spawnId;
                 uint64 const activePhaseId = sRoleplayPhaseMgr.GetPlayerPhaseId(player->GetGUID().GetCounter(), player->GetMapId());
-                uint64 const targetPhaseId = sRoleplayPhaseMgr.GetSpawnPhaseId(RoleplayPhaseSpawnType::GameObject, id, player->GetMapId());
+                auto const context = sRoleplayPhaseMgr.GetSpawnContext(RoleplayPhaseSpawnType::GameObject, id, player->GetMapId());
+                uint64 const targetPhaseId = context.PhaseId;
                 bool const isCrossPhase = activePhaseId != targetPhaseId;
                 if (isCrossPhase && !requestedCrossPhase)
                 {
@@ -87,8 +88,8 @@ namespace RoleplayCore::NobleNext
                     return false;
                 }
                 GobMoverHandler::NotifyClientTarget(player, go, targetPhaseId, requestId.value_or(0));
-                handler->SendSysMessage(fmt::format("[GobMover] Выбрана цель {} (logical RP phase {}).",
-                    id, targetPhaseId).c_str());
+                handler->SendSysMessage(fmt::format("[GobMover] Выбрана цель {}. {}",
+                    id, RoleplayCommandPhaseGuard::FormatContextTag(context)));
                 if (isCrossPhase)
                     sRoleplayPhaseMgr.WriteAudit(player->GetGUID().GetCounter(), player->GetSession()->GetAccountId(),
                         "gobmover_cross_phase_select", targetPhaseId,
@@ -111,9 +112,10 @@ namespace RoleplayCore::NobleNext
                 handler->SendSysMessage("[GobMover] Не удалось авторизовать выбранную цель.");
                 return false;
             }
-            uint64 const targetPhaseId = sRoleplayPhaseMgr.GetSpawnPhaseId(RoleplayPhaseSpawnType::GameObject, go->GetSpawnId(), player->GetMapId());
-            GobMoverHandler::NotifyClientTarget(player, go, targetPhaseId, requestId.value_or(0));
-            handler->SendSysMessage(fmt::format("[GobMover] Выбрана цель в logical RP phase {}.", targetPhaseId).c_str());
+            auto const context = sRoleplayPhaseMgr.GetSpawnContext(RoleplayPhaseSpawnType::GameObject, go->GetSpawnId(), player->GetMapId());
+            GobMoverHandler::NotifyClientTarget(player, go, context.PhaseId, requestId.value_or(0));
+            handler->SendSysMessage(fmt::format("[GobMover] Выбрана цель {}. {}",
+                go->GetSpawnId(), RoleplayCommandPhaseGuard::FormatContextTag(context)));
             return true;
         }
     };

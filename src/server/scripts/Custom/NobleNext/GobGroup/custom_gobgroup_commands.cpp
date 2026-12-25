@@ -16,6 +16,7 @@
 #include "ChatCommand.h"
 #include "ChatCommandTags.h"
 #include "Language.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
 #include "RoleplayCommandPhaseGuard.h"
@@ -308,6 +309,13 @@ namespace RoleplayCore::NobleNext
             return Ok(handler, "create", fmt::format("{}", rootGuid));
         }
 
+        static void PrintActiveRoot(ChatHandler* handler, ObjectGuid::LowType root)
+        {
+            handler->SendSysMessage(fmt::format("Активная группа: root {}.", root));
+            if (GameObjectData const* data = sObjectMgr->GetGameObjectData(root))
+                handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, root, data->mapId));
+        }
+
         static bool HandleUse(ChatHandler* handler, GameObjectSpawnId guid)
         {
             Player* player = nullptr;
@@ -320,7 +328,7 @@ namespace RoleplayCore::NobleNext
 
             ActivateGroup(player, root);
             RememberTargetedGo(player, root);
-            handler->SendSysMessage(fmt::format("Активная группа: root {}.", root).c_str());
+            PrintActiveRoot(handler, root);
             return Ok(handler, "use", fmt::format("{}", root));
         }
 
@@ -336,7 +344,7 @@ namespace RoleplayCore::NobleNext
 
             ActivateGroup(player, root);
             RememberTargetedGo(player, root);
-            handler->SendSysMessage(fmt::format("Активная группа: root {}.", root).c_str());
+            PrintActiveRoot(handler, root);
             return Ok(handler, "target", fmt::format("{}", root));
         }
 

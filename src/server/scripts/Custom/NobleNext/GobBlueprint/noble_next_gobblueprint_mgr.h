@@ -140,6 +140,7 @@ namespace RoleplayCore::NobleNext
             None = 0,
             WorldPending,
             RoleplayPending,
+            RoleplayWriting,
             RuntimePending,
             Completed,
             Failed,
@@ -164,6 +165,7 @@ namespace RoleplayCore::NobleNext
             uint32 MapId = 0;
             Difficulty Difficulty = DIFFICULTY_NONE;
             uint64 PhaseId = 0;
+            uint32 LayerMask = 1;
             std::string BlueprintKey;
             std::string BlueprintName;
             std::string GroupName;
@@ -209,7 +211,7 @@ namespace RoleplayCore::NobleNext
         bool HasBusySpawn(uint32 accountId) const;
         bool StartWorldTransaction(SpawnJob& job);
         void ContinueSpawnAfterWorld(uint32 accountId);
-        bool CommitRoleplay(SpawnJob& job);
+        void FinishRoleplay(uint32 accountId, uint64 rootGuid, bool success);
         void CompensateWorld(SpawnJob& job);
         void NotifySpawnResult(SpawnJob& job, bool ok);
         void ScheduleRuntimePublish(SpawnJob& job);

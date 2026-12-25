@@ -51,8 +51,8 @@ EndScriptData */
 #include "../Custom/NobleNext/Master/noble_next_npc_pose.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "RoleplayPhaseMgr.h"
+#include "RoleplayVisibilityContext.h"
 #include "SmartEnum.h"
-#include "Transport.h"
 #include "World.h"
 #include "WorldSession.h"
 #include "Position.h"
@@ -190,94 +190,22 @@ public:
             return false;
         }
 
-        uint64 const activePhaseId = sRoleplayPhaseMgr.GetPlayerPhaseId(chr->GetGUID().GetCounter(), chr->GetMapId());
-        bool const staffAccess = chr->GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_RP_PHASE_ALL_PHASES);
-        bool const serverStaff = sRoleplayPhaseMgr.CanMutateCommonWorld(chr->GetSession()->GetSecurity());
-        if (!activePhaseId && !serverStaff)
-        {
-            handler->SendSysMessage("Создание постоянных существ в общем мире доступно только GM1+.");
-            handler->SetSentErrorMessage(true);
-            return false;
-        }
-        if (activePhaseId && !sRoleplayPhaseMgr.CanEdit(activePhaseId, chr->GetGUID().GetCounter(),
-            chr->GetSession()->GetAccountId(), staffAccess, serverStaff))
-        {
-            handler->SendSysMessage("Создание существ в RP phase требует роль editor, manager или owner.");
-            handler->SetSentErrorMessage(true);
-            return false;
-        }
-
-        if (!sObjectMgr->GetCreatureTemplate(id))
-            return false;
-
-        Map* map = chr->GetMap();
-
-        if (Transport* trans = dynamic_cast<Transport*>(chr->GetTransport()))
-        {
-            ObjectGuid::LowType guid = sObjectMgr->GenerateCreatureSpawnId();
-            CreatureData& data = sObjectMgr->NewOrExistCreatureData(guid);
-            data.spawnId = guid;
-            data.spawnGroupData = sObjectMgr->GetDefaultSpawnGroup();
-            data.id = id;
-            data.spawnPoint.Relocate(chr->GetTransOffsetX(), chr->GetTransOffsetY(), chr->GetTransOffsetZ(), chr->GetTransOffsetO());
-            if (Creature* creature = trans->CreateNPCPassenger(guid, &data))
-            {
-                uint32 const spawnMapId = trans->GetGOInfo()->moTransport.SpawnMap;
-                creature->SaveToDB(spawnMapId, { map->GetDifficultyID() });
-                uint64 const phaseId = activePhaseId;
-                if (phaseId && !sRoleplayPhaseMgr.AssignPersistentSpawn(RoleplayPhaseSpawnType::Creature, guid, spawnMapId, phaseId))
-                {
-                    Creature::DeleteFromDB(guid);
-                    handler->SendSysMessage("Failed to assign the creature to the active RP phase.");
-                    handler->SetSentErrorMessage(true);
-                    return false;
-                }
-                sRoleplayPhaseMgr.WriteAudit(chr->GetGUID().GetCounter(), chr->GetSession()->GetAccountId(),
-                    "npc_add_spawn", phaseId, fmt::format(R"({{"spawn_id":{},"common_world":{}}})",
-                        guid, phaseId ? "false" : "true"));
-                sObjectMgr->AddCreatureToGrid(&data);
-            }
-            return true;
-        }
-
-        Creature* creature = Creature::CreateCreature(id, map, chr->GetPosition(), InitialPhaseShift(chr));
+        std::string error;
+        Creature* creature = sRoleplay->CreatePersistentCreature(chr, id, error);
         if (!creature)
-            return false;
-
-        creature->SaveToDB(map->GetId(), { map->GetDifficultyID() });
-
-        ObjectGuid::LowType db_guid = creature->GetSpawnId();
-        uint64 const phaseId = activePhaseId;
-        if (phaseId && !sRoleplayPhaseMgr.AssignPersistentSpawn(RoleplayPhaseSpawnType::Creature, db_guid, map->GetId(), phaseId))
         {
-            creature->CleanupsBeforeDelete();
-            delete creature;
-            Creature::DeleteFromDB(db_guid);
-            handler->SendSysMessage("Failed to assign the creature to the active RP phase.");
+            handler->SendSysMessage(error);
             handler->SetSentErrorMessage(true);
             return false;
         }
-        sRoleplayPhaseMgr.WriteAudit(chr->GetGUID().GetCounter(), chr->GetSession()->GetAccountId(),
-            "npc_add_spawn", phaseId, fmt::format(R"({{"spawn_id":{},"common_world":{}}})",
-                db_guid, phaseId ? "false" : "true"));
-
-        // To call _LoadGoods(); _LoadQuests(); CreateTrainerSpells()
-        // current "creature" variable is deleted and created fresh new, otherwise old values might trigger asserts or cause undefined behavior
-        creature->CleanupsBeforeDelete();
-        delete creature;
-
-        creature = Creature::CreateCreatureFromDB(db_guid, map, true, true);
-        if (!creature)
-            return false;
+        auto const db_guid = creature->GetSpawnId();
 
         if (sRoleplay->IsCustomNpcEntry(id))
         {
-            sRoleplay->LoadCustomNpcSpawn(id, db_guid);
             handler->PSendSysMessage("Creature name: %s [GUID: %llu, variation: %u]", creature->GetName().c_str(), uint64(db_guid), creature->GetCurrentEquipmentId());
         }
         else
             handler->PSendSysMessage("Creature name: %s [GUID: %s]", creature->GetName().c_str(), std::to_string(db_guid).c_str());
-        sObjectMgr->AddCreatureToGrid(sObjectMgr->GetCreatureData(db_guid));
         return true;
     }
 
@@ -663,6 +591,7 @@ public:
             handler->PSendSysMessage(LANG_NPCINFO_PHASES, data->phaseId, data->phaseGroup);
             PhasingHandler::PrintToChat(handler, target);
         }
+        handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatContextTag(RoleplayVisibilityContext::ResolveContext(*target)));
 
         handler->PSendSysMessage(LANG_NPCINFO_ARMOR, target->GetArmor());
         handler->PSendSysMessage(LANG_NPCINFO_POSITION, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ());
@@ -733,8 +662,7 @@ public:
                 if (!AllowsCreatureListContext(player, guid))
                     continue;
 
-                std::string const phaseTag = RoleplayCommandPhaseGuard::FormatPhaseTag(
-                    RoleplayCommandPhaseGuard::GetSpawnPhaseId(player, RoleplayPhaseSpawnType::Creature, guid));
+                std::string const phaseTag = RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::Creature, guid, mapId);
 
                 handler->PSendSysMessage(LANG_CREATURE_LIST_CHAT, std::to_string(guid).c_str(), std::to_string(guid).c_str(), creatureTemplate->Name.c_str(), x, y, z, mapId, "", phaseTag.c_str());
 

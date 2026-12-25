@@ -1,9 +1,12 @@
 #pragma once
 
 #include "Define.h"
+#include "DatabaseEnvFwd.h"
 #include "Optional.h"
+#include "RoleplayLayer.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -95,16 +98,25 @@ public:
     uint64 GetSpawnPhaseId(RoleplayPhaseSpawnType type, uint64 spawnId) const;
     // Map-scoped spawn lookup: returns 0 when the persistent mapping belongs to another map.
     uint64 GetSpawnPhaseId(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId) const;
+    RoleplayLayer::Context GetPlayerContext(uint64 characterGuid, uint32 mapId) const;
+    RoleplayLayer::Context GetSpawnContext(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId) const;
+    // WORLD only. The completion belongs to the world, not the command sender's session.
+    RoleplayLayer::Result QueueLayerChange(Player* actor, RoleplayLayer::Kind kind, uint64 id, RoleplayLayer::Context expected, uint32 mask);
+    void ProcessLayerChanges();
 
     // Persistent world spawns retain their native phase data. These methods
     // assign only the separate logical RP phase mapping and publish it
     // atomically with its roleplay-database write.
+    bool InitializePersistentSpawn(RoleplayPhaseSpawnType type, uint64 spawnId, RoleplayLayer::Context creator);
+    // Staged spawns are unpublished until completion. Optional author writes commit with their contexts.
+    void InitializeStagedSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds, RoleplayLayer::Context creator,
+        std::function<void(bool)> done, RoleplayDatabaseTransaction transaction = {});
     bool AssignPersistentSpawn(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId, uint64 phaseId);
     bool ClearPersistentSpawn(RoleplayPhaseSpawnType type, uint64 spawnId);
     // Batch variants use one roleplay DB transaction and publish one immutable
     // snapshot, so grouped gameobjects never become partially reassigned.
     bool AssignPersistentSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds, uint64 phaseId);
-    bool ClearPersistentSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds);
+    bool ClearPersistentSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds, bool deleting = false);
 
     // v1 exclusive truth table: common(0)=common(0), A=A; common/A and A/B are false.
     // This is only the logical rule; package 14 owns visibility integration.
@@ -247,6 +259,8 @@ private:
     void CollectContextReconciliations(std::shared_ptr<Snapshot const> const& previous,
         std::shared_ptr<Snapshot const> const& current, std::vector<ContextReconciliation>& out) const;
     void ApplyContextReconciliations(std::vector<ContextReconciliation> const& reconciliations);
+    bool StoreSpawnContexts(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds, uint64 phaseId, uint32 initialMask,
+        std::function<void(bool)> done = {}, RoleplayDatabaseTransaction transaction = {});
     bool VerifyPersistentSpawnMapping(RoleplayPhaseSpawnType type, uint64 spawnId, uint64 expectedPhaseId,
         uint32 expectedMapId) const;
     bool VerifyPersistentSpawnCleared(RoleplayPhaseSpawnType type, uint64 spawnId) const;

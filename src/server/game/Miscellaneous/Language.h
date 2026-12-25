@@ -1348,6 +1348,7 @@ enum TrinityStrings
 
     // NobleNext RP phase command help (trinity_string 11130-11148)
     LANG_COMMAND_RP_PHASE_HELP                    = 11130,
+    LANG_COMMAND_RP_PHASE_LAYER_HELP              = 11156,
     LANG_COMMAND_RP_PHASE_CREATE_HELP             = 11131,
     LANG_COMMAND_RP_PHASE_LIST_HELP               = 11132,
     LANG_COMMAND_RP_PHASE_INFO_HELP               = 11133,

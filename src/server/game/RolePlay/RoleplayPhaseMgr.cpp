@@ -1,10 +1,17 @@
 #include "RoleplayPhaseMgr.h"
 
+#include "AsyncCallbackProcessor.h"
 #include "CharacterCache.h"
+#include "Chat.h"
+#include "CombatManager.h"
+#include "Creature.h"
 #include "DB2Stores.h"
 #include "DatabaseEnv.h"
 #include "Field.h"
+#include "GameObject.h"
 #include "Log.h"
+#include "Map.h"
+#include "MapManager.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -29,6 +36,84 @@ using namespace std::string_view_literals;
 
 namespace
 {
+using LayerKind = RoleplayLayer::Kind;
+using LayerContext = RoleplayLayer::Context;
+
+struct LayerKey
+{
+    uint64 Phase;
+    LayerKind Kind;
+    uint64 Id;
+
+    bool operator==(LayerKey const&) const = default;
+};
+
+struct LayerKeyHash
+{
+    size_t operator()(LayerKey const& key) const
+    {
+        return std::hash<uint64>{}(key.Id) ^ (std::hash<uint64>{}(key.Phase) * 2654435761u) ^ (size_t(key.Kind) << 6);
+    }
+};
+
+LayerKind SpawnKind(RoleplayPhaseSpawnType type)
+{
+    return type == RoleplayPhaseSpawnType::Creature ? LayerKind::Creature : LayerKind::GameObject;
+}
+
+// Completions survive the initiator logging out. Only WORLD submits and polls.
+AsyncCallbackProcessor<TransactionCallback> LayerCommits;
+// Guarded by _mutationMutex. A spawn deletion can race an outstanding commit.
+enum class LayerWrite { Pending, Deleted };
+std::unordered_map<LayerKey, LayerWrite, LayerKeyHash> PendingLayers;
+
+void RefreshLayer(LayerKey key, bool lostLayers)
+{
+    if (key.Kind == LayerKind::Player)
+    {
+        Player* player = ObjectAccessor::FindPlayerByLowGUID(key.Id);
+        if (player && sRoleplayPhaseMgr.GetPlayerPhaseId(key.Id, player->GetMapId()) == key.Phase)
+        {
+            if (lostLayers)
+                RoleplayPlayerTransitionEffects::Cleanup(player);
+            RoleplayPlayerTransitionEffects::RefreshVisibility(player);
+        }
+        return;
+    }
+
+    bool const creature = key.Kind == LayerKind::Creature;
+    auto const type = creature ? RoleplayPhaseSpawnType::Creature : RoleplayPhaseSpawnType::GameObject;
+    SpawnData const* data = sObjectMgr->GetSpawnData(creature ? SPAWN_TYPE_CREATURE : SPAWN_TYPE_GAMEOBJECT, key.Id);
+    if (!data || sRoleplayPhaseMgr.GetSpawnPhaseId(type, key.Id, data->mapId) != key.Phase)
+        return;
+
+    // Collect GUIDs first. Combat and visibility notifications may run AI and change the spawn store.
+    std::vector<std::pair<Map*, ObjectGuid>> targets;
+    sMapMgr->DoForAllMapsWithMapId(data->mapId, [&](Map* map)
+    {
+        auto collect = [&](auto const& store)
+        {
+            auto [it, end] = store.equal_range(key.Id);
+            for (; it != end; ++it)
+                if (it->second->IsInWorld())
+                    targets.emplace_back(map, it->second->GetGUID());
+        };
+        if (creature)
+            collect(map->GetCreatureBySpawnIdStore());
+        else
+            collect(map->GetGameObjectBySpawnIdStore());
+    });
+    for (auto const& [map, guid] : targets)
+    {
+        if (creature && lostLayers)
+            if (Creature* npc = map->GetCreature(guid))
+                npc->GetCombatManager().RevalidateCombat();
+        WorldObject* object = creature ? static_cast<WorldObject*>(map->GetCreature(guid)) : map->GetGameObject(guid);
+        if (object && object->IsInWorld())
+            object->UpdateObjectVisibility(true);
+    }
+}
+
 RoleplayPhaseRole ParseRole(std::string const& value)
 {
     if (value == "viewer")
@@ -154,6 +239,16 @@ struct RoleplayPhaseMgr::Snapshot
     };
 
     std::unordered_map<SpawnKey, SpawnBinding, SpawnKeyHash> PhaseBySpawn;
+    bool LayersEnabled = false;
+    std::unordered_map<LayerKey, uint32, LayerKeyHash> Layers;
+
+    LayerContext ContextFor(LayerKey key) const
+    {
+        if (Layers.empty())
+            return { key.Phase };
+        auto it = Layers.find(key);
+        return { key.Phase, it == Layers.end() ? 1u : it->second };
+    }
     std::unordered_map<AddonKey, uint64, AddonKeyHash> AddonRevisions;
     std::unordered_map<AddonKey, RoleplayPhaseAddonData, AddonKeyHash> AddonData;
 };
@@ -314,6 +409,43 @@ bool RoleplayPhaseMgr::ReloadInternal(bool validateSpawns)
                 summary.QueryFailures);
             return false;
         }
+
+        // Metadata changes also call Reload. Layer writes have their own async
+        // commit path, so only read the layer table at initial startup.
+        if (previous)
+        {
+            candidate->LayersEnabled = previous->LayersEnabled;
+            candidate->Layers = previous->Layers;
+        }
+        else if (QueryResult schema = RoleplayDatabase.Query("SELECT COUNT(*) FROM information_schema.columns "
+            "WHERE table_schema = DATABASE() AND table_name = 'rp_phase_layer' "
+            "AND column_name IN ('phase_id','subject_type','subject_id','layer_mask')");
+            schema && schema->Fetch()[0].GetUInt64() == 4)
+        {
+            QueryResult rows = RoleplayDatabase.Query("SELECT phase_id, subject_type, subject_id, layer_mask "
+                "FROM rp_phase_layer UNION ALL SELECT NULL, NULL, NULL, NULL");
+            if (!rows)
+            {
+                TC_LOG_ERROR("roleplay.phase", "Failed to load rp_phase_layer. Check the roleplay database migration.");
+                return false;
+            }
+            do
+            {
+                Field* fields = rows->Fetch();
+                if (fields[0].IsNull())
+                    continue;
+                uint64 const phase = fields[0].GetUInt64();
+                uint8 const type = fields[1].GetUInt8();
+                uint64 const id = fields[2].GetUInt64();
+                uint32 const mask = fields[3].GetUInt32();
+                if (type <= uint8(LayerKind::GameObject) && id && mask > 1)
+                    candidate->Layers.emplace(LayerKey{phase, LayerKind(type), id}, mask);
+            } while (rows->NextRow());
+            candidate->LayersEnabled = true;
+            TC_LOG_INFO("roleplay.phase", "Loaded {} custom layer masks.", candidate->Layers.size());
+        }
+        else
+            TC_LOG_ERROR("roleplay.phase", "Layer commands disabled. Apply 2026_12_25_00_rp_phase_layer.sql and restart worldserver.");
 
         std::shared_ptr<Snapshot const> const published = candidate;
         std::atomic_store(&_snapshot, std::move(candidate));
@@ -635,15 +767,19 @@ uint64 RoleplayPhaseMgr::GetPlayerPhaseId(uint64 characterGuid) const
 
 uint64 RoleplayPhaseMgr::GetPlayerPhaseId(uint64 characterGuid, uint32 mapId) const
 {
+    return GetPlayerContext(characterGuid, mapId).PhaseId;
+}
+
+LayerContext RoleplayPhaseMgr::GetPlayerContext(uint64 characterGuid, uint32 mapId) const
+{
     std::shared_ptr<Snapshot const> snapshot = GetSnapshot();
     if (!snapshot)
-        return 0;
+        return {};
 
     auto active = snapshot->ActivePhaseByCharacter.find(characterGuid);
-    if (active == snapshot->ActivePhaseByCharacter.end() || !IsUsablePhase(*snapshot, active->second))
-        return 0;
-
-    return MapScopeAllows(*snapshot, active->second, mapId) ? active->second : 0;
+    uint64 const phase = active != snapshot->ActivePhaseByCharacter.end() && IsUsablePhase(*snapshot, active->second)
+        && MapScopeAllows(*snapshot, active->second, mapId) ? active->second : 0;
+    return snapshot->ContextFor({ phase, LayerKind::Player, characterGuid });
 }
 
 uint64 RoleplayPhaseMgr::GetSpawnPhaseId(RoleplayPhaseSpawnType type, uint64 spawnId) const
@@ -660,16 +796,105 @@ uint64 RoleplayPhaseMgr::GetSpawnPhaseId(RoleplayPhaseSpawnType type, uint64 spa
 
 uint64 RoleplayPhaseMgr::GetSpawnPhaseId(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId) const
 {
+    return GetSpawnContext(type, spawnId, mapId).PhaseId;
+}
+
+LayerContext RoleplayPhaseMgr::GetSpawnContext(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId) const
+{
     std::shared_ptr<Snapshot const> snapshot = GetSnapshot();
     if (!snapshot)
-        return 0;
+        return {};
 
     Snapshot::SpawnKey const key{ type, spawnId };
     auto binding = snapshot->PhaseBySpawn.find(key);
-    if (binding == snapshot->PhaseBySpawn.end() || !IsUsablePhase(*snapshot, binding->second.PhaseId))
-        return 0;
+    uint64 const phase = binding != snapshot->PhaseBySpawn.end() && binding->second.MapId == mapId
+        && IsUsablePhase(*snapshot, binding->second.PhaseId) ? binding->second.PhaseId : 0;
+    return snapshot->ContextFor({ phase, SpawnKind(type), spawnId });
+}
 
-    return binding->second.MapId == mapId ? binding->second.PhaseId : 0;
+void RoleplayPhaseMgr::ProcessLayerChanges()
+{
+    LayerCommits.ProcessReadyCallbacks();
+}
+
+RoleplayLayer::Result RoleplayPhaseMgr::QueueLayerChange(Player* actor, LayerKind kind, uint64 id, LayerContext expected, uint32 mask)
+{
+    using RoleplayLayer::Result;
+    if (!actor || !actor->GetSession() || !id || !mask)
+        return Result::Unavailable;
+
+    LayerKey const key{ expected.PhaseId, kind, id };
+    ObjectGuid const actorGuid = actor->GetGUID();
+    uint32 const account = actor->GetSession()->GetAccountId();
+    {
+        std::lock_guard lock(_mutationMutex);
+        auto current = GetSnapshot();
+        if (!current || !current->LayersEnabled)
+            return Result::Unavailable;
+        uint32 const mapId = actor->GetMapId();
+        uint64 const targetPhase = kind == LayerKind::Player ? GetPlayerPhaseId(id, mapId)
+            : GetSpawnPhaseId(kind == LayerKind::Creature ? RoleplayPhaseSpawnType::Creature : RoleplayPhaseSpawnType::GameObject, id, mapId);
+        if (targetPhase != key.Phase || GetPlayerPhaseId(actorGuid.GetCounter(), mapId) != key.Phase
+            || current->ContextFor(key).LayerMask != expected.LayerMask || PendingLayers.contains(key))
+            return Result::Busy;
+        if (mask == expected.LayerMask)
+            return Result::Unchanged;
+        PendingLayers.emplace(key, LayerWrite::Pending);
+    }
+
+    // All interpolated fields are integers. No command text reaches SQL.
+    auto transaction = RoleplayDatabase.BeginTransaction();
+    if (mask == 1)
+        transaction->PAppend("DELETE FROM rp_phase_layer WHERE phase_id = {} AND subject_type = {} AND subject_id = {}",
+            key.Phase, uint32(kind), id);
+    else
+        transaction->PAppend("INSERT INTO rp_phase_layer (phase_id, subject_type, subject_id, layer_mask) "
+            "VALUES ({}, {}, {}, {}) ON DUPLICATE KEY UPDATE layer_mask = VALUES(layer_mask)", key.Phase, uint32(kind), id, mask);
+
+    auto* audit = RoleplayDatabase.GetPreparedStatement(Roleplay_INS_RP_PHASE_AUDIT);
+    audit->setUInt64(0, actorGuid.GetCounter());
+    audit->setUInt32(1, account);
+    audit->setString(2, "layer_change"sv);
+    if (key.Phase)
+        audit->setUInt64(3, key.Phase);
+    else
+        audit->setNull(3);
+    audit->setString(4, fmt::format(R"({{"type":{},"id":{},"before":{},"after":{}}})", uint32(kind), id, expected.LayerMask, mask));
+    transaction->Append(audit);
+
+    auto commit = RoleplayDatabase.AsyncCommitTransaction(transaction);
+    commit.AfterComplete([this, key, mask, actorGuid, account, lostLayers = (expected.LayerMask & ~mask) != 0](bool success)
+    {
+        {
+            std::lock_guard lock(_mutationMutex);
+            auto pending = PendingLayers.extract(key);
+            if (pending.mapped() == LayerWrite::Deleted)
+            {
+                if (success)
+                    RoleplayDatabase.PExecute("DELETE FROM rp_phase_layer WHERE phase_id = {} AND subject_type = {} AND subject_id = {}",
+                        key.Phase, uint32(key.Kind), key.Id);
+                success = false;
+            }
+            if (success)
+            {
+                // Merge into the latest snapshot, preserving intervening phase changes.
+                auto next = std::make_shared<Snapshot>(*GetSnapshot());
+                if (mask == 1)
+                    next->Layers.erase(key);
+                else
+                    next->Layers[key] = mask;
+                std::atomic_store(&_snapshot, std::move(next));
+            }
+        }
+        if (success)
+            RefreshLayer(key, lostLayers);
+        if (Player* sender = ObjectAccessor::FindPlayer(actorGuid); sender && sender->GetSession()->GetAccountId() == account)
+            ChatHandler(sender->GetSession()).SendSysMessage(fmt::format("RP {} / {} {}: {}", key.Phase,
+                key.Kind == LayerKind::Player ? "player" : key.Kind == LayerKind::Creature ? "creature" : "gameobject",
+                key.Id, success ? "слои " + RoleplayLayer::Format(mask) : "изменение слоёв не сохранено"));
+    });
+    LayerCommits.AddCallback(std::move(commit));
+    return Result::Queued;
 }
 
 bool RoleplayPhaseMgr::AssignPersistentSpawn(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId, uint64 phaseId)
@@ -684,12 +909,39 @@ bool RoleplayPhaseMgr::AssignPersistentSpawn(RoleplayPhaseSpawnType type, uint64
 
 bool RoleplayPhaseMgr::ClearPersistentSpawn(RoleplayPhaseSpawnType type, uint64 spawnId)
 {
-    return spawnId && ClearPersistentSpawns(type, { spawnId });
+    return spawnId && ClearPersistentSpawns(type, { spawnId }, true);
+}
+
+bool RoleplayPhaseMgr::InitializePersistentSpawn(RoleplayPhaseSpawnType type, uint64 spawnId, LayerContext creator)
+{
+    if (!spawnId || !creator.LayerMask)
+        return false;
+    if (!creator.PhaseId && creator.LayerMask == 1)
+        return true;
+    return StoreSpawnContexts(type, { spawnId }, creator.PhaseId, creator.LayerMask);
+}
+
+void RoleplayPhaseMgr::InitializeStagedSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds,
+    LayerContext creator, std::function<void(bool)> done, RoleplayDatabaseTransaction transaction)
+{
+    if (!creator.LayerMask || spawnIds.empty() || std::find(spawnIds.begin(), spawnIds.end(), 0) != spawnIds.end())
+        done(false);
+    else if (!transaction && !creator.PhaseId && creator.LayerMask == 1)
+        done(true);
+    else if (!StoreSpawnContexts(type, spawnIds, creator.PhaseId, creator.LayerMask, done, std::move(transaction)))
+        done(false);
 }
 
 bool RoleplayPhaseMgr::AssignPersistentSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds, uint64 phaseId)
 {
-    if (spawnIds.empty() || !phaseId)
+    // Reassigning existing spawns preserves their per-phase layers.
+    return phaseId && StoreSpawnContexts(type, spawnIds, phaseId, 0);
+}
+
+bool RoleplayPhaseMgr::StoreSpawnContexts(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds,
+    uint64 phaseId, uint32 initialMask, std::function<void(bool)> done, RoleplayDatabaseTransaction transaction)
+{
+    if (spawnIds.empty())
         return false;
 
     std::vector<std::pair<uint64, uint32>> mappings;
@@ -708,29 +960,34 @@ bool RoleplayPhaseMgr::AssignPersistentSpawns(RoleplayPhaseSpawnType type, std::
 
     std::lock_guard<std::mutex> lock(_mutationMutex);
     std::shared_ptr<Snapshot const> const current = GetSnapshot();
-    if (!current || !IsUsablePhase(*current, phaseId))
+    if (!current || (phaseId && !IsUsablePhase(*current, phaseId)) || (initialMask > 1 && !current->LayersEnabled))
         return false;
     for (auto const& [spawnId, mapId] : mappings)
-        if (!MapScopeAllows(*current, phaseId, mapId))
+        if (phaseId && !MapScopeAllows(*current, phaseId, mapId))
             return false;
 
-    std::shared_ptr<Snapshot> candidate;
-    try
+    auto withBindings = [type, phaseId, initialMask, mappings](Snapshot const& base)
     {
-        candidate = std::make_shared<Snapshot>(*current);
+        auto next = std::make_shared<Snapshot>(base);
         for (auto const& [spawnId, mapId] : mappings)
-            candidate->PhaseBySpawn[{ type, spawnId }] = Snapshot::SpawnBinding{ phaseId, mapId };
-    }
-    catch (std::exception const& exception)
-    {
-        TC_LOG_ERROR("roleplay.phase", "Failed to prepare {} persistent spawn mappings for phase {}: {}.",
-            mappings.size(), phaseId, exception.what());
-        return false;
-    }
+        {
+            if (phaseId)
+                next->PhaseBySpawn[{ type, spawnId }] = Snapshot::SpawnBinding{ phaseId, mapId };
+            if (initialMask > 1)
+                next->Layers[{ phaseId, SpawnKind(type), spawnId }] = initialMask;
+        }
+        return next;
+    };
 
-    RoleplayDatabaseTransaction transaction = RoleplayDatabase.BeginTransaction();
+    if (!transaction)
+        transaction = RoleplayDatabase.BeginTransaction();
     for (auto const& [spawnId, mapId] : mappings)
     {
+        if (initialMask > 1)
+            transaction->PAppend("INSERT INTO rp_phase_layer (phase_id, subject_type, subject_id, layer_mask) "
+                "VALUES ({}, {}, {}, {})", phaseId, uint32(SpawnKind(type)), spawnId, initialMask);
+        if (!phaseId)
+            continue;
         RoleplayDatabasePreparedStatement* stmt = RoleplayDatabase.GetPreparedStatement(Roleplay_INS_RP_PHASE_SPAWN);
         stmt->setUInt64(0, phaseId);
         stmt->setString(1, type == RoleplayPhaseSpawnType::Creature ? "creature"sv : "gameobject"sv);
@@ -738,10 +995,40 @@ bool RoleplayPhaseMgr::AssignPersistentSpawns(RoleplayPhaseSpawnType type, std::
         stmt->setUInt32(3, mapId);
         transaction->Append(stmt);
     }
+    if (done)
+    {
+        auto commit = RoleplayDatabase.AsyncCommitTransaction(transaction);
+        commit.AfterComplete([this, phaseId, initialMask, withBindings = std::move(withBindings), done = std::move(done)](bool success)
+        {
+            if (success && (phaseId || initialMask > 1))
+            {
+                std::lock_guard guard(_mutationMutex);
+                auto latest = GetSnapshot();
+                success = latest && (!phaseId || IsUsablePhase(*latest, phaseId));
+                if (success)
+                    std::atomic_store(&_snapshot, withBindings(*latest));
+            }
+            done(success);
+        });
+        LayerCommits.AddCallback(std::move(commit));
+        return true;
+    }
+
+    auto candidate = withBindings(*current);
     RoleplayDatabase.DirectCommitTransaction(transaction);
     for (auto const& [spawnId, mapId] : mappings)
     {
-        if (!VerifyPersistentSpawnMapping(type, spawnId, phaseId, mapId))
+        if (initialMask > 1)
+        {
+            QueryResult layer = RoleplayDatabase.PQuery("SELECT layer_mask FROM rp_phase_layer "
+                "WHERE phase_id = {} AND subject_type = {} AND subject_id = {}", phaseId, uint32(SpawnKind(type)), spawnId);
+            if (!layer || layer->Fetch()[0].GetUInt32() != initialMask)
+            {
+                TC_LOG_ERROR("roleplay.phase", "Failed to verify initial layers for spawn {} in phase {}.", spawnId, phaseId);
+                return false;
+            }
+        }
+        if (phaseId && !VerifyPersistentSpawnMapping(type, spawnId, phaseId, mapId))
         {
             TC_LOG_ERROR("roleplay.phase",
                 "Refusing to publish RP spawn mappings for phase {}: DB commit verification failed for spawn {}.",
@@ -753,7 +1040,7 @@ bool RoleplayPhaseMgr::AssignPersistentSpawns(RoleplayPhaseSpawnType type, std::
     return true;
 }
 
-bool RoleplayPhaseMgr::ClearPersistentSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds)
+bool RoleplayPhaseMgr::ClearPersistentSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds, bool deleting)
 {
     if (spawnIds.empty())
         return false;
@@ -787,6 +1074,16 @@ bool RoleplayPhaseMgr::ClearPersistentSpawns(RoleplayPhaseSpawnType type, std::v
     RoleplayDatabaseTransaction transaction = RoleplayDatabase.BeginTransaction();
     for (uint64 spawnId : uniqueSpawnIds)
     {
+        // Unassigning a phase preserves its layers. Deleting a spawn retires its id in every phase.
+        if (deleting && candidate->LayersEnabled)
+        {
+            auto matches = [=](auto const& entry) { return entry.first.Kind == SpawnKind(type) && entry.first.Id == spawnId; };
+            std::erase_if(candidate->Layers, matches);
+            for (auto& pending : PendingLayers)
+                if (matches(pending))
+                    pending.second = LayerWrite::Deleted;
+            transaction->PAppend("DELETE FROM rp_phase_layer WHERE subject_type = {} AND subject_id = {}", uint32(SpawnKind(type)), spawnId);
+        }
         RoleplayDatabasePreparedStatement* stmt = RoleplayDatabase.GetPreparedStatement(Roleplay_DEL_RP_PHASE_SPAWN);
         stmt->setString(0, type == RoleplayPhaseSpawnType::Creature ? "creature"sv : "gameobject"sv);
         stmt->setUInt64(1, spawnId);
@@ -1492,8 +1789,7 @@ bool RoleplayPhaseMgr::Rename(uint64 phaseId, std::string const& name, uint64 ac
 bool RoleplayPhaseMgr::SetOwner(uint64 phaseId, uint32 newOwnerAccountId, uint64 managerCharacterGuid,
     uint64 actorCharacterGuid, uint32 actorAccountId, bool force, bool staffAccess, bool serverStaff)
 {
-    // force is required by the chat `.rps phase set owner … force` path; addon/GM shorthand
-    // may pass force=true after its own confirmation. ACL remains CanOwnPhase / ServerStaff.
+    // Both chat and SET_OWNER require explicit confirmation in addition to the ownership checks.
     if (!force || !CanOwnPhase(phaseId, actorCharacterGuid, actorAccountId, staffAccess, serverStaff)
         || (newOwnerAccountId && !managerCharacterGuid) || (!newOwnerAccountId && !serverStaff))
         return false;

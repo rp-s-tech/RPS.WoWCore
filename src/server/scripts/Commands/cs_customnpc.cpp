@@ -11,8 +11,6 @@
 #include "Language.h"
 #include "TransmogMgr.h"
 #include "TemporarySummon.h"
-#include "Transport.h"
-#include "PhasingHandler.h"
 #include "ObjectAccessor.h"
 #include "DB2Structure.h"
 #include <algorithm>
@@ -534,53 +532,18 @@ public:
         }
 
         Player* chr = handler->GetSession()->GetPlayer();
-        Map* map = chr->GetMap();
-        uint32 id = sRoleplay->GetEntryIdForNpc(name);
-
-        if (Transport* trans = dynamic_cast<Transport*>(chr->GetTransport()))
-        {
-            ObjectGuid::LowType guid = sObjectMgr->GenerateCreatureSpawnId();
-            CreatureData& data = sObjectMgr->NewOrExistCreatureData(guid);
-            data.spawnId = guid;
-            data.spawnGroupData = sObjectMgr->GetDefaultSpawnGroup();
-            data.id = id;
-            data.spawnPoint.Relocate(chr->GetTransOffsetX(), chr->GetTransOffsetY(), chr->GetTransOffsetZ(), chr->GetTransOffsetO());
-            if (Creature* creature = trans->CreateNPCPassenger(guid, &data))
-            {
-                creature->SaveToDB(trans->GetGOInfo()->moTransport.SpawnMap, { map->GetDifficultyID() });
-                sObjectMgr->AddCreatureToGrid(&data);
-            }
-            return true;
-        }
-
-        Creature* creature = Creature::CreateCreature(id, map, chr->GetPosition(), InitialPhaseShift(chr));
+        uint32 const id = sRoleplay->GetEntryIdForNpc(name);
+        std::string error;
+        Creature* creature = sRoleplay->CreatePersistentCreature(chr, id, error);
         if (!creature)
         {
-            handler->PSendSysMessage("Could not spawn customnpc '%s', this can happen when an unknown displayid is set.", name.c_str());
+            handler->SendSysMessage(error);
             handler->SetSentErrorMessage(true);
             return false;
         }
 
-        creature->SaveToDB(map->GetId(), { map->GetDifficultyID() });
-        ObjectGuid::LowType db_guid = creature->GetSpawnId();
-
-        creature->CleanupsBeforeDelete();
-        delete creature;
-
-        creature = Creature::CreateCreatureFromDB(db_guid, map, true, true);
-        if (!creature)
-        {
-            handler->PSendSysMessage("Could not spawn customnpc '%u', this can happen when an unknown displayid is set.", id);
-            handler->SetSentErrorMessage(true);
-            return false;
-        }
-
-        sObjectMgr->AddCreatureToGrid(sObjectMgr->GetCreatureData(db_guid));
-
-        sRoleplay->SaveCreature(creature);
         sRoleplay->SetCreatureSelectionForPlayer(chr->GetGUID().GetCounter(), creature->GetSpawnId());
 
-        sRoleplay->LoadCustomNpcSpawn(id, db_guid);
         uint8 const variation = creature->GetCurrentEquipmentId();
         handler->PSendSysMessage("Custom NPC %s spawned (variation %u).", name.c_str(), variation);
         return true;

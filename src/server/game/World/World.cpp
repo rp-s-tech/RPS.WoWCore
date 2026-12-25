@@ -3631,6 +3631,7 @@ void World::LoadPersistentWorldVariables()
 void World::ProcessAsyncCallbacks()
 {
     RpsReputation::Update();
+    sRoleplayPhaseMgr.ProcessLayerChanges();
     _queryProcessor.ProcessReadyCallbacks();
     _coroutineExecutor->ResumeReadyCoroutines();
 }

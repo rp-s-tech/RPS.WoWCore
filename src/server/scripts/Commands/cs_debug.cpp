@@ -48,6 +48,8 @@ EndScriptData */
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "PhasingHandler.h"
+#include "RoleplayCommandPhaseGuard.h"
+#include "RoleplayVisibilityContext.h"
 #include "PoolMgr.h"
 #include "RBAC.h"
 #include "SpellMgr.h"
@@ -1105,6 +1107,7 @@ public:
         if (!v)
             return false;
 
+        v->SetCreatorGUID(handler->GetPlayer()->GetGUID());
         map->AddToMap(v);
 
         return true;
@@ -1350,6 +1353,7 @@ public:
             handler->PSendSysMessage("Target creature's PhaseGroup in DB: %d", abs(target->GetDBPhase()));
 
         PhasingHandler::PrintToChat(handler, target);
+        handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatContextTag(RoleplayVisibilityContext::ResolveContext(*target)));
         return true;
     }
 

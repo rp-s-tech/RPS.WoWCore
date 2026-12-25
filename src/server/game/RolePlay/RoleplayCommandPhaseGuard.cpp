@@ -38,6 +38,17 @@ std::string FormatPhaseTag(uint64 phaseId)
     return fmt::format("[RP phase: {}]", phaseId);
 }
 
+std::string FormatContextTag(RoleplayLayer::Context context)
+{
+    // ObjectSearch.lua parses the complete phase tag, including its closing bracket.
+    return fmt::format("{} [RP Layers: {}]", FormatPhaseTag(context.PhaseId), RoleplayLayer::Format(context.LayerMask));
+}
+
+std::string FormatSpawnTag(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 mapId)
+{
+    return FormatContextTag(sRoleplayPhaseMgr.GetSpawnContext(type, spawnId, mapId));
+}
+
 uint64 GetViewerPhaseId(Player const* viewer)
 {
     if (!viewer)

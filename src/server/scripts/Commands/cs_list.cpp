@@ -127,6 +127,7 @@ public:
                         continue;
                 }
 
+                std::string const phaseTag = RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::Creature, guid, mapId);
                 // Get map (only support base map from console)
                 Map* thisMap = nullptr;
                 if (handler->GetSession())
@@ -135,9 +136,6 @@ public:
                 // If map found, try to find active version of this creature
                 if (thisMap)
                 {
-                    std::string const phaseTag = RoleplayCommandPhaseGuard::FormatPhaseTag(
-                        RoleplayCommandPhaseGuard::GetSpawnPhaseId(handler->GetSession()->GetPlayer(),
-                            RoleplayPhaseSpawnType::Creature, guid));
                     auto const creBounds = Trinity::Containers::MapEqualRange(thisMap->GetCreatureBySpawnIdStore(), guid);
                     for (auto& [spawnId, creature] : creBounds)
                         handler->PSendSysMessage(LANG_CREATURE_LIST_CHAT, std::to_string(guid).c_str(), std::to_string(guid).c_str(), cInfo->Name.c_str(),
@@ -151,13 +149,10 @@ public:
                 {
                     if (handler->GetSession())
                     {
-                        std::string const phaseTag = RoleplayCommandPhaseGuard::FormatPhaseTag(
-                            RoleplayCommandPhaseGuard::GetSpawnPhaseId(handler->GetSession()->GetPlayer(),
-                                RoleplayPhaseSpawnType::Creature, guid));
                         handler->PSendSysMessage(LANG_CREATURE_LIST_CHAT, std::to_string(guid).c_str(), std::to_string(guid).c_str(), cInfo->Name.c_str(), x, y, z, mapId, "", phaseTag.c_str());
                     }
                     else
-                        handler->PSendSysMessage(LANG_CREATURE_LIST_CONSOLE, std::to_string(guid).c_str(), cInfo->Name.c_str(), x, y, z, mapId, "", "");
+                        handler->PSendSysMessage(LANG_CREATURE_LIST_CONSOLE, std::to_string(guid).c_str(), cInfo->Name.c_str(), x, y, z, mapId, "", phaseTag.c_str());
                 }
             }
             while (result->NextRow());
@@ -414,6 +409,7 @@ public:
                         continue;
                 }
 
+                std::string const phaseTag = RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, guid, mapId);
                 // Get map (only support base map from console)
                 Map* thisMap = nullptr;
                 if (handler->GetSession())
@@ -422,9 +418,6 @@ public:
                 // If map found, try to find active version of this object
                 if (thisMap)
                 {
-                    std::string const phaseTag = RoleplayCommandPhaseGuard::FormatPhaseTag(
-                        RoleplayCommandPhaseGuard::GetSpawnPhaseId(handler->GetSession()->GetPlayer(),
-                            RoleplayPhaseSpawnType::GameObject, guid));
                     auto const goBounds = Trinity::Containers::MapEqualRange(thisMap->GetGameObjectBySpawnIdStore(), guid);
                     for (auto& [spawnId, go] : goBounds)
                         handler->PSendSysMessage(LANG_GO_LIST_CHAT, std::to_string(guid).c_str(), entry, std::to_string(guid).c_str(), gInfo->name.c_str(), x, y, z, mapId,
@@ -438,13 +431,10 @@ public:
                 {
                     if (handler->GetSession())
                     {
-                        std::string const phaseTag = RoleplayCommandPhaseGuard::FormatPhaseTag(
-                            RoleplayCommandPhaseGuard::GetSpawnPhaseId(handler->GetSession()->GetPlayer(),
-                                RoleplayPhaseSpawnType::GameObject, guid));
                         handler->PSendSysMessage(LANG_GO_LIST_CHAT, std::to_string(guid).c_str(), entry, std::to_string(guid).c_str(), gInfo->name.c_str(), x, y, z, mapId, "", phaseTag.c_str());
                     }
                     else
-                        handler->PSendSysMessage(LANG_GO_LIST_CONSOLE, std::to_string(guid).c_str(), gInfo->name.c_str(), x, y, z, mapId, "", "");
+                        handler->PSendSysMessage(LANG_GO_LIST_CONSOLE, std::to_string(guid).c_str(), gInfo->name.c_str(), x, y, z, mapId, "", phaseTag.c_str());
                 }
             }
             while (result->NextRow());

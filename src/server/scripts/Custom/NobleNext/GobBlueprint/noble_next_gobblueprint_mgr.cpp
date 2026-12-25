@@ -719,6 +719,7 @@ bool GobBlueprintMgr::HasBusySpawn(uint32 accountId) const
     SpawnPhase const phase = it->second->Phase;
     return phase == SpawnPhase::WorldPending
         || phase == SpawnPhase::RoleplayPending
+        || phase == SpawnPhase::RoleplayWriting
         || phase == SpawnPhase::RuntimePending;
 }
 
@@ -1593,7 +1594,8 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
         return false;
     }
 
-    uint64 const phaseId = sRoleplayPhaseMgr.GetPlayerPhaseId(player->GetGUID().GetCounter(), player->GetMapId());
+    auto const creator = sRoleplayPhaseMgr.GetPlayerContext(player->GetGUID().GetCounter(), player->GetMapId());
+    uint64 const phaseId = creator.PhaseId;
     bool const staffAccess = player->GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_RP_PHASE_ALL_PHASES);
     bool const serverStaff = sRoleplayPhaseMgr.CanMutateCommonWorld(player->GetSession()->GetSecurity());
     if (!phaseId && !serverStaff)
@@ -1646,6 +1648,7 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
     job->MapId = player->GetMapId();
     job->Difficulty = player->GetMap()->GetDifficultyID();
     job->PhaseId = phaseId;
+    job->LayerMask = creator.LayerMask;
     job->BlueprintKey = bp.Key();
     job->BlueprintName = bp.Name;
     job->GroupName = bp.Name;
@@ -1792,80 +1795,73 @@ bool GobBlueprintMgr::StartWorldTransaction(SpawnJob& job)
 
 void GobBlueprintMgr::ContinueSpawnAfterWorld(uint32 accountId)
 {
-    SpawnJob* job = nullptr;
-    {
-        std::scoped_lock lock(_mutex);
-        auto it = _spawnJobs.find(accountId);
-        if (it == _spawnJobs.end() || !it->second)
-            return;
-        if (it->second->Phase != SpawnPhase::RoleplayPending)
-            return;
-        job = it->second.get();
-    }
-
-    // Roleplay/world compensation and runtime schedule run without holding _mutex.
-    if (!CommitRoleplay(*job))
-    {
-        CompensateWorld(*job);
-        NotifySpawnResult(*job, false);
-        return;
-    }
-
-    {
-        std::scoped_lock lock(_mutex);
-        auto it = _spawnJobs.find(accountId);
-        if (it == _spawnJobs.end() || !it->second || it->second.get() != job)
-            return;
-        if (job->Phase != SpawnPhase::RoleplayPending)
-            return;
-        job->Phase = SpawnPhase::RuntimePending;
-    }
-
-    ScheduleRuntimePublish(*job);
-}
-
-bool GobBlueprintMgr::CommitRoleplay(SpawnJob& job)
-{
     RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
-
-    for (size_t offset = 0; offset < job.Staged.size(); offset += GOBGROUP_SQL_CHUNK_SIZE)
+    std::vector<uint64> ids;
+    RoleplayLayer::Context creator;
+    uint64 rootGuid;
     {
-        size_t const end = std::min(offset + GOBGROUP_SQL_CHUNK_SIZE, job.Staged.size());
-        for (size_t i = offset; i < end; ++i)
+        std::scoped_lock lock(_mutex);
+        auto it = _spawnJobs.find(accountId);
+        if (it == _spawnJobs.end() || !it->second || it->second->Phase != SpawnPhase::RoleplayPending)
+            return;
+        SpawnJob& job = *it->second;
+        job.Phase = SpawnPhase::RoleplayWriting;
+        creator = { job.PhaseId, job.LayerMask };
+        rootGuid = job.RootGuid;
+        ids.reserve(job.Staged.size());
+        for (StagedSpawn const& spawn : job.Staged)
         {
-            RoleplayDatabasePreparedStatement* stmt = RoleplayDatabase.GetPreparedStatement(Roleplay_REP_GAMEOBJECTEXTRA);
-            stmt->setUInt64(0, job.Staged[i].SpawnId);
+            ids.push_back(spawn.SpawnId);
+            auto* stmt = RoleplayDatabase.GetPreparedStatement(Roleplay_REP_GAMEOBJECTEXTRA);
+            stmt->setUInt64(0, spawn.SpawnId);
             stmt->setUInt32(1, job.BnetAccountId);
             stmt->setUInt64(2, job.PlayerGuid.GetCounter());
             trans->Append(stmt);
         }
     }
 
-    // Direct commit so we can compensate World immediately on failure.
-    RoleplayDatabase.DirectCommitTransaction(trans);
+    // A validation failure can invoke completion inline. Never submit while holding _mutex.
+    sRoleplayPhaseMgr.InitializeStagedSpawns(RoleplayPhaseSpawnType::GameObject, ids, creator,
+        [this, accountId, rootGuid](bool success) { FinishRoleplay(accountId, rootGuid, success); }, std::move(trans));
+}
 
-    for (StagedSpawn const& s : job.Staged)
-        sGameObjectSettingsMgr.OnAuthorSaved(s.SpawnId, { job.BnetAccountId, job.PlayerGuid.GetCounter() });
-
-    if (job.PhaseId)
+void GobBlueprintMgr::FinishRoleplay(uint32 accountId, uint64 rootGuid, bool success)
+{
+    SpawnJob* job;
     {
-        std::vector<uint64> spawnIds;
-        spawnIds.reserve(job.Staged.size());
-        for (StagedSpawn const& s : job.Staged)
-            spawnIds.push_back(s.SpawnId);
-
-        if (!sRoleplayPhaseMgr.AssignPersistentSpawns(RoleplayPhaseSpawnType::GameObject, spawnIds, job.PhaseId))
-        {
-            job.Error = "Не удалось назначить RP-фазу поставленным GO";
-            return false;
-        }
+        std::scoped_lock lock(_mutex);
+        auto it = _spawnJobs.find(accountId);
+        if (it == _spawnJobs.end() || !it->second || it->second->RootGuid != rootGuid
+            || it->second->Phase != SpawnPhase::RoleplayWriting)
+            return;
+        job = it->second.get();
+        if (success)
+            job->Phase = SpawnPhase::RuntimePending;
     }
 
-    sRoleplayPhaseMgr.WriteAudit(job.PlayerGuid.GetCounter(), job.AccountId,
-        "gobject_blueprint_spawn", job.PhaseId,
-        Trinity::StringFormat(R"({{"key":"{}","blueprint":"{}","root":{},"count":{}}})",
-            job.BlueprintKey, job.BlueprintName, job.RootGuid, job.Staged.size()));
-    return true;
+    if (!success)
+    {
+        job->Error = "Не удалось сохранить автора, RP-фазу и слои объектов чертежа";
+        if (job->PhaseId || job->LayerMask != 1)
+        {
+            std::vector<uint64> ids;
+            for (StagedSpawn const& spawn : job->Staged)
+                ids.push_back(spawn.SpawnId);
+            sRoleplayPhaseMgr.ClearPersistentSpawns(RoleplayPhaseSpawnType::GameObject, ids, true);
+        }
+        CompensateWorld(*job);
+        NotifySpawnResult(*job, false);
+        return;
+    }
+
+    for (StagedSpawn const& spawn : job->Staged)
+        sGameObjectSettingsMgr.OnAuthorSaved(spawn.SpawnId, { job->BnetAccountId, job->PlayerGuid.GetCounter() });
+
+    sRoleplayPhaseMgr.WriteAudit(job->PlayerGuid.GetCounter(), job->AccountId,
+        "gobject_blueprint_spawn", job->PhaseId,
+        Trinity::StringFormat(R"({{"key":"{}","blueprint":"{}","root":{},"count":{},"layer_mask":{}}})",
+            job->BlueprintKey, job->BlueprintName, job->RootGuid, job->Staged.size(), job->LayerMask));
+    ScheduleRuntimePublish(*job);
 }
 
 void GobBlueprintMgr::CompensateWorld(SpawnJob& job)
@@ -2058,6 +2054,7 @@ std::string GobBlueprintMgr::BuildStatus(Player* player) const
     {
         case SpawnPhase::WorldPending:
         case SpawnPhase::RoleplayPending:
+        case SpawnPhase::RoleplayWriting:
             return "Создание шаблона…";
         case SpawnPhase::RuntimePending:
             return "Создание группы…";

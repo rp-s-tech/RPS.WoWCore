@@ -928,6 +928,9 @@ enum RBACPermissions
     RBAC_PERM_COMMAND_POI_SYNC                              = 3098,
 
     RBAC_PERM_COMMAND_GOBJECT_GROUP_CAPABILITIES            = 3099,
+    RBAC_PERM_COMMAND_RP_PHASE_LAYER                        = 3100,
+    RBAC_PERM_COMMAND_RP_PHASE_LAYER_PLAYER                 = 3101,
+    RBAC_PERM_COMMAND_RP_PHASE_LAYER_SPAWN                  = 3102,
 
     RBAC_PERM_MAX
 };

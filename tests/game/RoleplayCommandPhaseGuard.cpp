@@ -46,3 +46,12 @@ TEST_CASE("Phase tag formatting stays decimal and stable", "[PhaseVisibility][co
     REQUIRE(RoleplayCommandPhaseGuard::FormatPhaseTag(42) == "[RP phase: 42]");
     REQUIRE(RoleplayCommandPhaseGuard::FormatPhaseTag(UINT64_C(9007199254740993)) == "[RP phase: 9007199254740993]");
 }
+
+TEST_CASE("Command tags preserve the phase token and display numbered layers", "[PhaseVisibility][commands][layers]")
+{
+    using RoleplayCommandPhaseGuard::FormatContextTag;
+    REQUIRE(FormatContextTag({}) == "[RP phase: 0] [RP Layers: 1]");
+    REQUIRE(FormatContextTag({ 7, 3 }) == "[RP phase: 7] [RP Layers: 1+2]");
+    REQUIRE(FormatContextTag({ 7, 4 }) == "[RP phase: 7] [RP Layers: 3]");
+    REQUIRE(FormatContextTag({ UINT64_C(9007199254740993), 0x80000001u }) == "[RP phase: 9007199254740993] [RP Layers: 1+32]");
+}

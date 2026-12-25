@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Define.h"
+#include "RoleplayLayer.h"
 
 class WorldObject;
 
@@ -12,10 +13,11 @@ namespace RoleplayVisibilityContext
     // Map-aware logical context for a world object. Persistent creature/GO use
     // rp_phase_spawn; players use active character context; owner-derived
     // transient objects (pets, summons, traps, corpses) inherit the owner.
-    // Objects without a mapping resolve to common (0).
+    // Objects without a phase mapping resolve to common (0), which has its own layers.
+    TC_GAME_API RoleplayLayer::Context ResolveContext(WorldObject const& object);
     TC_GAME_API uint64 Resolve(WorldObject const& object);
 
-    // Exclusive v1: same logical id only (0/0, A/A).
+    // Same effective RP phase (including 0/0) and at least one shared layer.
     TC_GAME_API bool CanShare(WorldObject const& left, WorldObject const& right);
 
     // Composite gate: native PhaseShift::CanSee AND logical exclusive match.
