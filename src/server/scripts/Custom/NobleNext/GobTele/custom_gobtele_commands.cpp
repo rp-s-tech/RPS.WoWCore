@@ -89,6 +89,10 @@ namespace RoleplayCore::NobleNext
                     return true;
                 case GameObjectSettingsPolicy::ActionResult::BadPlace:
                     return fail("Для этой карты нельзя создать общий телепорт.");
+                case GameObjectSettingsPolicy::ActionResult::Busy:
+                    return fail("Объект открыт в редакторе участка.");
+                case GameObjectSettingsPolicy::ActionResult::PropertyEntrance:
+                    return fail("Объект служит входом в дом. Сначала отвяжите его от всех помещений.");
                 case GameObjectSettingsPolicy::ActionResult::HasNote:
                     return fail("На объекте записка автора, телепорт её не заменяет. Автор может убрать записку в режиме настройки мира.");
                 default:

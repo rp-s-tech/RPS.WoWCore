@@ -24,18 +24,26 @@
 #include "ObjectGuid.h"
 #include "Position.h"
 #include "QuaternionData.h"
+#include "RoleplayNativeDecorStock.h"
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <map>
+#include <optional>
+#include <set>
 #include <unordered_set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+enum CharacterDatabaseStatements : uint32;
 class Map;
 class Player;
+namespace RpsCollection::NativeDyes { struct StorageAccess; }
 struct ExteriorComponentEntry;
+namespace RpsProperty { struct Guest; }
+namespace RpsCollection::HomeScene { struct Access; }
 
 // Placed decor is sent to the client relative to its room (FMirroredPositionData_C): subtract the room origin and yaw.
 inline Position HousingWorldToRoomLocal(Position const& roomWorldPos, Position const& worldPos)
@@ -126,8 +134,21 @@ public:
     // ownerGuid: the character that bought the house and keys its rows (retail CosmeticOwner); defaults to the player.
     explicit Housing(Player* owner, ObjectGuid ownerGuid = ObjectGuid::Empty);
 
+    // Property interiors share the editor, but never claim a neighborhood plot.
+    static constexpr uint32 CUSTOM_INTERIOR_MAP_ID = 5001;
+    bool BindProperty(uint64 propertyId, uint32 profileId, uint32 mapId);
+    uint64 GetPropertyId() const { return _propertyId; }
+    uint32 GetPropertyProfileId() const { return _propertyProfileId; }
+    uint32 GetPropertyMapId() const { return _propertyMapId; }
+    uint32 GetPropertySnapshotAccount() const { return _propertySnapshotAccount; }
+    bool IsCustomPropertyInterior() const { return _propertyMapId == CUSTOM_INTERIOR_MAP_ID; }
+    bool SetPropertyInterior(Position const& entry, Position const& minBounds, Position const& maxBounds);
+    bool IsInsidePropertyInterior(Position const& pos) const;
+    void ClearPropertyStorage();
+
     // Must run once at startup, before any Housing objects are loaded, to prevent cross-player ID collisions.
     static void InitializeDbIdGenerators();
+    static uint64 ReservePropertyIds(bool decor);
 
     bool LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
         PreparedQueryResult rooms, PreparedQueryResult fixtures, PreparedQueryResult catalog);
@@ -135,13 +156,17 @@ public:
     static void DeleteFromDB(ObjectGuid::LowType ownerGuid, CharacterDatabaseTransaction trans);
 
     HousingResult Create(ObjectGuid neighborhoodGuid, uint8 plotIndex);
-    void Delete();
+    void Delete(bool alreadyDeleted = false);
+    static void UpdatePayments();
+    static bool PaymentPending(ObjectGuid owner);
+    static void CommitPayment(CharacterDatabaseTransaction const& trans, ObjectGuid owner, ObjectGuid payer,
+        ObjectGuid neighborhood, uint8 oldPlot, uint8 newPlot, std::function<void(Player*, bool)> done);
 
     Player* GetOwner() const { return _owner; }
     // Character that bought the house (row key, retail CosmeticOwner).
     ObjectGuid GetOwnerGuid() const { return _ownerGuid; }
     // House settings owner change: the house, its rows and its plot move to another character of the account.
-    HousingResult ChangeOwner(ObjectGuid newOwnerGuid);
+    HousingResult ChangeOwner(ObjectGuid newOwnerGuid, std::function<void(Player&, Housing&, HousingResult)> done);
     ObjectGuid GetHouseGuid() const { return _houseGuid; }
     ObjectGuid GetNeighborhoodGuid() const { return _neighborhoodGuid; }
     // NEIGHBORHOOD_FACTION_* of the neighborhood the house stands in; the owner's team only when unknown.
@@ -317,6 +342,25 @@ public:
     HousingResult DestroyAllCopies(uint32 decorEntryId);
     // Resolves an unplaced catalog copy to its synthetic storage GUID (the band PopulateOwnStorageEntries emits); grants no new copies.
     ObjectGuid MintStorageDecorInstance(uint32 decorEntryId, HousingResult& result);
+    ObjectGuid MintStorageDecorVariant(uint32 entry, HousingResult& result, std::array<uint32, MAX_HOUSING_DYE_SLOTS> const& dyes);
+    bool NativeStockReady() const;
+    bool TracksNativeDyes() const;
+    bool NativeMutationBlocked() const;
+    // Nested operations (a room reset, a blueprint or a starter set) share a
+    // single native stock transaction until the outermost scope exits.
+    class NativeBatch
+    {
+    public:
+        explicit NativeBatch(Housing& house);
+        ~NativeBatch();
+        NativeBatch(NativeBatch const&) = delete;
+        NativeBatch& operator=(NativeBatch const&) = delete;
+    private:
+        Housing* _house = nullptr;
+    };
+    uint64 GetNativeDecorDbId(ObjectGuid guid) const { return GetDecorDbId(guid); }
+    uint64 GetNativeStorageKey() const { return GetStorageKey(); }
+    void PublishNativeDyes(ObjectGuid guid, std::array<uint32, MAX_HOUSING_DYE_SLOTS> const& dyes);
     std::vector<CatalogEntry const*> GetCatalogEntries() const;
 
     // House level and favor
@@ -378,7 +422,13 @@ public:
     // Back to the plot's DB2 house position (e.g. after moving to another plot).
     void ResetHousePosition();
     // Carry every yard piece over when the house moves to another plot, keeping its place relative to the plot room.
-    void RelocateExteriorDecor(Position const& fromFrame, Position const& toFrame);
+    struct PlotMove
+    {
+        uint8 Target = INVALID_PLOT_INDEX;
+        std::optional<Position> HousePosition;
+        Position FromFrame, ToFrame;
+    };
+    void RelocateToPlot(PlotMove const& move, CharacterDatabaseTransaction const& trans = {});
 
     // Direct access to placed decor map (for GO spawning)
     std::unordered_map<ObjectGuid, PlacedDecor> const& GetPlacedDecorMap() const { return _placedDecor; }
@@ -426,6 +476,44 @@ private:
     HousingResult CheckLightOverlap(uint32 decorEntryId, float x, float y, float z,
         bool isExterior, ObjectGuid excludeGuid = ObjectGuid::Empty) const;
 
+    // Catalog IDs reserve one band per owner/property, one sub-band per decor entry.
+    static constexpr uint64 STORAGE_GUID_OWNER_SCALE = 100000000000ULL;
+    static constexpr uint64 STORAGE_GUID_ENTRY_SCALE = 100000;
+    static constexpr uint64 PROPERTY_STORAGE_BASE = uint64(1) << 63;
+    bool CanInitializeProperty() const;
+    bool HasValidPropertyRooms() const;
+    void SeedPropertyCatalog();
+    bool SeedPropertyDoors(bool hasStoredDoor);
+    bool OwnsPropertyDecorGuid(ObjectGuid guid, uint32 entryId) const;
+    bool CanAttachPropertyDecor(ObjectGuid guid, ObjectGuid parentGuid, ObjectGuid roomGuid) const;
+    bool IsPropertyStackInBounds(ObjectGuid guid, Position const& oldPos, Position const& newPos, QuaternionData const& rotation) const;
+
+    CharacterDatabasePreparedStatement* PrepareHousingStatement(CharacterDatabaseStatements index) const;
+    uint64 GetStorageKey() const { return _propertyId ? _propertyId : _ownerGuid.GetCounter(); }
+    uint64 GetCatalogGuidBase() const;
+    uint64 GetDecorDbId(ObjectGuid guid) const;
+    ObjectGuid NativeGuid(uint32 entry, uint32 slot) const;
+    std::optional<uint32> NativeSlot(ObjectGuid guid, uint32 entry, bool placed = false) const;
+    std::set<uint32> NativePlacedSlots(uint32 entry) const;
+    bool ValidateNativeStock() const;
+    RpsCollection::NativeDyes::Copy NativeCopy(CatalogEntry const& entry, uint32 slot) const;
+    HousingResult TakeNativeCopy(ObjectGuid guid, CatalogEntry const& entry, RpsCollection::NativeDyes::Copy& copy);
+    bool StageNativeReturns(std::vector<ObjectGuid> const& removed);
+    void PublishNativeStock(CatalogEntry const& entry);
+    void PersistNativePlacement(PlacedDecor const& decor, bool updateAccount);
+    void BindDecorInsert(CharacterDatabasePreparedStatement* stmt, ObjectGuid decorGuid, PlacedDecor const& decor) const;
+
+    friend struct RpsProperty::Guest;
+    friend struct RpsCollection::HomeScene::Access;
+    friend struct RpsCollection::NativeDyes::StorageAccess;
+    uint32 _propertySnapshotAccount = 0;
+    uint64 _propertyId = 0;
+    uint32 _propertyProfileId = 0;
+    uint32 _propertyMapId = 0;
+    Position _propertyEntry;
+    Position _propertyMin;
+    Position _propertyMax;
+    bool _propertyBoundsSet = false;
     Player* _owner;
     ObjectGuid _ownerGuid;
     ObjectGuid _houseGuid;
@@ -466,6 +554,12 @@ private:
     std::unordered_map<ObjectGuid, Room> _rooms;
     std::unordered_map<uint32 /*fixturePointId*/, Fixture> _fixtures;
     std::unordered_map<uint32 /*decorEntryId*/, CatalogEntry> _catalog;
+    RpsCollection::NativeDyes::Stock _nativeStock;
+    CharacterDatabaseTransaction _nativeBatch;
+    std::set<uint32> _nativeEntries;
+    bool _nativeStockLoaded = true;
+    bool _nativeDyeHistory = false;
+    bool _nativeDraft = false;
 
     // Global DB ID generators (atomic, shared across all Housing instances)
     static std::atomic<uint64> s_nextDecorDbId;

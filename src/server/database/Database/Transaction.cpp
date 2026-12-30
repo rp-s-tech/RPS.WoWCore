@@ -77,13 +77,19 @@ bool TransactionTask::Execute(MySQLConnection* conn, std::shared_ptr<Transaction
 
         for (uint32 loopDuration = 0, startMSTime = getMSTime(); loopDuration <= DEADLOCK_MAX_RETRY_TIME_MS; loopDuration = GetMSTimeDiffToNow(startMSTime))
         {
-            if (!TryExecute(conn, trans))
+            errorCode = TryExecute(conn, trans);
+            if (!errorCode)
                 return true;
+            if (errorCode != ER_LOCK_DEADLOCK)
+                break;
 
             TC_LOG_WARN("sql.sql", "Deadlocked SQL Transaction, retrying. Loop timer: {} ms, Thread Id: {}", loopDuration, threadId);
         }
 
-        TC_LOG_ERROR("sql.sql", "Fatal deadlocked SQL Transaction, it will not be retried anymore. Thread Id: {}", threadId);
+        if (errorCode == ER_LOCK_DEADLOCK)
+            TC_LOG_ERROR("sql.sql", "Fatal deadlocked SQL Transaction, it will not be retried anymore. Thread Id: {}", threadId);
+        else
+            TC_LOG_ERROR("sql.sql", "SQL transaction retry failed with error {}. Thread Id: {}", errorCode, threadId);
     }
 
     // Clean up now.

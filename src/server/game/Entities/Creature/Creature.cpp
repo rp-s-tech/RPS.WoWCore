@@ -48,6 +48,7 @@
 #include "PoolMgr.h"
 #include "RolePlay.h"
 #include "RoleplayPhaseMgr.h"
+#include "RoleplayPropertyMarket.h"
 #include "QueryPackets.h"
 #include "ScriptedGossip.h"
 #include "Spell.h"
@@ -1661,6 +1662,10 @@ void Creature::SaveToDB()
 
 void Creature::SaveToDB(uint32 mapid, std::vector<Difficulty> const& spawnDifficulties)
 {
+    // A world spawn would appear in every copy of this interior.
+    if (MapManager::GetMapPropertyId(FindMap()))
+        return;
+
     // update in loaded data
     if (!m_spawnId)
         m_spawnId = sObjectMgr->GenerateCreatureSpawnId();
@@ -2245,6 +2250,9 @@ bool Creature::hasInvolvedQuest(uint32 quest_id) const
     CreatureData const* data = sObjectMgr->GetCreatureData(spawnId);
     if (!data)
         return false;
+
+    if (RpsProperty::Market::IsEntrance(2, spawnId))
+        RpsProperty::Market::OnDeleted(2, spawnId);
 
     CharacterDatabaseTransaction charTrans = CharacterDatabase.BeginTransaction();
 

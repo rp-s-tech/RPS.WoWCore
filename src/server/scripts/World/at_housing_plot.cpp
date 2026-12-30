@@ -70,7 +70,7 @@ struct at_housing_plot : AreaTriggerAI
             // Prefer the owner's live settings; fall back to the flags mirrored onto PlotInfo when they are offline.
             uint32 settingsFlags = plotInfo ? plotInfo->HouseSettingsFlags : HOUSE_SETTING_DEFAULT;
             if (Player* owner = ObjectAccessor::FindPlayer(ownerGuid))
-                if (Housing const* ownerHousing = owner->GetHousing())
+                if (Housing const* ownerHousing = owner->GetActivePropertyId() ? owner->GetHousingByHouseGuid(houseGuid) : owner->GetHousing())
                     settingsFlags = ownerHousing->GetSettingsFlags();
 
             if (!sHousingMgr.CanVisitorAccessPlot(player, ownerGuid, settingsFlags, false))
@@ -132,7 +132,7 @@ struct at_housing_plot : AreaTriggerAI
                             return;
                         uint32 flags = evictedPlot->HouseSettingsFlags;
                         if (Player* owner = ObjectAccessor::FindPlayer(evictedPlot->OwnerGuid))
-                            if (Housing const* ownerHousing = owner->GetHousing())
+                            if (Housing const* ownerHousing = owner->GetActivePropertyId() ? owner->GetHousingByHouseGuid(evictedPlot->HouseGuid) : owner->GetHousing())
                                 flags = ownerHousing->GetSettingsFlags();
                         if (sHousingMgr.CanVisitorAccessPlot(visitor, evictedPlot->OwnerGuid, flags, false))
                             return;

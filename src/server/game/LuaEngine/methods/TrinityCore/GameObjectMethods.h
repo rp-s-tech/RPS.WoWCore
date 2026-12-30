@@ -7,6 +7,10 @@
 #ifndef GAMEOBJECTMETHODS_H
 #define GAMEOBJECTMETHODS_H
 
+#include "GameObjectCollectionMgr.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionProjection.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayCommandPhaseGuard.h"
 
 /***
@@ -14,6 +18,12 @@
  */
 namespace LuaGameObject
 {
+    static bool IsEditBlocked(GameObject const* go)
+    {
+        return RpsCollection::Projection::IsManaged(*go) || RpsCollection::GoLock::Busy(go->GetSpawnId())
+            || RpsCollection::Spawn::Bound(go->GetSpawnId());
+    }
+
     /**
      * Returns 'true' if the [GameObject] can give the specified [Quest]
      *
@@ -153,6 +163,9 @@ namespace LuaGameObject
      */
     int SetGoState(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         uint32 state = E->CHECKVAL<uint32>(2, 0);
 
         if (state == 0)
@@ -180,6 +193,9 @@ namespace LuaGameObject
      */
     int SetLootState(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         uint32 state = E->CHECKVAL<uint32>(2, 0);
 
         if (state == 0)
@@ -200,7 +216,8 @@ namespace LuaGameObject
      */
     int SaveToDB(Eluna* /*E*/, GameObject* go)
     {
-        go->SaveToDB();
+        if (!IsEditBlocked(go))
+            go->SaveToDB();
         return 0;
     }
 
@@ -214,6 +231,9 @@ namespace LuaGameObject
  */
     int ChangePosition(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         float x = E->CHECKVAL<float>(2);
         float y = E->CHECKVAL<float>(3);
         float z = E->CHECKVAL<float>(4);
@@ -240,6 +260,9 @@ namespace LuaGameObject
      */
     int Turn(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         float oz = E->CHECKVAL<float>(2);
         float oy = E->CHECKVAL<float>(3, 0.0f);
         float ox = E->CHECKVAL<float>(4, 0.0f);
@@ -286,7 +309,14 @@ namespace LuaGameObject
      */
     int RemoveFromWorld(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         bool deldb = E->CHECKVAL<bool>(2, false);
+
+        // RPS: both modes detach the owner and remove the live object.
+        if (sGameObjectCollectionMgr.IsProtectedSpawn(go->GetSpawnId()))
+            return 0;
 
         // cs_gobject.cpp copy paste
         ObjectGuid ownerGuid = go->GetOwnerGUID();
@@ -316,6 +346,9 @@ namespace LuaGameObject
      */
     int UseDoorOrButton(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         uint32 delay = E->CHECKVAL<uint32>(2, 0);
 
         go->UseDoorOrButton(delay);
@@ -329,6 +362,9 @@ namespace LuaGameObject
      */
     int Despawn(Eluna* /*E*/, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         go->SetLootState(GO_JUST_DEACTIVATED);
         return 0;
     }
@@ -338,6 +374,9 @@ namespace LuaGameObject
      */
     int Respawn(Eluna* /*E*/, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         go->Respawn();
         return 0;
     }
@@ -351,6 +390,9 @@ namespace LuaGameObject
      */
     int SetRespawnTime(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         int32 respawn = E->CHECKVAL<int32>(2);
 
         go->SetRespawnTime(respawn);
@@ -366,6 +408,9 @@ namespace LuaGameObject
      */
     int SetSpawnedByDefault(Eluna* E, GameObject* go)
     {
+        if (IsEditBlocked(go))
+            return 0;
+
         bool spawn = E->CHECKVAL<bool>(2, true);
 
         go->SetSpawnedByDefault(spawn);

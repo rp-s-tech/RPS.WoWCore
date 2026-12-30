@@ -756,13 +756,17 @@ public:
             return false;
         }
 
-        handler->SendSysMessage(LANG_CHARACTER_DELETED_DELETE);
-        HandleCharacterDeletedListHelper(foundList, handler);
-
         // Call the appropriate function to delete them (current account for deleted characters is 0)
         for (DeletedInfoList::const_iterator itr = foundList.begin(); itr != foundList.end(); ++itr)
-            Player::DeleteFromDB(itr->guid, 0, false, true);
+            if (!Player::DeleteFromDB(itr->guid, 0, false, true))
+            {
+                handler->PSendSysMessage("Purge stopped at {}. Check housing ownership and pending writes in the server log.", itr->guid.ToString());
+                handler->SetSentErrorMessage(true);
+                return false;
+            }
 
+        handler->SendSysMessage(LANG_CHARACTER_DELETED_DELETE);
+        HandleCharacterDeletedListHelper(foundList, handler);
         return true;
     }
 
@@ -805,7 +809,12 @@ public:
         std::string accountName;
         AccountMgr::GetName(accountId, accountName);
 
-        Player::DeleteFromDB(player, accountId, true, true);
+        if (!Player::DeleteFromDB(player, accountId, true, true))
+        {
+            handler->SendSysMessage("Deletion refused. Check housing ownership and pending writes. Release the property or delete the owner from character selection.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
         handler->PSendSysMessage(LANG_CHARACTER_DELETED, player.GetName().c_str(), player.GetGUID().ToString().c_str(), accountName.c_str(), accountId);
 
         return true;

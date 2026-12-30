@@ -16,8 +16,10 @@
  */
 
 #include "CharacterDatabase.h"
+#include "NativeDecorCatalog.h"
 #include "MySQLPreparedStatement.h"
 #include "Config.h"
+#include "Errors.h"
 
 #define CharacterSelectEquipmentSlot(table_alias, slot_name) \
     table_alias slot_name "EquippedItemID," table_alias slot_name "VisibleItemID," \
@@ -119,6 +121,49 @@ std::string GetAccountBankItemsQuery(std::string const& authSchema, uint32 battl
         "LEFT JOIN item_instance_modifiers im ON ii.guid = im.itemGuid "
         "WHERE abi.battlenetAccountId = " + std::to_string(battlenetAccountId) + " ORDER BY abi.bag ASC, abi.slot ASC";
     return query;
+}
+
+// Only scene operations can be redirected. Account unlocks and owner transfers are separate.
+CharacterDatabaseStatements GetPropertyStatement(CharacterDatabaseStatements index)
+{
+    switch (index)
+    {
+        case CHAR_SEL_CHARACTER_HOUSING: return CHAR_SEL_PROPERTY;
+        case CHAR_INS_CHARACTER_HOUSING: return CHAR_INS_PROPERTY;
+        case CHAR_DEL_CHARACTER_HOUSING: return CHAR_DEL_PROPERTY;
+        case CHAR_SEL_CHARACTER_HOUSING_DECOR: return CHAR_SEL_PROPERTY_DECOR;
+        case CHAR_INS_CHARACTER_HOUSING_DECOR: return CHAR_INS_PROPERTY_DECOR;
+        case CHAR_DEL_CHARACTER_HOUSING_DECOR: return CHAR_DEL_PROPERTY_DECOR;
+        case CHAR_SEL_CHARACTER_HOUSING_ROOMS: return CHAR_SEL_PROPERTY_ROOMS;
+        case CHAR_INS_CHARACTER_HOUSING_ROOMS: return CHAR_INS_PROPERTY_ROOMS;
+        case CHAR_DEL_CHARACTER_HOUSING_ROOMS: return CHAR_DEL_PROPERTY_ROOMS;
+        case CHAR_SEL_CHARACTER_HOUSING_FIXTURES: return CHAR_SEL_PROPERTY_FIXTURES;
+        case CHAR_INS_CHARACTER_HOUSING_FIXTURES: return CHAR_INS_PROPERTY_FIXTURES;
+        case CHAR_DEL_CHARACTER_HOUSING_FIXTURES: return CHAR_DEL_PROPERTY_FIXTURES;
+        case CHAR_SEL_CHARACTER_HOUSING_CATALOG: return CHAR_SEL_PROPERTY_CATALOG;
+        case CHAR_INS_CHARACTER_HOUSING_CATALOG: return CHAR_INS_PROPERTY_CATALOG;
+        case CHAR_DEL_CHARACTER_HOUSING_CATALOG: return CHAR_DEL_PROPERTY_CATALOG;
+        case CHAR_UPD_CHARACTER_HOUSING_SETTINGS: return CHAR_UPD_PROPERTY_SETTINGS;
+        case CHAR_UPD_CHARACTER_HOUSING_EXTERIOR_LOCKED: return CHAR_UPD_PROPERTY_EXTERIOR_LOCKED;
+        case CHAR_UPD_CHARACTER_HOUSING_HOUSE_SIZE: return CHAR_UPD_PROPERTY_HOUSE_SIZE;
+        case CHAR_UPD_CHARACTER_HOUSING_HOUSE_TYPE: return CHAR_UPD_PROPERTY_HOUSE_TYPE;
+        case CHAR_UPD_CHARACTER_HOUSING_POSITION: return CHAR_UPD_PROPERTY_POSITION;
+        case CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION: return CHAR_UPD_PROPERTY_DECOR_POSITION;
+        case CHAR_UPD_CHARACTER_HOUSING_DECOR_DYES: return CHAR_UPD_PROPERTY_DECOR_DYES;
+        case CHAR_UPD_CHARACTER_HOUSING_DECOR_LOCKED: return CHAR_UPD_PROPERTY_DECOR_LOCKED;
+        case CHAR_UPD_CHARACTER_HOUSING_DECOR_PET: return CHAR_UPD_PROPERTY_DECOR_PET;
+        case CHAR_UPD_CHARACTER_HOUSING_DECOR_PARENT: return CHAR_UPD_PROPERTY_DECOR_PARENT;
+        case CHAR_UPD_CHARACTER_HOUSING_ROOM: return CHAR_UPD_PROPERTY_ROOM;
+        case CHAR_UPD_CHARACTER_HOUSING_FIXTURE: return CHAR_UPD_PROPERTY_FIXTURE;
+        case CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE: return CHAR_DEL_PROPERTY_FIXTURE_SINGLE;
+        case CHAR_REP_CHARACTER_HOUSING_CATALOG: return CHAR_REP_PROPERTY_CATALOG;
+        case CHAR_UPD_CHARACTER_HOUSING_CATALOG_COUNT: return CHAR_UPD_PROPERTY_CATALOG_COUNT;
+        case CHAR_DEL_CHARACTER_HOUSING_DECOR_SINGLE: return CHAR_DEL_PROPERTY_DECOR_SINGLE;
+        case CHAR_UPD_CHARACTER_HOUSING_NAME_DESC: return CHAR_UPD_PROPERTY_NAME_DESC;
+        case CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR: return CHAR_UPD_PROPERTY_LEVEL_FAVOR;
+        default:
+            ABORT_MSG("No property equivalent for housing statement %u", uint32(index));
+    }
 }
 
 void CharacterDatabaseConnection::DoPrepareStatements()
@@ -992,7 +1037,12 @@ void CharacterDatabaseConnection::DoPrepareStatements()
     PrepareStatement(CHAR_SEL_CHARACTER_HOUSING_FIXTURES, "SELECT fixturePointId, fixtureOptionId FROM character_housing_fixtures WHERE ownerGuid = ?", CONNECTION_BOTH);
     PrepareStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES, "INSERT INTO character_housing_fixtures (ownerGuid, fixturePointId, fixtureOptionId) VALUES (?, ?, ?)", CONNECTION_ASYNC);
     PrepareStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURES, "DELETE FROM character_housing_fixtures WHERE ownerGuid = ?", CONNECTION_ASYNC);
-    PrepareStatement(CHAR_SEL_CHARACTER_HOUSING_CATALOG, "SELECT houseDecorId, quantity, sourceType, sourceValue FROM character_housing_catalog WHERE ownerGuid = ?", CONNECTION_BOTH);
+    NativeDecorCatalog::Prepare(*this, m_reconnecting);
+    bool const nativeStock = NativeDecorCatalog::Current() == NativeDecorCatalog::Schema::Installed;
+    if (nativeStock)
+        PrepareStatement(CHAR_SEL_CHARACTER_HOUSING_CATALOG, NativeDecorCatalog::Character(), CONNECTION_BOTH);
+    else
+        PrepareStatement(CHAR_SEL_CHARACTER_HOUSING_CATALOG, "SELECT houseDecorId, quantity, sourceType, sourceValue FROM character_housing_catalog WHERE ownerGuid = ?", CONNECTION_BOTH);
     PrepareStatement(CHAR_INS_CHARACTER_HOUSING_CATALOG, "INSERT INTO character_housing_catalog (ownerGuid, houseDecorId, quantity, sourceType, sourceValue) VALUES (?, ?, ?, ?, ?)", CONNECTION_ASYNC);
     PrepareStatement(CHAR_DEL_CHARACTER_HOUSING_CATALOG, "DELETE FROM character_housing_catalog WHERE ownerGuid = ?", CONNECTION_ASYNC);
     PrepareStatement(CHAR_UPD_CHARACTER_HOUSING_SETTINGS, "UPDATE character_housing SET settingsFlags = ? WHERE guid = ?", CONNECTION_ASYNC);
@@ -1031,6 +1081,64 @@ void CharacterDatabaseConnection::DoPrepareStatements()
     PrepareStatement(CHAR_DEL_CHARACTER_HOUSING_DECOR_SINGLE, "DELETE FROM character_housing_decor WHERE ownerGuid = ? AND id = ?", CONNECTION_ASYNC);
     PrepareStatement(CHAR_UPD_CHARACTER_HOUSING_NAME_DESC, "UPDATE character_housing SET houseName = ?, houseDescription = ? WHERE guid = ?", CONNECTION_ASYNC);
     PrepareStatement(CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR, "UPDATE character_housing SET houseLevel = ?, favor = ? WHERE guid = ?", CONNECTION_ASYNC);
+
+    static bool const properties = sConfigMgr->GetBoolDefault("Roleplay.Properties.Enable", false, true);
+    if (properties)
+    {
+        // A sentinel row distinguishes an empty registry from a failed startup query.
+        PrepareStatement(CHAR_SEL_PROPERTY_REGISTRY, "SELECT propertyId, ownerGuid, bnetAccountId, profileId, mapId FROM rps_property "
+            "UNION ALL SELECT CAST(0 AS UNSIGNED), CAST(0 AS UNSIGNED), CAST(0 AS UNSIGNED), CAST(0 AS UNSIGNED), CAST(0 AS UNSIGNED)", CONNECTION_SYNCH);
+        if (nativeStock)
+            PrepareStatement(CHAR_SEL_PROPERTY_COUNTS, NativeDecorCatalog::Counts(), CONNECTION_ASYNC);
+        else
+            PrepareStatement(CHAR_SEL_PROPERTY_COUNTS, "SELECT (SELECT COUNT(*) FROM rps_property_decor WHERE propertyId = ?), "
+                "(SELECT COUNT(*) FROM rps_property_rooms WHERE propertyId = ?), "
+                "(SELECT COUNT(*) FROM rps_property_fixtures WHERE propertyId = ?), "
+                "(SELECT COUNT(*) FROM rps_property_catalog WHERE propertyId = ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_INS_PROPERTY_REGISTRY, "INSERT INTO rps_property (propertyId, ownerGuid, bnetAccountId, profileId, mapId) VALUES (?, ?, ?, ?, ?)", CONNECTION_ASYNC);
+
+        PrepareStatement(CHAR_SEL_PROPERTY, "SELECT houseId, neighborhoodGuid, plotIndex, houseLevel, favor, settingsFlags, exteriorLocked, houseSize, houseType, createTime, posX, posY, posZ, facing, houseName, houseDescription FROM rps_property_scene WHERE propertyId = ?", CONNECTION_BOTH);
+        PrepareStatement(CHAR_INS_PROPERTY, "INSERT INTO rps_property_scene (propertyId, houseId, neighborhoodGuid, plotIndex, houseLevel, favor, settingsFlags, exteriorLocked, houseSize, houseType, createTime, posX, posY, posZ, facing, houseName, houseDescription) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY, "DELETE FROM rps_property_scene WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_SEL_PROPERTY_DECOR, "SELECT id, houseDecorId, posX, posY, posZ, rotX, rotY, rotZ, rotW, scale, dyeSlot0, dyeSlot1, dyeSlot2, roomGuid, locked, placementTime, sourceType, sourceValue, petGuid, petFlag, parentDecorGuid FROM rps_property_decor WHERE propertyId = ?", CONNECTION_BOTH);
+        PrepareStatement(CHAR_INS_PROPERTY_DECOR, "INSERT INTO rps_property_decor (propertyId, id, houseDecorId, posX, posY, posZ, rotX, rotY, rotZ, rotW, scale, dyeSlot0, dyeSlot1, dyeSlot2, roomGuid, locked, placementTime, sourceType, sourceValue, petGuid, petFlag, parentDecorGuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY_DECOR, "DELETE FROM rps_property_decor WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_SEL_PROPERTY_ROOMS, "SELECT id, houseRoomId, slotIndex, gridX, gridY, floorIndex, orientation, mirrored, themeId, wallTextureId, floorTextureId, ceilingTextureId, colorOverride, doorTypeId, doorSlot, ceilingTypeId, ceilingSlot, wallThemeId, floorThemeId, ceilingThemeId, doorTypes, componentStyles FROM rps_property_rooms WHERE propertyId = ?", CONNECTION_BOTH);
+        PrepareStatement(CHAR_INS_PROPERTY_ROOMS, "INSERT INTO rps_property_rooms (propertyId, id, houseRoomId, slotIndex, gridX, gridY, floorIndex, orientation, mirrored, themeId, wallTextureId, floorTextureId, ceilingTextureId, colorOverride, doorTypeId, doorSlot, ceilingTypeId, ceilingSlot, wallThemeId, floorThemeId, ceilingThemeId, doorTypes, componentStyles) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY_ROOMS, "DELETE FROM rps_property_rooms WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_SEL_PROPERTY_FIXTURES, "SELECT fixturePointId, fixtureOptionId FROM rps_property_fixtures WHERE propertyId = ?", CONNECTION_BOTH);
+        PrepareStatement(CHAR_INS_PROPERTY_FIXTURES, "INSERT INTO rps_property_fixtures (propertyId, fixturePointId, fixtureOptionId) VALUES (?, ?, ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY_FIXTURES, "DELETE FROM rps_property_fixtures WHERE propertyId = ?", CONNECTION_ASYNC);
+        if (nativeStock)
+            PrepareStatement(CHAR_SEL_PROPERTY_CATALOG, NativeDecorCatalog::Property(), CONNECTION_BOTH);
+        else
+            PrepareStatement(CHAR_SEL_PROPERTY_CATALOG, "SELECT houseDecorId, quantity, sourceType, sourceValue FROM rps_property_catalog WHERE propertyId = ?", CONNECTION_BOTH);
+        PrepareStatement(CHAR_INS_PROPERTY_CATALOG, "INSERT INTO rps_property_catalog (propertyId, houseDecorId, quantity, sourceType, sourceValue) VALUES (?, ?, ?, ?, ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY_CATALOG, "DELETE FROM rps_property_catalog WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_SETTINGS, "UPDATE rps_property_scene SET settingsFlags = ? WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_EXTERIOR_LOCKED, "UPDATE rps_property_scene SET exteriorLocked = ? WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_HOUSE_SIZE, "UPDATE rps_property_scene SET houseSize = ? WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_HOUSE_TYPE, "UPDATE rps_property_scene SET houseType = ? WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_POSITION, "UPDATE rps_property_scene SET posX = ?, posY = ?, posZ = ?, facing = ? WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_DECOR_POSITION, "UPDATE rps_property_decor SET posX = ?, posY = ?, posZ = ?, rotX = ?, rotY = ?, rotZ = ?, rotW = ?, scale = ? WHERE propertyId = ? AND id = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_DECOR_DYES, "UPDATE rps_property_decor SET dyeSlot0 = ?, dyeSlot1 = ?, dyeSlot2 = ? WHERE propertyId = ? AND id = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_DECOR_LOCKED, "UPDATE rps_property_decor SET locked = ? WHERE propertyId = ? AND id = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_DECOR_PET, "UPDATE rps_property_decor SET petGuid = ?, petFlag = ? WHERE propertyId = ? AND id = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_DECOR_PARENT, "UPDATE rps_property_decor SET parentDecorGuid = ? WHERE propertyId = ? AND id = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_ROOM, "UPDATE rps_property_rooms SET slotIndex = ?, gridX = ?, gridY = ?, floorIndex = ?, orientation = ?, mirrored = ?, themeId = ?, wallTextureId = ?, floorTextureId = ?, ceilingTextureId = ?, colorOverride = ?, doorTypeId = ?, doorSlot = ?, ceilingTypeId = ?, ceilingSlot = ?, wallThemeId = ?, floorThemeId = ?, ceilingThemeId = ?, doorTypes = ?, componentStyles = ? WHERE propertyId = ? AND id = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_FIXTURE, "UPDATE rps_property_fixtures SET fixtureOptionId = ? WHERE propertyId = ? AND fixturePointId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY_FIXTURE_SINGLE, "DELETE FROM rps_property_fixtures WHERE propertyId = ? AND fixturePointId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_REP_PROPERTY_CATALOG, "REPLACE INTO rps_property_catalog (propertyId, houseDecorId, quantity, sourceType, sourceValue) VALUES (?, ?, ?, ?, ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_CATALOG_COUNT, "UPDATE rps_property_catalog SET quantity = ? WHERE propertyId = ? AND houseDecorId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY_DECOR_SINGLE, "DELETE FROM rps_property_decor WHERE propertyId = ? AND id = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_NAME_DESC, "UPDATE rps_property_scene SET houseName = ?, houseDescription = ? WHERE propertyId = ?", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_UPD_PROPERTY_LEVEL_FAVOR, "UPDATE rps_property_scene SET houseLevel = ?, favor = ? WHERE propertyId = ?", CONNECTION_ASYNC);
+
+        // A single NULL row distinguishes an empty table from a failed startup query.
+        PrepareStatement(CHAR_SEL_PROPERTY_WMO, "SELECT w.propertyId, w.entry, w.posX, w.posY, w.posZ, w.orientation FROM (SELECT 1) marker LEFT JOIN rps_property_wmo w ON TRUE", CONNECTION_SYNCH);
+        PrepareStatement(CHAR_INS_PROPERTY_WMO, "INSERT INTO rps_property_wmo (propertyId, entry, posX, posY, posZ, orientation) VALUES (?, ?, ?, ?, ?, ?)", CONNECTION_ASYNC);
+        PrepareStatement(CHAR_DEL_PROPERTY_WMO, "DELETE FROM rps_property_wmo WHERE propertyId = ?", CONNECTION_ASYNC);
+    }
 
     // Neighborhoods
     PrepareStatement(CHAR_SEL_NEIGHBORHOOD, "SELECT guid, name, neighborhoodMapId, ownerGuid, factionRestriction, isPublic, createTime, guildId FROM neighborhoods WHERE guid = ?", CONNECTION_SYNCH);

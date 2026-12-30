@@ -2001,7 +2001,7 @@ namespace WorldPackets::Neighborhood
         ObjectGuid NeighborhoodGuid;        // housing GUID when owned, empty when unclaimed
         uint64 Cost = 0;                    // purchase price (0 if owned or free)
         uint8 PurchaseStatus = 0;           // 73 (0x49) = purchasable, 0 = not; client checks == 73
-        ObjectGuid CornerstoneGuid;         // cornerstone game object GUID
+        ObjectGuid NeighborhoodOwnerGuid;   // Empty for public, guild GUID for guild, player GUID for charter
         bool IsPlotOwned = false;
         bool CanPurchase = false;
         bool HasResidents = false;

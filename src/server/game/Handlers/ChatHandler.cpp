@@ -37,6 +37,7 @@
 #include "Opcodes.h"
 #include "Player.h"
 #include "RoleplayPhaseMgr.h"
+#include "RoleplayWorldDecor.h"
 #include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "Util.h"
@@ -636,6 +637,13 @@ void WorldSession::HandleChatAddonMessage(ChatMsg type, std::string prefix, std:
             }
             if (!receiver)
                 break;
+
+            if (prefix == "NN_WPLOT")
+            {
+                if (receiver == sender)
+                    RpsWorldDecor::HandleEditorMode(*sender, text);
+                break;
+            }
 
             // Registered phase protocols are consumed before normal addon
             // forwarding, while both the original prefix and self-target are

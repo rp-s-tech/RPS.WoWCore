@@ -40,7 +40,9 @@ namespace GameObjectSettingsPolicy
         TitleTooLong,
         TitleInvalid,   // the note title is not UTF-8
         HasNote,        // staff teleport: the spawn carries a note of its author
-        DbError         // the database did not confirm the write
+        PropertyEntrance, // remove the binding before assigning another behaviour
+        DbError,        // the database did not confirm the write
+        Busy            // a plot editor owns the spawn
     };
 
     // How a gameobject answers the mouse of one viewer.
@@ -48,6 +50,7 @@ namespace GameObjectSettingsPolicy
     {
         Core,       // not ours: the flags the core computed stay as they are
         Inert,      // decor: no cursor, the client sends no click
+        Filtered,   // authored spawn excluded by this viewer's settings or permissions
         Usable,     // gear cursor: a click runs the behaviour of the spawn
         Highlighted // gear cursor and highlight: the viewer can configure the spawn right now
     };

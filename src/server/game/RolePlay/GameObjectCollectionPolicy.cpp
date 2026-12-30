@@ -199,6 +199,8 @@ namespace GameObjectCollectionPolicy
                 return "NO_MODEL";
             case Result::DbError:
                 return "DB_ERROR";
+            case Result::Disabled:
+                return "COLLECTION_DISABLED";
         }
 
         return nullptr;

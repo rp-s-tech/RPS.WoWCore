@@ -18,6 +18,7 @@
 #include "SharedDefines.h"
 
 #include "DatabaseEnv.h"
+#include "noble_next_gobblueprint_ledger.h"
 
 #include <memory>
 #include <mutex>
@@ -51,6 +52,7 @@ namespace RoleplayCore::NobleNext
         uint32 SortOrder = 0;
         bool IsRoot = false;
         uint32 Entry = 0;       // 0 + IsRoot => virtual center
+        float Size = -1.f; // negative means the template default
         MemberRelativeTransform Relative;
     };
 
@@ -70,6 +72,8 @@ namespace RoleplayCore::NobleNext
         std::string Description;
         bool IsPublic = false;
         bool Deleted = false;
+        GobGroupTransform::Version TransformVersion = GobGroupTransform::Version::Legacy;
+        uint64 Revision = 0;
         bool CanMutate = false;
         bool CanSetPublic = false;
         std::vector<GobBlueprintPart> Parts;
@@ -113,23 +117,25 @@ namespace RoleplayCore::NobleNext
         bool List(Player* player, GobBlueprintListScope scope, std::string const& filter,
             std::vector<GobBlueprintListItem>& out, std::string& error);
         bool Info(Player* player, std::string const& keyOrName, GobBlueprintRecord& out, std::string& error);
-        bool NewFromActiveGroup(Player* player, std::string const& name, std::string& error);
-        bool UpdateFromActiveGroup(Player* player, std::string const& keyOrName, std::string& error);
-        bool Delete(Player* player, std::string const& keyOrName, std::string& error);
-        bool Rename(Player* player, std::string const& keyOrName, std::string const& newName, std::string& error);
-        bool SetPublic(Player* player, std::string const& keyOrName, bool isPublic, std::string& error);
+        static bool HierarchyEnabled();
+        bool NewFromActiveGroup(Player* player, std::string const& name, std::string& error, bool silent = false);
+        bool UpdateFromActiveGroup(Player* player, std::string const& keyOrName, std::string& error, bool silent = false);
+        bool Delete(Player* player, std::string const& keyOrName, std::string& error, bool silent = false);
+        bool Rename(Player* player, std::string const& keyOrName, std::string const& newName, std::string& error, bool silent = false);
+        bool SetPublic(Player* player, std::string const& keyOrName, bool isPublic, std::string& error, bool silent = false);
 
         bool MemberAddObject(Player* player, std::string const& keyOrName,
-            ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType objectGuid, std::string& error);
+            ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType objectGuid, std::string& error, bool silent = false);
         bool MemberAddGroup(Player* player, std::string const& keyOrName,
-            ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType groupGuid, std::string& error);
-        bool MemberRemoveObject(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error);
-        bool MemberRemoveGroup(Player* player, std::string const& keyOrName, uint32 partId, std::string& error);
-        bool MemberReplace(Player* player, std::string const& keyOrName, uint32 memberId, uint32 newEntry, std::string& error);
-        bool MemberSetRoot(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error);
-        bool MemberSetCenter(Player* player, std::string const& keyOrName, bool fromPlayerPose, std::string& error);
+            ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType groupGuid, std::string& error, bool silent = false);
+        bool MemberRemoveObject(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error, bool silent = false);
+        bool MemberRemoveGroup(Player* player, std::string const& keyOrName, uint32 partId, std::string& error, bool silent = false);
+        bool MemberReplace(Player* player, std::string const& keyOrName, uint32 memberId, uint32 newEntry, std::string& error, bool silent = false);
+        bool MemberSetRoot(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error, bool silent = false);
+        bool MemberSetCenter(Player* player, std::string const& keyOrName, bool fromPlayerPose, std::string& error, bool silent = false);
 
         bool Spawn(Player* player, std::string const& keyOrName, std::string& error);
+        bool HasPendingSpawn() const;
         std::string BuildStatus(Player* player) const;
 
     private:
@@ -144,13 +150,17 @@ namespace RoleplayCore::NobleNext
             RuntimePending,
             Completed,
             Failed,
-            Compensated
+            Compensated,
+            Compensating,
+            Reconcile,
+            SavedWithWarnings
         };
 
         struct StagedSpawn
         {
             ObjectGuid::LowType SpawnId = 0;
             uint32 Entry = 0;
+            float Size = -1.f;
             Position WorldPos;
             QuaternionData WorldRot;
             MemberRelativeTransform RelativeToRoot;
@@ -159,9 +169,12 @@ namespace RoleplayCore::NobleNext
 
         struct SpawnJob
         {
+            uint64 Ticket = 0;
+            uint64 BlueprintRevision = 0;
             uint32 AccountId = 0;
             uint32 BnetAccountId = 0;
             ObjectGuid PlayerGuid;
+            uint32 PlayerLogin = 0;
             uint32 MapId = 0;
             Difficulty Difficulty = DIFFICULTY_NONE;
             uint64 PhaseId = 0;
@@ -173,6 +186,10 @@ namespace RoleplayCore::NobleNext
             ObjectGuid::LowType RootGuid = 0;
             SpawnPhase Phase = SpawnPhase::None;
             Optional<TransactionCallback> WorldCallback;
+            Optional<QueryCallback> WorldCheck;
+            Optional<TransactionCallback> CleanupCallback;
+            bool RuntimeReady = false;
+            std::weak_ptr<uint32> RuntimeTicket;
             uint32 SqlChunks = 0;
             uint32 QueuedAtMs = 0;
             uint32 DbStartMs = 0;
@@ -203,15 +220,15 @@ namespace RoleplayCore::NobleNext
 
         bool CaptureActiveGroup(Player* player, GobGroupRelativeSnapshot& snap, QuaternionData& rootTilt,
             std::string& error) const;
-        bool ReplaceComposition(uint32 blueprintId, std::vector<GobBlueprintMember> const& members,
-            ObjectGuid::LowType sourceRootGuid, std::string& error);
-        bool PersistMembers(RoleplayDatabaseTransaction& trans, uint32 blueprintId, uint32 partId,
-            std::vector<GobBlueprintMember> const& members);
+        bool SubmitTemplateWrite(Player* player, GobBlueprintRecord const& bp, RoleplayDatabaseTransaction trans,
+            std::string verb, bool silent, std::string& error);
+        void PollTemplateWrites();
 
         bool HasBusySpawn(uint32 accountId) const;
         bool StartWorldTransaction(SpawnJob& job);
         void ContinueSpawnAfterWorld(uint32 accountId);
-        void FinishRoleplay(uint32 accountId, uint64 rootGuid, bool success);
+        void FinishRoleplay(uint32 accountId, uint64 rootGuid, bool success, bool verified = false);
+        void CloseSpawnLedger(SpawnJob& job, bool compensated);
         void CompensateWorld(SpawnJob& job);
         void NotifySpawnResult(SpawnJob& job, bool ok);
         void ScheduleRuntimePublish(SpawnJob& job);

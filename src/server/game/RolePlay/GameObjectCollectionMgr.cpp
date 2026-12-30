@@ -1,18 +1,20 @@
 #include "GameObjectCollectionMgr.h"
 #include "Log.h"
+#include "RoleplayCollectionMode.h"
 #include "Timer.h"
 
 #include <algorithm>
 #include <mutex>
 
-GameObjectCollectionMgr::GameObjectCollectionMgr(IGameObjectCollectionStorage& storage) : _storage(storage)
+GameObjectCollectionMgr::GameObjectCollectionMgr(IGameObjectCollectionStorage& storage, bool serverCollection)
+    : _storage(storage), _serverCollection(serverCollection)
 {
 }
 
 GameObjectCollectionMgr& GameObjectCollectionMgr::Instance()
 {
     static GameObjectCollectionDatabaseStorage storage;
-    static GameObjectCollectionMgr instance(storage);
+    static GameObjectCollectionMgr instance(storage, RpsCollection::Enabled());
     return instance;
 }
 
@@ -39,7 +41,8 @@ void GameObjectCollectionMgr::Load(std::function<bool(ObjectGuid::LowType)> cons
     std::size_t returned = 0;
     for (IGameObjectCollectionStorage::SpawnRow const& spawn : _storage.LoadSpawns())
     {
-        if (spawnLoaded(spawn.SpawnId) || _storage.SpawnRowExists(spawn.SpawnId))
+        // The server collection must reconcile even missing spawns before any compensation.
+        if (_serverCollection || spawnLoaded(spawn.SpawnId) || _storage.SpawnRowExists(spawn.SpawnId))
         {
             placed[spawn.SpawnId] = { spawn.BnetAccountId, spawn.Entry };
             Account& account = accounts[spawn.BnetAccountId];
@@ -63,12 +66,20 @@ void GameObjectCollectionMgr::Load(std::function<bool(ObjectGuid::LowType)> cons
     }
 
     std::size_t const placedCount = placed.size();
+    if (_serverCollection && !_storage.VerifySpawnCount(placedCount))
+    {
+        TC_LOG_ERROR("server.loading", "Cannot verify legacy collection marks. Permanent gameobject deletion is blocked.");
+        std::unique_lock lock(_lock);
+        _marksVerified = false;
+        return;
+    }
 
     {
         std::unique_lock lock(_lock);
         _accounts = std::move(accounts);
         _placed = std::move(placed);
         _pickUps.clear();
+        _marksVerified = true;
     }
 
     TC_LOG_INFO("server.loading", ">> Loaded {} gameobject collections with {} stored gameobjects and {} placed gameobjects in {} ms. "
@@ -103,6 +114,9 @@ void GameObjectCollectionMgr::SetMaxPlacedPerAccount(uint32 limit)
 
 GameObjectCollectionMgr::Result GameObjectCollectionMgr::Grant(uint32 bnetAccountId, GameObjectCollection::ItemFacts const& item, uint32 count)
 {
+    if (_serverCollection)
+        return Result::Disabled;
+
     if (!bnetAccountId || !count || count > GameObjectCollectionPolicy::MaxQuantity)
         return Result::BadValue;
 
@@ -131,6 +145,9 @@ GameObjectCollectionMgr::Result GameObjectCollectionMgr::Take(uint32 bnetAccount
     if (taken)
         *taken = 0;
 
+    if (_serverCollection)
+        return Result::Disabled;
+
     if (!count)
         return Result::BadValue;
 
@@ -155,7 +172,7 @@ GameObjectCollectionMgr::Result GameObjectCollectionMgr::Take(uint32 bnetAccount
 
 bool GameObjectCollectionMgr::GrantStarterSet(uint32 bnetAccountId, std::vector<std::pair<uint32, uint32>> const& items)
 {
-    if (!bnetAccountId || items.empty())
+    if (_serverCollection || !bnetAccountId || items.empty())
         return false;
 
     std::unique_lock lock(_lock);
@@ -183,6 +200,9 @@ bool GameObjectCollectionMgr::GrantStarterSet(uint32 bnetAccountId, std::vector<
 
 GameObjectCollectionMgr::Result GameObjectCollectionMgr::SetFavorite(uint32 bnetAccountId, uint32 entry, bool favorite)
 {
+    if (_serverCollection)
+        return Result::Disabled;
+
     std::unique_lock lock(_lock);
     auto account = _accounts.find(bnetAccountId);
     if (account == _accounts.end())
@@ -253,10 +273,27 @@ bool GameObjectCollectionMgr::IsFromCollection(ObjectGuid::LowType spawnId) cons
     return _placed.contains(spawnId);
 }
 
+bool GameObjectCollectionMgr::IsProtectedSpawn(ObjectGuid::LowType spawnId) const
+{
+    if (!_serverCollection || !spawnId)
+        return false;
+
+    std::shared_lock lock(_lock);
+    return !_marksVerified || _placed.contains(spawnId);
+}
+
 GameObjectCollectionMgr::Result GameObjectCollectionMgr::PrepareNew(GameObjectSettings::ActorFacts const& actor,
     GameObjectCollection::ItemFacts const& item, TimePoint now)
 {
     std::unique_lock lock(_lock);
+    if (_serverCollection)
+    {
+        // A stale catalog button can still cast the same spell used by GobMover.
+        // Never reinterpret that click as the player's previous move.
+        CancelReticleLocked(actor.PlayerGuid);
+        return Result::Disabled;
+    }
+
     Result const allowed = GameObjectCollectionPolicy::CheckItem(item, _allowedTypes);
     if (allowed != Result::Ok)
         return allowed;
@@ -272,11 +309,13 @@ GameObjectCollectionMgr::Result GameObjectCollectionMgr::PrepareMove(GameObjectS
     SelectedFacts const& selected, TimePoint now)
 {
     std::unique_lock lock(_lock);
+    if (_serverCollection)
+        CancelReticleLocked(actor.PlayerGuid);
     Result const allowed = CheckSelected(actor, selected);
     if (allowed != Result::Ok)
         return allowed;
 
-    _intents[actor.PlayerGuid] = { { IntentKind::MoveSelected, selected.Spawn.Entry }, now };
+    _intents[actor.PlayerGuid] = { { IntentKind::MoveSelected, selected.Spawn.Entry, selected.Spawn.SpawnId }, now };
     return Result::Ok;
 }
 
@@ -284,7 +323,8 @@ Optional<GameObjectCollectionMgr::Intent> GameObjectCollectionMgr::TakeIntent(Ob
 {
     std::unique_lock lock(_lock);
     auto node = _intents.extract(playerGuid);
-    if (!node || now - node.mapped().Created > GameObjectCollectionPolicy::IntentLifetime)
+    if (!node || now - node.mapped().Created > GameObjectCollectionPolicy::IntentLifetime
+        || (_serverCollection && node.mapped().What.Kind == IntentKind::PlaceNew))
         return {};
 
     return node.mapped().What;
@@ -294,6 +334,9 @@ GameObjectCollectionMgr::Result GameObjectCollectionMgr::CheckPlace(GameObjectSe
     GameObjectCollection::ItemFacts const& item, GameObjectCollection::PlaceFacts const& place,
     GameObjectCollection::Point const& actorPoint, GameObjectCollection::Point const& point, TimePoint now)
 {
+    if (_serverCollection)
+        return Result::Disabled;
+
     std::unique_lock lock(_lock);
     if (!AllowAction(actor.PlayerGuid, now))
         return Result::TooFast;
@@ -323,6 +366,9 @@ GameObjectCollectionMgr::Result GameObjectCollectionMgr::CheckPlace(GameObjectSe
 
 GameObjectCollectionMgr::Result GameObjectCollectionMgr::CommitPlace(uint32 bnetAccountId, uint32 entry, ObjectGuid::LowType spawnId)
 {
+    if (_serverCollection)
+        return Result::Disabled;
+
     if (!spawnId)
         return Result::NoTarget;
 
@@ -360,6 +406,9 @@ GameObjectCollectionMgr::Result GameObjectCollectionMgr::CheckEdit(GameObjectSet
 GameObjectCollectionMgr::Result GameObjectCollectionMgr::PickUp(GameObjectSettings::ActorFacts const& actor,
     SelectedFacts const& selected, TimePoint now, std::function<bool()> const& deleteSpawn)
 {
+    if (_serverCollection)
+        return Result::Disabled;
+
     ObjectGuid::LowType const spawnId = selected.Spawn.SpawnId;
 
     {
@@ -404,6 +453,9 @@ GameObjectCollectionMgr::Result GameObjectCollectionMgr::PickUp(GameObjectSettin
 
 void GameObjectCollectionMgr::OnSpawnDeleted(ObjectGuid::LowType spawnId)
 {
+    if (_serverCollection)
+        return;
+
     // Most deleted spawns have nothing to do with collections: they stay on the shared lock.
     {
         std::shared_lock lock(_lock);
@@ -418,14 +470,34 @@ void GameObjectCollectionMgr::OnSpawnDeleted(ObjectGuid::LowType spawnId)
 void GameObjectCollectionMgr::OnPlayerLogout(ObjectGuid::LowType playerGuid)
 {
     std::unique_lock lock(_lock);
-    _intents.erase(playerGuid);
+    CancelReticleLocked(playerGuid);
     _actions.erase(playerGuid);
+}
+
+void GameObjectCollectionMgr::CancelReticle(ObjectGuid::LowType playerGuid)
+{
+    std::unique_lock lock(_lock);
+    CancelReticleLocked(playerGuid);
+}
+
+void GameObjectCollectionMgr::CancelReticleLocked(ObjectGuid::LowType playerGuid)
+{
+    _intents.erase(playerGuid);
     std::erase_if(_reticleRequests, [playerGuid](ReticleRequest const& request) { return request.PlayerGuid == playerGuid; });
 }
 
 void GameObjectCollectionMgr::QueueReticle(ReticleRequest const& request)
 {
     std::unique_lock lock(_lock);
+    // Keep the spell available for GobMover. A bare or stale placement click must not
+    // become the destination of a subsequently prepared move.
+    if (_serverCollection)
+    {
+        auto intent = _intents.find(request.PlayerGuid);
+        if (intent == _intents.end() || intent->second.What.Kind != IntentKind::MoveSelected)
+            return;
+    }
+
     // One pending click per player, so a player who spams casts cannot fill the queue for everyone.
     // A full queue means the world thread is not draining it; the player simply clicks again.
     auto pending = std::ranges::find_if(_reticleRequests, [&](ReticleRequest const& queued) { return queued.PlayerGuid == request.PlayerGuid; });

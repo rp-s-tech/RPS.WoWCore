@@ -329,7 +329,8 @@ void Neighborhood::SetName(std::string const& name)
 
 bool Neighborhood::ReassignOwner(ObjectGuid newOwnerGuid)
 {
-    if (newOwnerGuid.IsEmpty() || newOwnerGuid == _ownerGuid)
+    if (newOwnerGuid.IsEmpty() || newOwnerGuid == _ownerGuid
+        || sHousingMgr.IsOwnerChanging(_ownerGuid) || sHousingMgr.IsOwnerChanging(newOwnerGuid))
         return false;
 
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
@@ -404,6 +405,9 @@ void Neighborhood::SetPublic(bool isPublic)
 
 HousingResult Neighborhood::AddManager(ObjectGuid playerGuid)
 {
+    if (sHousingMgr.IsOwnerChanging(playerGuid))
+        return HOUSING_RESULT_TRANSACTION_FAILURE;
+
     // Count current managers
     uint32 managerCount = 0;
     Member* targetMember = nullptr;
@@ -452,6 +456,9 @@ HousingResult Neighborhood::AddManager(ObjectGuid playerGuid)
 
 HousingResult Neighborhood::RemoveManager(ObjectGuid playerGuid)
 {
+    if (sHousingMgr.IsOwnerChanging(playerGuid))
+        return HOUSING_RESULT_TRANSACTION_FAILURE;
+
     for (Member& member : _members)
     {
         if (member.PlayerGuid == playerGuid)
@@ -600,6 +607,9 @@ HousingResult Neighborhood::CancelInvitation(ObjectGuid inviteeGuid)
 
 HousingResult Neighborhood::AcceptInvitation(ObjectGuid playerGuid)
 {
+    if (sHousingMgr.IsOwnerChanging(playerGuid))
+        return HOUSING_RESULT_TRANSACTION_FAILURE;
+
     auto it = std::find_if(_pendingInvites.begin(), _pendingInvites.end(),
         [&playerGuid](PendingInvite const& invite) { return invite.InviteeGuid == playerGuid; });
 
@@ -650,53 +660,6 @@ HousingResult Neighborhood::AcceptInvitation(ObjectGuid playerGuid)
     return HOUSING_RESULT_SUCCESS;
 }
 
-HousingResult Neighborhood::AddResident(ObjectGuid playerGuid)
-{
-    // Already a member?
-    if (IsMember(playerGuid))
-        return HOUSING_RESULT_SUCCESS;
-
-    // Check neighborhood not full
-    if (_members.size() >= MAX_NEIGHBORHOOD_PLOTS)
-    {
-        return HOUSING_RESULT_PLOT_NOT_VACANT;
-    }
-
-    Member newMember;
-    newMember.PlayerGuid    = playerGuid;
-    newMember.Role          = NEIGHBORHOOD_ROLE_RESIDENT;
-    newMember.JoinTime      = static_cast<uint32>(GameTime::GetGameTime());
-    newMember.PlotIndex     = INVALID_PLOT_INDEX;
-    _members.push_back(newMember);
-
-    // Persist to DB
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_NEIGHBORHOOD_MEMBER);
-    uint8 index = 0;
-    stmt->setUInt64(index++, _guid.GetCounter());
-    stmt->setUInt64(index++, newMember.PlayerGuid.GetCounter());
-    stmt->setUInt8(index++, newMember.Role);
-    stmt->setUInt32(index++, newMember.JoinTime);
-    stmt->setUInt8(index++, newMember.PlotIndex);
-    CharacterDatabase.Execute(stmt);
-
-    // Clear any pending invite for this player now that they've joined
-    auto inviteIt = std::find_if(_pendingInvites.begin(), _pendingInvites.end(),
-        [&playerGuid](PendingInvite const& invite) { return invite.InviteeGuid == playerGuid; });
-    if (inviteIt != _pendingInvites.end())
-    {
-        CharacterDatabasePreparedStatement* delStmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_NEIGHBORHOOD_INVITE);
-        delStmt->setUInt64(0, _guid.GetCounter());
-        delStmt->setUInt64(1, playerGuid.GetCounter());
-        CharacterDatabase.Execute(delStmt);
-        _pendingInvites.erase(inviteIt);
-    }
-
-    // A new resident: every online member's bulletin board gets the whole roster again.
-    BroadcastRoster();
-
-    return HOUSING_RESULT_SUCCESS;
-}
-
 HousingResult Neighborhood::DeclineInvitation(ObjectGuid playerGuid)
 {
     auto it = std::find_if(_pendingInvites.begin(), _pendingInvites.end(),
@@ -720,8 +683,11 @@ HousingResult Neighborhood::DeclineInvitation(ObjectGuid playerGuid)
     return HOUSING_RESULT_SUCCESS;
 }
 
-HousingResult Neighborhood::EvictPlayer(ObjectGuid playerGuid)
+HousingResult Neighborhood::EvictPlayer(ObjectGuid playerGuid, bool alreadyDeleted)
 {
+    if (!alreadyDeleted && sHousingMgr.IsOwnerChanging(playerGuid))
+        return HOUSING_RESULT_TRANSACTION_FAILURE;
+
     auto it = std::find_if(_members.begin(), _members.end(),
         [&playerGuid](Member const& member) { return member.PlayerGuid == playerGuid; });
 
@@ -741,13 +707,15 @@ HousingResult Neighborhood::EvictPlayer(ObjectGuid playerGuid)
 
     _members.erase(it);
 
-    // Remove from DB
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_NEIGHBORHOOD_MEMBER);
-    stmt->setUInt64(0, _guid.GetCounter());
-    stmt->setUInt64(1, playerGuid.GetCounter());
-    trans->Append(stmt);
-    CharacterDatabase.CommitTransaction(trans);
+    if (!alreadyDeleted)
+    {
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_NEIGHBORHOOD_MEMBER);
+        stmt->setUInt64(0, _guid.GetCounter());
+        stmt->setUInt64(1, playerGuid.GetCounter());
+        trans->Append(stmt);
+        CharacterDatabase.CommitTransaction(trans);
+    }
 
     // The evicted player is gone from the roster: every remaining member gets it again.
     BroadcastRoster();
@@ -755,8 +723,11 @@ HousingResult Neighborhood::EvictPlayer(ObjectGuid playerGuid)
     return HOUSING_RESULT_SUCCESS;
 }
 
-bool Neighborhood::ReleasePlot(ObjectGuid ownerGuid)
+bool Neighborhood::ReleasePlot(ObjectGuid ownerGuid, bool alreadyReleased)
 {
+    if (!alreadyReleased && sHousingMgr.IsOwnerChanging(ownerGuid))
+        return false;
+
     bool freed = false;
 
     // Free every plot recorded as owned by this player (normally one).
@@ -776,11 +747,14 @@ bool Neighborhood::ReleasePlot(ObjectGuid ownerGuid)
     {
         it->PlotIndex = INVALID_PLOT_INDEX;
 
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
-        stmt->setUInt8(0, INVALID_PLOT_INDEX);
-        stmt->setUInt64(1, _guid.GetCounter());
-        stmt->setUInt64(2, ownerGuid.GetCounter());
-        CharacterDatabase.Execute(stmt);
+        if (!alreadyReleased)
+        {
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
+            stmt->setUInt8(0, INVALID_PLOT_INDEX);
+            stmt->setUInt64(1, _guid.GetCounter());
+            stmt->setUInt64(2, ownerGuid.GetCounter());
+            CharacterDatabase.Execute(stmt);
+        }
         freed = true;
     }
 
@@ -789,6 +763,9 @@ bool Neighborhood::ReleasePlot(ObjectGuid ownerGuid)
 
 HousingResult Neighborhood::TransferOwnership(ObjectGuid newOwnerGuid)
 {
+    if (sHousingMgr.IsOwnerChanging(_ownerGuid) || sHousingMgr.IsOwnerChanging(newOwnerGuid))
+        return HOUSING_RESULT_TRANSACTION_FAILURE;
+
     Member* oldOwner = nullptr;
     Member* newOwner = nullptr;
 
@@ -908,58 +885,77 @@ HousingResult Neighborhood::RejectOwnershipTransfer(ObjectGuid rejectorGuid)
     return HOUSING_RESULT_SUCCESS;
 }
 
-HousingResult Neighborhood::PurchasePlot(ObjectGuid playerGuid, uint8 plotIndex)
+HousingResult Neighborhood::PurchasePlot(ObjectGuid playerGuid, uint8 plotIndex, CharacterDatabaseTransaction const& trans, uint32 joinTime)
 {
     if (plotIndex >= MAX_NEIGHBORHOOD_PLOTS)
-    {
         return HOUSING_RESULT_PLOT_NOT_FOUND;
-    }
 
-    // Check if player is a member
-    Member* buyer = nullptr;
-    for (Member& member : _members)
+    Member const* member = GetMember(playerGuid);
+    if (_plots[plotIndex].IsOccupied() || (member && member->PlotIndex != INVALID_PLOT_INDEX))
+        return HOUSING_RESULT_PLOT_NOT_VACANT;
+
+    if (!GetPlotReserverOther(plotIndex, playerGuid).IsEmpty())
+        return HOUSING_RESULT_PLOT_RESERVED;
+
+    if (member)
     {
-        if (member.PlayerGuid == playerGuid)
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
+        stmt->setUInt8(0, plotIndex);
+        stmt->setUInt64(1, _guid.GetCounter());
+        stmt->setUInt64(2, playerGuid.GetCounter());
+        trans->Append(stmt);
+    }
+    else
+    {
+        if (_members.size() >= MAX_NEIGHBORHOOD_PLOTS)
+            return HOUSING_RESULT_PLOT_NOT_VACANT;
+
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_NEIGHBORHOOD_MEMBER);
+        stmt->setUInt64(0, _guid.GetCounter());
+        stmt->setUInt64(1, playerGuid.GetCounter());
+        stmt->setUInt8(2, NEIGHBORHOOD_ROLE_RESIDENT);
+        stmt->setUInt32(3, joinTime);
+        stmt->setUInt8(4, plotIndex);
+        trans->Append(stmt);
+        if (HasPendingInvite(playerGuid))
         {
-            buyer = &member;
-            break;
+            CharacterDatabasePreparedStatement* invite = CharacterDatabase.GetPreparedStatement(CHAR_DEL_NEIGHBORHOOD_INVITE);
+            invite->setUInt64(0, _guid.GetCounter());
+            invite->setUInt64(1, playerGuid.GetCounter());
+            trans->Append(invite);
         }
     }
 
-    if (!buyer)
-    {
-        return HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND;
-    }
-
-    // Check if player already has a plot
-    if (buyer->PlotIndex != INVALID_PLOT_INDEX)
-    {
-        return HOUSING_RESULT_PLOT_NOT_VACANT;
-    }
-
-    // Check if plot is already occupied
-    if (_plots[plotIndex].IsOccupied())
-    {
-        return HOUSING_RESULT_PLOT_NOT_VACANT;
-    }
-
-    // Assign the plot
-    buyer->PlotIndex = plotIndex;
-
-    _plots[plotIndex].PlotIndex   = plotIndex;
-    _plots[plotIndex].OwnerGuid   = playerGuid;
-
-    // Persist the plot assignment to DB
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
-    stmt->setUInt8(0, plotIndex);
-    stmt->setUInt64(1, _guid.GetCounter());
-    stmt->setUInt64(2, playerGuid.GetCounter());
-    CharacterDatabase.Execute(stmt);
-
-    TC_LOG_DEBUG("housing", "Player {} purchased plot {} in neighborhood '{}'",
-        playerGuid.ToString(), plotIndex, _name);
-
+    // Reserve the slot for the duration of the write. Membership and invite
+    // consumption remain unchanged until the scene and wallet commit together.
+    _plots[plotIndex].PlotIndex = plotIndex;
+    _plots[plotIndex].OwnerGuid = playerGuid;
     return HOUSING_RESULT_SUCCESS;
+}
+
+void Neighborhood::FinishPlotPurchase(ObjectGuid playerGuid, uint8 plotIndex, uint32 joinTime, bool committed)
+{
+    if (plotIndex >= MAX_NEIGHBORHOOD_PLOTS || _plots[plotIndex].OwnerGuid != playerGuid)
+        return;
+    if (!committed)
+    {
+        _plots[plotIndex] = PlotInfo{};
+        return;
+    }
+
+    auto buyer = std::find_if(_members.begin(), _members.end(), [playerGuid](Member const& member) { return member.PlayerGuid == playerGuid; });
+    if (buyer == _members.end())
+    {
+        Member& resident = _members.emplace_back();
+        resident.PlayerGuid = playerGuid;
+        resident.Role = NEIGHBORHOOD_ROLE_RESIDENT;
+        resident.JoinTime = joinTime;
+        resident.PlotIndex = plotIndex;
+        std::erase_if(_pendingInvites, [playerGuid](PendingInvite const& invite) { return invite.InviteeGuid == playerGuid; });
+    }
+    else
+        buyer->PlotIndex = plotIndex;
+    ClearReservation(playerGuid);
 }
 
 void Neighborhood::UpdatePlotHouseInfo(uint8 plotIndex, ObjectGuid houseGuid, ObjectGuid ownerBnetGuid)
@@ -991,51 +987,41 @@ void Neighborhood::UpdatePlotSettingsFlags(ObjectGuid ownerGuid, uint32 settings
         plot->HouseSettingsFlags = settingsFlags;
 }
 
-HousingResult Neighborhood::MoveHouse(ObjectGuid sourcePlotOwner, uint8 newPlotIndex)
+HousingResult Neighborhood::MoveHouse(ObjectGuid owner, uint8 oldPlotIndex, uint8 newPlotIndex, CharacterDatabaseTransaction const& trans)
 {
-    if (newPlotIndex >= MAX_NEIGHBORHOOD_PLOTS)
-    {
+    if (newPlotIndex >= MAX_NEIGHBORHOOD_PLOTS || oldPlotIndex >= MAX_NEIGHBORHOOD_PLOTS || _plots[oldPlotIndex].OwnerGuid != owner)
         return HOUSING_RESULT_PLOT_NOT_FOUND;
-    }
-
-    // Check destination is not occupied
     if (_plots[newPlotIndex].IsOccupied())
-    {
         return HOUSING_RESULT_PLOT_NOT_VACANT;
-    }
+    if (!GetPlotReserverOther(newPlotIndex, owner).IsEmpty())
+        return HOUSING_RESULT_PLOT_RESERVED;
 
-    // Find the source plot by owner (still needs linear scan by OwnerGuid)
-    PlotInfo* sourcePlot = GetPlotByOwner(sourcePlotOwner);
-    if (!sourcePlot)
-    {
-        return HOUSING_RESULT_PLOT_NOT_FOUND;
-    }
-
-    uint8 oldPlotIndex = static_cast<uint8>(sourcePlot - _plots.data());
-
-    // Move plot data: copy to new slot, clear old slot
-    _plots[newPlotIndex] = _plots[oldPlotIndex];
+    // Keep the source occupied and hold the destination until the wallet,
+    // neighborhood and transformed scene have all committed.
     _plots[newPlotIndex].PlotIndex = newPlotIndex;
-    _plots[oldPlotIndex] = PlotInfo{};
-
-    // Update the member's plot index as well
-    for (Member& member : _members)
-    {
-        if (member.PlayerGuid == sourcePlotOwner)
-        {
-            member.PlotIndex = newPlotIndex;
-            break;
-        }
-    }
-
-    // Persist the plot move to DB
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
     stmt->setUInt8(0, newPlotIndex);
     stmt->setUInt64(1, _guid.GetCounter());
-    stmt->setUInt64(2, sourcePlotOwner.GetCounter());
-    CharacterDatabase.Execute(stmt);
-
+    stmt->setUInt64(2, owner.GetCounter());
+    trans->Append(stmt);
     return HOUSING_RESULT_SUCCESS;
+}
+
+void Neighborhood::FinishHouseMove(ObjectGuid owner, uint8 oldPlotIndex, uint8 newPlotIndex, bool committed)
+{
+    if (!committed || _plots[oldPlotIndex].OwnerGuid != owner)
+    {
+        _plots[newPlotIndex] = PlotInfo{};
+        return;
+    }
+
+    _plots[newPlotIndex] = _plots[oldPlotIndex];
+    _plots[newPlotIndex].PlotIndex = newPlotIndex;
+    _plots[oldPlotIndex] = PlotInfo{};
+    for (Member& member : _members)
+        if (member.PlayerGuid == owner)
+            member.PlotIndex = newPlotIndex;
+    ClearReservation(owner);
 }
 
 uint32 Neighborhood::GetOccupiedPlotCount() const
@@ -1075,28 +1061,58 @@ bool Neighborhood::TransferPlot(ObjectGuid oldOwnerGuid, ObjectGuid newOwnerGuid
     uint32 const joinTime = oldItr->JoinTime;
     bool const oldIsResident = oldItr->Role == NEIGHBORHOOD_ROLE_RESIDENT;
 
-    if (oldIsResident && newItr == _members.end())
+    if (trans)
     {
-        oldItr->PlayerGuid = newOwnerGuid;
+        if (oldIsResident && newItr == _members.end())
+        {
+            auto* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLAYER);
+            stmt->setUInt64(0, newOwnerGuid.GetCounter());
+            stmt->setUInt64(1, _guid.GetCounter());
+            stmt->setUInt64(2, oldOwnerGuid.GetCounter());
+            trans->Append(stmt);
+            return true;
+        }
 
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLAYER);
-        stmt->setUInt64(0, newOwnerGuid.GetCounter());
-        stmt->setUInt64(1, _guid.GetCounter());
-        stmt->setUInt64(2, oldOwnerGuid.GetCounter());
-        trans->Append(stmt);
+        auto setPlot = [&](ObjectGuid guid, uint8 index)
+        {
+            auto* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
+            stmt->setUInt8(0, index);
+            stmt->setUInt64(1, _guid.GetCounter());
+            stmt->setUInt64(2, guid.GetCounter());
+            trans->Append(stmt);
+        };
+        if (newItr != _members.end())
+            setPlot(newOwnerGuid, plotIndex);
+        else
+        {
+            auto* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_NEIGHBORHOOD_MEMBER);
+            stmt->setUInt64(0, _guid.GetCounter());
+            stmt->setUInt64(1, newOwnerGuid.GetCounter());
+            stmt->setUInt8(2, NEIGHBORHOOD_ROLE_RESIDENT);
+            stmt->setUInt32(3, joinTime);
+            stmt->setUInt8(4, plotIndex);
+            trans->Append(stmt);
+        }
+        if (oldIsResident)
+        {
+            auto* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_NEIGHBORHOOD_MEMBER);
+            stmt->setUInt64(0, _guid.GetCounter());
+            stmt->setUInt64(1, oldOwnerGuid.GetCounter());
+            trans->Append(stmt);
+        }
+        else
+            setPlot(oldOwnerGuid, INVALID_PLOT_INDEX);
+        return true;
     }
+
+    if (oldIsResident && newItr == _members.end())
+        oldItr->PlayerGuid = newOwnerGuid;
     else
     {
         if (newItr != _members.end())
         {
             newItr->PlotIndex = plotIndex;
             newItr->HouseGuid = houseGuid;
-
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
-            stmt->setUInt8(0, plotIndex);
-            stmt->setUInt64(1, _guid.GetCounter());
-            stmt->setUInt64(2, newOwnerGuid.GetCounter());
-            trans->Append(stmt);
         }
         else
         {
@@ -1106,38 +1122,15 @@ bool Neighborhood::TransferPlot(ObjectGuid oldOwnerGuid, ObjectGuid newOwnerGuid
             newMember.Role = NEIGHBORHOOD_ROLE_RESIDENT;
             newMember.JoinTime = joinTime;
             newMember.PlotIndex = plotIndex;
-
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_NEIGHBORHOOD_MEMBER);
-            stmt->setUInt64(0, _guid.GetCounter());
-            stmt->setUInt64(1, newOwnerGuid.GetCounter());
-            stmt->setUInt8(2, newMember.Role);
-            stmt->setUInt32(3, newMember.JoinTime);
-            stmt->setUInt8(4, newMember.PlotIndex);
-            trans->Append(stmt);
-
             _members.push_back(newMember);
+            oldItr = findMember(oldOwnerGuid);
         }
-
-        // push_back may have moved the members
-        oldItr = findMember(oldOwnerGuid);
         if (oldIsResident)
-        {
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_NEIGHBORHOOD_MEMBER);
-            stmt->setUInt64(0, _guid.GetCounter());
-            stmt->setUInt64(1, oldOwnerGuid.GetCounter());
-            trans->Append(stmt);
             _members.erase(oldItr);
-        }
         else
         {
             oldItr->PlotIndex = INVALID_PLOT_INDEX;
             oldItr->HouseGuid.Clear();
-
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT);
-            stmt->setUInt8(0, INVALID_PLOT_INDEX);
-            stmt->setUInt64(1, _guid.GetCounter());
-            stmt->setUInt64(2, oldOwnerGuid.GetCounter());
-            trans->Append(stmt);
         }
     }
 

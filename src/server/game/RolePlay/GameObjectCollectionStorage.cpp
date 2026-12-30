@@ -28,6 +28,15 @@ namespace
     }
 }
 
+Optional<ObjectGuid::LowType> GameObjectCollectionDatabaseStorage::HighestMarkedSpawnId()
+{
+    QueryResult result = RoleplayDatabase.Query("SELECT MAX(guid) FROM gameobject_collection_spawn");
+    if (!result)
+        return {};
+
+    return result->Fetch()[0].GetUInt64();
+}
+
 std::vector<IGameObjectCollectionStorage::StockRow> GameObjectCollectionDatabaseStorage::LoadStocks()
 {
     std::vector<StockRow> stocks;
@@ -62,6 +71,12 @@ std::vector<IGameObjectCollectionStorage::SpawnRow> GameObjectCollectionDatabase
     } while (result->NextRow());
 
     return spawns;
+}
+
+bool GameObjectCollectionDatabaseStorage::VerifySpawnCount(std::size_t loaded)
+{
+    QueryResult result = RoleplayDatabase.Query("SELECT COUNT(*) FROM gameobject_collection_spawn");
+    return result && result->Fetch()[0].GetUInt64() == loaded;
 }
 
 bool GameObjectCollectionDatabaseStorage::SaveStocks(uint32 bnetAccountId, std::vector<Stock> const& stocks)

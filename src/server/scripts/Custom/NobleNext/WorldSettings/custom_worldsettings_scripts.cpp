@@ -4,6 +4,7 @@
 
 #include "Config.h"
 #include "GameObjectSettingsAdapter.h"
+#include "RoleplayWorldDecor.h"
 #include "GameObjectSettingsMgr.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
@@ -114,6 +115,7 @@ namespace RoleplayCore::NobleNext
 
         void OnLogout(Player* player) override
         {
+            RpsWorldDecor::Logout(*player);
             sGameObjectSettingsMgr.OnPlayerLogout(player->GetGUID().GetCounter());
         }
     };

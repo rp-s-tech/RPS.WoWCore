@@ -21,6 +21,7 @@
 #include "Housing.h"
 #include "Map.h"
 #include "ObjectGuid.h"
+#include "RoleplayPropertyGuestPolicy.h"
 #include <array>
 #include <unordered_map>
 #include <vector>
@@ -31,11 +32,13 @@ class Player;
 struct RoomComponentData;
 struct RoomComponentOptionEntry;
 
-/// Map instance for a player's house interior (MapID 2783), one per player/account; similar to GarrisonMap.
+/// Instance of a neighborhood house or a specific character-owned property.
 class TC_GAME_API HouseInteriorMap : public Map
 {
 public:
-    HouseInteriorMap(uint32 id, time_t expiry, uint32 instanceId, ObjectGuid const& owner);
+    using PropertyKey = RpsProperty::InstanceKey<ObjectGuid>;
+    HouseInteriorMap(uint32 id, time_t expiry, uint32 instanceId, ObjectGuid const& owner, uint64 propertyId = 0,
+        PropertyKey key = {});
 
     void LoadGridObjects(NGridType* grid) override;
     void InitVisibilityDistance() override;
@@ -43,8 +46,14 @@ public:
     void RemovePlayerFromMap(Player* player, bool remove) override;
 
     ObjectGuid GetOwnerGuid() const { return _owner; }
+    uint64 GetPropertyId() const { return _propertyId; }
+    PropertyKey const& GetPropertyKey() const { return _propertyKey; }
+    Housing const* GetLayoutForSpawn() const;
+    ObjectGuid GetPropertyWmoGuid() const { return _propertyWmoGuid; }
+    void SetPropertyWmoGuid(ObjectGuid guid) { _propertyWmoGuid = guid; }
+    bool RefreshPropertyRoomMesh();
     // The house moved to another character of the account (house settings owner change)
-    void SetOwnerGuid(ObjectGuid owner) { _owner = owner; }
+    void SetOwnerGuid(ObjectGuid owner) { if (!_propertyId) _owner = owner; }
     float GetOriginX() const { return _originX; }
     float GetOriginY() const { return _originY; }
     float GetOriginZ() const { return _originZ; }
@@ -64,7 +73,7 @@ public:
     void SetSourcePlotIndex(uint8 plotIndex) { _sourcePlotIndex = plotIndex; }
 
     /// Spawn all room meshes for the owner's house layout (factionRestriction: NEIGHBORHOOD_FACTION_*).
-    void SpawnRoomMeshObjects(Housing* housing, int32 factionRestriction);
+    void SpawnRoomMeshObjects(Housing const* housing, int32 factionRestriction);
 
     /// Overload taking raw rooms — for visits to an offline owner's house (data from Neighborhood::PlotInfo.Rooms);
     /// houseGuid becomes the parent of every spawned HousingRoomEntity.
@@ -121,7 +130,7 @@ public:
     Position GetEntryPosition() const;
 
     /// Spawn all placed decor for the owner's house on the interior map.
-    void SpawnInteriorDecor(Housing* housing);
+    void SpawnInteriorDecor(Housing const* housing);
 
     /// Overload for visits to offline owners (raw decor from Neighborhood::PlotInfo.Decor).
     void SpawnInteriorDecorFromList(std::vector<Housing::PlacedDecor> const& decor, ObjectGuid houseGuid);
@@ -153,6 +162,12 @@ public:
     void GrantHousingTutorialProgress(Player* player);
 
 private:
+    Housing* ResolveOwnerHousing(Player const* player) const;
+    bool FormLayout(Housing const* housing, int32 faction);
+    bool AddPropertyGuest(Player* player, bool initPlayer);
+    bool HasInteriorOccupants() const;
+    bool IsCustomPropertyInterior() const { return _propertyId && GetId() == Housing::CUSTOM_INTERIOR_MAP_ID; }
+
     void RestoreDecorPetBinding(WorldObject* obj, ObjectGuid decorGuid, ObjectGuid petGuid, uint8 petBehavior);
 
     /// A door slot that meets another room.
@@ -164,6 +179,7 @@ private:
     };
 
     Position GetRoomWorldPosition(Housing::Room const& room) const;
+    MeshObject* CreatePropertyRoomMesh(Housing::Room const& room, int32 factionThemeID);
     HousingRoomEntity* FindRoomEntity(ObjectGuid roomGuid) const;
     /// The HouseTheme a slot is built with: its own, else the room's per-surface/legacy theme, else the faction's.
     static int32 GetComponentThemeID(Housing::Room const& room, RoomComponentData const& comp, int32 factionThemeID);
@@ -181,6 +197,8 @@ private:
         RoomComponentOptionEntry const* option, Position const& roomPos);
 
     ObjectGuid _owner;
+    uint64 const _propertyId;
+    PropertyKey const _propertyKey;
     Player* _loadingPlayer; ///< @workaround Player not in ObjectAccessor during login
     uint32 _sourceNeighborhoodMapId;
     uint8 _sourcePlotIndex;
@@ -201,7 +219,8 @@ private:
     /// Decor GUID → companion battle pet creature GUID (CAN_ATTACH_PET decor)
     std::unordered_map<ObjectGuid, ObjectGuid> _decorGuidToPetSummon;
 
-    /// Map-owned interior exit door GO (persists across owner leave/re-entry)
+    /// Map-owned WMO game object for the current property on the custom interior map.
+    ObjectGuid _propertyWmoGuid;
 
     /// HousingRoomEntity instances (objectType=18, Housing/2 GUIDs) for the layout editor
     std::vector<HousingRoomEntity*> _roomEntities;

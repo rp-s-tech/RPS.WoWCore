@@ -28,6 +28,9 @@ public:
     std::size_t Writes = 0;
     // The database is unreachable: writes change nothing and report it.
     bool FailWrites = false;
+    bool FailSpawnRead = false;
+    bool FailSpawnCount = false;
+    std::size_t WorldChecks = 0;
 
     std::vector<StockRow> LoadStocks() override
     {
@@ -40,10 +43,14 @@ public:
     std::vector<SpawnRow> LoadSpawns() override
     {
         std::vector<SpawnRow> rows;
+        if (FailSpawnRead)
+            return rows;
         for (auto const& [spawnId, row] : Spawns)
             rows.push_back(row);
         return rows;
     }
+
+    bool VerifySpawnCount(std::size_t loaded) override { return !FailSpawnCount && loaded == Spawns.size(); }
 
     bool SaveStocks(uint32 bnetAccountId, std::vector<Stock> const& stocks) override
     {
@@ -78,7 +85,11 @@ public:
         return true;
     }
 
-    bool SpawnRowExists(ObjectGuid::LowType spawnId) override { return SpawnRows.contains(spawnId); }
+    bool SpawnRowExists(ObjectGuid::LowType spawnId) override
+    {
+        ++WorldChecks;
+        return SpawnRows.contains(spawnId);
+    }
 
     uint32 Quantity(uint32 bnetAccountId, uint32 entry) const
     {
@@ -171,10 +182,10 @@ bool AllSpawnsExist(ObjectGuid::LowType /*spawnId*/)
 struct Collection
 {
     FakeStorage Storage;
-    GameObjectCollectionMgr Mgr{ Storage };
+    GameObjectCollectionMgr Mgr;
     GameObjectSettings::ActorFacts Owner = Actor(OwnerGuid, OwnerBnet);
 
-    Collection()
+    explicit Collection(bool serverCollection = false) : Mgr(Storage, serverCollection)
     {
         Mgr.SetAllowedTypes(GameObjectSettingsPolicy::ParseAllowedTypes("5,7,10,19"));
         Mgr.SetMaxPlacedPerAccount(PlacedLimit);
@@ -219,6 +230,114 @@ struct Collection
         return false;
     }
 };
+}
+
+TEST_CASE("Server collection keeps missing legacy spawn marks without compensating the owner", "[GameObjectCollection][server]")
+{
+    Collection test(true);
+    test.Storage.Stocks[{ OwnerBnet, ChairEntry }] = 3;
+    test.Storage.Spawns[100] = { 100, OwnerBnet, ChairEntry };
+    test.Storage.Spawns[101] = { 101, OwnerBnet, LampEntry };
+    for (int startup = 0; startup < 2; ++startup)
+    {
+        test.Mgr.Load([](ObjectGuid::LowType id) { return id == 100; });
+        CHECK(test.Mgr.IsProtectedSpawn(100));
+        CHECK(test.Mgr.IsProtectedSpawn(101));
+        CHECK_FALSE(test.Mgr.IsProtectedSpawn(102));
+        test.Mgr.OnSpawnDeleted(100);
+        test.Mgr.OnSpawnDeleted(101);
+        CHECK(test.Mgr.IsFromCollection(100));
+        CHECK(test.Mgr.IsFromCollection(101));
+        CHECK(test.Mgr.GetStored(OwnerBnet, ChairEntry) == 3);
+        CHECK(test.Mgr.GetStored(OwnerBnet, LampEntry) == 0);
+    }
+    CHECK(test.Storage.Spawns.size() == 2);
+    CHECK(test.Storage.WorldChecks == 0);
+    CHECK(test.Storage.Writes == 0);
+}
+
+TEST_CASE("Permanent deletions require a verified set of legacy marks", "[GameObjectCollection][server]")
+{
+    Collection test(true);
+    CHECK_FALSE(test.Mgr.IsProtectedSpawn(0));
+    CHECK(test.Mgr.IsProtectedSpawn(102));
+    test.Mgr.Load(AllSpawnsExist);
+    CHECK_FALSE(test.Mgr.IsProtectedSpawn(102));
+
+    test.Storage.Spawns[100] = { 100, OwnerBnet, ChairEntry };
+    test.Storage.FailSpawnRead = true;
+    test.Mgr.Load(AllSpawnsExist);
+    CHECK(test.Mgr.IsProtectedSpawn(100));
+    CHECK(test.Mgr.IsProtectedSpawn(102));
+    test.Storage.FailSpawnRead = false;
+    test.Storage.FailSpawnCount = true;
+    test.Mgr.Load(AllSpawnsExist);
+    CHECK(test.Mgr.IsProtectedSpawn(102));
+    test.Storage.FailSpawnCount = false;
+    test.Mgr.Load(AllSpawnsExist);
+    CHECK(test.Mgr.IsProtectedSpawn(100));
+    CHECK_FALSE(test.Mgr.IsProtectedSpawn(102));
+    CHECK(test.Storage.Writes == 0);
+}
+
+TEST_CASE("Server collection rejects legacy stock changes and both pickup paths before deletion", "[GameObjectCollection][server]")
+{
+    Collection test(true);
+    test.Storage.Stocks[{ OwnerBnet, ChairEntry }] = 2;
+    test.Storage.Spawns[100] = { 100, OwnerBnet, ChairEntry };
+    test.Mgr.Load(AllSpawnsExist);
+
+    uint32 taken = 1;
+    CHECK_FALSE(test.Mgr.GrantStarterSet(8, { { LampEntry, 1 } }));
+    CHECK(test.Mgr.Grant(OwnerBnet, Chair(), 1) == Result::Disabled);
+    CHECK(test.Mgr.Take(OwnerBnet, ChairEntry, 1, &taken) == Result::Disabled);
+    CHECK(taken == 0);
+    CHECK(test.Mgr.SetFavorite(OwnerBnet, ChairEntry, true) == Result::Disabled);
+    CHECK(test.Mgr.PrepareNew(test.Owner, Chair(), Start) == Result::Disabled);
+    CHECK(test.CheckPlace(Chair()) == Result::Disabled);
+    CHECK(test.Mgr.CommitPlace(OwnerBnet, ChairEntry, 102) == Result::Disabled);
+    int deleted = 0;
+    for (uint32 id : { 100u, 101u })
+    {
+        SelectedFacts const selected = Selected(id, Chair(), OwnerBnet);
+        CHECK(test.Mgr.PickUp(test.Owner, selected, Start, [&] { ++deleted; return true; }) == Result::Disabled);
+    }
+    CHECK(deleted == 0);
+    CHECK(test.Mgr.GetStored(OwnerBnet, ChairEntry) == 2);
+    CHECK(test.Storage.Spawns.size() == 1);
+    CHECK(test.Storage.Writes == 0);
+}
+
+TEST_CASE("Server collection accepts a prepared move but never queues a bare reticle click", "[GameObjectCollection][server]")
+{
+    Collection test(true);
+    test.Mgr.Load(AllSpawnsExist);
+    test.Mgr.QueueReticle({ OwnerGuid, 0, NearPoint });
+    CHECK(test.Mgr.DrainReticleRequests().empty());
+    CHECK_FALSE(test.Mgr.TakeIntent(OwnerGuid, Start));
+    SelectedFacts const selected = Selected(101, Chair(), OwnerBnet);
+    REQUIRE(test.Mgr.PrepareMove(test.Owner, selected, Start) == Result::Ok);
+    test.Mgr.QueueReticle({ OwnerGuid, 0, NearPoint });
+    CHECK(test.Mgr.PrepareNew(test.Owner, Chair(), Start) == Result::Disabled);
+    CHECK(test.Mgr.DrainReticleRequests().empty());
+    CHECK_FALSE(test.Mgr.TakeIntent(OwnerGuid, Start));
+    REQUIRE(test.Mgr.PrepareMove(test.Owner, selected, Start) == Result::Ok);
+    test.Mgr.QueueReticle({ OwnerGuid, 0, NearPoint });
+    REQUIRE(test.Mgr.DrainReticleRequests().size() == 1);
+    auto intent = test.Mgr.TakeIntent(OwnerGuid, Start);
+    REQUIRE(intent);
+    CHECK(intent->Kind == IntentKind::MoveSelected);
+    CHECK(intent->SpawnId == 101);
+    REQUIRE(test.Mgr.PrepareMove(test.Owner, selected, Start) == Result::Ok);
+    test.Mgr.QueueReticle({ OwnerGuid, 0, NearPoint });
+    REQUIRE(test.Mgr.PrepareMove(test.Owner, Selected(102, Chair(), OwnerBnet), Start) == Result::Ok);
+    CHECK(test.Mgr.DrainReticleRequests().empty());
+    test.Mgr.QueueReticle({ OwnerGuid, 0, NearPoint });
+    test.Mgr.CancelReticle(OwnerGuid);
+    CHECK_FALSE(test.Mgr.TakeIntent(OwnerGuid, Start));
+    CHECK(test.Mgr.DrainReticleRequests().empty());
+    CHECK(test.Mgr.CheckEdit(test.Owner, selected, Start) == Result::Ok);
+    CHECK(test.Storage.Writes == 0);
 }
 
 TEST_CASE("Granted gameobjects are added to the collection of the account", "[GameObjectCollection][stock]")
@@ -282,6 +401,7 @@ TEST_CASE("Placing takes one gameobject from the collection and marks the spawn"
 
     REQUIRE(test.Mgr.GetStored(OwnerBnet, ChairEntry) == 1);
     REQUIRE(test.Mgr.IsFromCollection(100));
+    REQUIRE_FALSE(test.Mgr.IsProtectedSpawn(100));
     REQUIRE(test.Storage.Quantity(OwnerBnet, ChairEntry) == 1);
     REQUIRE(test.Storage.Spawns.contains(100));
     REQUIRE(test.Storage.Spawns[100].BnetAccountId == OwnerBnet);

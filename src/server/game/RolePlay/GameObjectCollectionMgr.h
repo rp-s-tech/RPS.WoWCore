@@ -40,6 +40,7 @@ public:
     {
         IntentKind Kind = IntentKind::PlaceNew;
         uint32 Entry = 0;
+        ObjectGuid::LowType SpawnId = 0;
     };
 
     // A ground point picked with the reticle spell. Casts arrive on map threads, gameobjects
@@ -83,14 +84,15 @@ public:
     static constexpr std::size_t MaxReticleRequests = 1000;
     static constexpr std::size_t MaxReticleRequestsPerDrain = 50;
 
-    explicit GameObjectCollectionMgr(IGameObjectCollectionStorage& storage);
+    explicit GameObjectCollectionMgr(IGameObjectCollectionStorage& storage, bool serverCollection = false);
 
     // Server-wide instance on top of the roleplay database.
     static GameObjectCollectionMgr& Instance();
 
     // Replaces the cache with what storage has. A mark whose spawn the core did not load (`spawnLoaded`)
     // and whose row is gone from the world database as well gives its gameobject back to the account:
-    // the spawn was deleted while this server was not looking.
+    // the spawn was deleted while this server was not looking. With server collection enabled all
+    // marks are retained for reconciliation, including those with no matching world row.
     void Load(std::function<bool(ObjectGuid::LowType /*spawnId*/)> const& spawnLoaded);
 
     // Gameobject types a collection may hold (config Roleplay.Collection.GameObjectTypes).
@@ -121,8 +123,10 @@ public:
     AccountState GetState(uint32 bnetAccountId) const;
     uint32 GetStored(uint32 bnetAccountId, uint32 entry) const;
 
-    // The spawn was placed from a collection and returns there when it is deleted.
+    // The spawn has a legacy collection mark.
     bool IsFromCollection(ObjectGuid::LowType spawnId) const;
+    // Check before deleting a permanent spawn or touching its group, owner or live instances.
+    bool IsProtectedSpawn(ObjectGuid::LowType spawnId) const;
 
     // The player picked a template in the collection window: the next reticle click places it.
     Result PrepareNew(GameObjectSettings::ActorFacts const& actor, GameObjectCollection::ItemFacts const& item, TimePoint now);
@@ -133,6 +137,7 @@ public:
     // Hands out what the player prepared, once. Empty when nothing was prepared or it is older
     // than GameObjectCollectionPolicy::IntentLifetime.
     Optional<Intent> TakeIntent(ObjectGuid::LowType playerGuid, TimePoint now);
+    void CancelReticle(ObjectGuid::LowType playerGuid);
 
     // Placing is two steps around the creation of the gameobject, so that a gameobject that could not
     // be created costs nothing. First: may the actor, standing at `actorPoint` in `place`, put `item` at `point`?
@@ -188,6 +193,8 @@ private:
         TimePoint Created;
     };
 
+    void CancelReticleLocked(ObjectGuid::LowType playerGuid);
+
     enum class PickUpState : uint8
     {
         Waiting,    // the spawn is not deleted yet
@@ -215,10 +222,12 @@ private:
     void ReturnDeleted(ObjectGuid::LowType spawnId);
 
     IGameObjectCollectionStorage& _storage;
+    bool const _serverCollection;
 
     // Reticle clicks arrive from several map threads at once and spawns are deleted from map threads too (Eluna),
     // so all state below is guarded.
     mutable std::shared_mutex _lock;
+    bool _marksVerified = false;
     GameObjectCollectionPolicy::TypeSet _allowedTypes;
     uint32 _maxPlacedPerAccount = 0;
     std::unordered_map<uint32 /*bnetAccountId*/, Account> _accounts;

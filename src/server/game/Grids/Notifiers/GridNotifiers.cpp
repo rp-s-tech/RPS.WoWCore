@@ -23,6 +23,7 @@
 #include "HousingNeighborhoodMirrorEntity.h"
 #include "HousingPlayerHouseEntity.h"
 #include "ObjectAccessor.h"
+#include "RoleplayPropertyWmo.h"
 #include "Transport.h"
 #include "UpdateData.h"
 #include "WorldPacket.h"
@@ -32,6 +33,8 @@ using namespace Trinity;
 
 VisibleNotifier::VisibleNotifier(Player& player): i_player(player), i_data(player.GetMapId()), vis_guids(player.m_clientGUIDs)
 {
+    if (player.GetActivePropertyId())
+        RpsProperty::Wmo::VisitRoom(*this);
 }
 
 VisibleNotifier::~VisibleNotifier() = default;

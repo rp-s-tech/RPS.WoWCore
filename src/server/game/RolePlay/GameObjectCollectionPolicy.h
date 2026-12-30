@@ -69,7 +69,8 @@ namespace GameObjectCollectionPolicy
         TooFast,        // more than MaxActions actions within ActionWindow
         BadValue,       // not a number, or outside the allowed range
         NoModel,        // clients have no model for the template
-        DbError         // the database did not confirm the write
+        DbError,        // the database did not confirm the write
+        Disabled        // the server collection owns the stock
     };
 
     enum class Direction : uint8

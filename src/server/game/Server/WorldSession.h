@@ -1210,6 +1210,7 @@ class TC_GAME_API WorldSession
         // SMSG_NEIGHBORHOOD_CHARTER_OPEN_UI_RESPONSE with the player's pending charter (charter item use).
         void SendNeighborhoodCharterOpenUI();
         Player* GetPlayer() const { return _player; }
+        bool UsesRpsWorldDistricts() const { return _rpsWorldDistricts.load(std::memory_order_relaxed); }
         std::string const& GetPlayerName() const;
         std::string GetPlayerInfo() const;
 
@@ -1416,6 +1417,7 @@ class TC_GAME_API WorldSession
 
         static constexpr uint32 SPECIAL_INIT_ACTIVE_MOVER_TIME_SYNC_COUNTER = 0xFFFFFFFF;
         static constexpr uint32 SPECIAL_RESUME_COMMS_TIME_SYNC_COUNTER      = 0xFFFFFFFE;
+        bool IsInitialMoverPending() const { return _pendingTimeSyncRequests.contains(SPECIAL_INIT_ACTIVE_MOVER_TIME_SYNC_COUNTER); }
 
         // Packets cooldown
         time_t GetCalendarEventCreationCooldown() const { return _calendarEventCreationCooldown; }
@@ -2403,6 +2405,9 @@ class TC_GAME_API WorldSession
 
         ObjectGuid::LowType m_GUIDLow;                      // set logined or recently logout player (while m_playerRecentlyLogout set)
         Player* _player;
+        // Decided once before LOGIN_VERIFY_WORLD. Never perform an RBAC
+        // lookup on a map thread while sending a shared object update.
+        std::atomic<bool> _rpsWorldDistricts{false};
         std::array<std::shared_ptr<WorldSocket>, MAX_CONNECTION_TYPES> m_Socket;
         std::string m_Address;                              // Current Remote Address
      // std::string m_LAddress;                             // Last Attempted Remote Adress - we can not set attempted ip for a non-existing session!

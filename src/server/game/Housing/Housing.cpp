@@ -16,8 +16,20 @@
  */
 
 #include "Housing.h"
+#include "AsyncCallbackProcessor.h"
+#include "ObjectAccessor.h"
+#include <chrono>
 #include "Account.h"
 #include "DatabaseEnv.h"
+#include "RoleplayCollectionCatalog.h"
+#include "RoleplayCollectionHomeGuard.h"
+#include "RoleplayNativeDecorStorage.h"
+#include "RoleplayNativeDyePayment.h"
+#include "RoleplayWorldDecorLinks.h"
+#include "RoleplayProperty.h"
+#include "RoleplayPropertyWmo.h"
+#include "RoleplayWorldPlotMap.h"
+#include "RoleplayWorldPlotMirror.h"
 #include "DB2Stores.h"
 #include "DBCEnums.h"
 #include "GameTime.h"
@@ -44,6 +56,9 @@
 
 namespace
 {
+    namespace HomeGuard = RpsCollection::HomeGuard;
+    namespace NativeDyes = RpsCollection::NativeDyes;
+
     // Normalize to a unit quaternion so cardinal angles round-trip through FLOAT columns exactly; degenerate input falls back to identity.
     void NormalizeDecorRotation(float& x, float& y, float& z, float& w)
     {
@@ -62,12 +77,41 @@ namespace
     constexpr float MIN_DECOR_SCALE = 0.01f;
     constexpr float MAX_DECOR_SCALE = 5.0f;
 
-    // Synthetic storage GUID band for unplaced catalog copies: ownerCounter * 1e11 + decorEntryId * 1e5 + index.
-    // The scales must leave headroom for the largest decor entry id: keys of one owner's catalog
-    // stay inside that owner's band (entryId < 1'000'000, up to 100'000 copies per entry) or they
-    // collide with other owners' keys and read as stale ghosts.
-    constexpr uint64 STORAGE_GUID_OWNER_SCALE = 100000000000ULL;
-    constexpr uint64 STORAGE_GUID_ENTRY_SCALE = 100000;
+    void DeleteHousingScene(uint64 key, bool property, CharacterDatabaseTransaction const& trans, uint64 pendingDye = 0,
+        bool skipStock = false)
+    {
+        for (CharacterDatabaseStatements index : { CHAR_DEL_CHARACTER_HOUSING_DECOR, CHAR_DEL_CHARACTER_HOUSING_ROOMS,
+            CHAR_DEL_CHARACTER_HOUSING_FIXTURES, CHAR_DEL_CHARACTER_HOUSING_CATALOG, CHAR_DEL_CHARACTER_HOUSING })
+        {
+            // Property interiors never load exterior fixtures. Leave their rows
+            // intact for the archive, including a cached owner's final save.
+            if (property && index == CHAR_DEL_CHARACTER_HOUSING_FIXTURES)
+                continue;
+            if (skipStock && (index == CHAR_DEL_CHARACTER_HOUSING_DECOR || index == CHAR_DEL_CHARACTER_HOUSING_CATALOG))
+                continue;
+            if (pendingDye && index == CHAR_DEL_CHARACTER_HOUSING_DECOR)
+            {
+                // The in-flight payment owns this row until its result is known.
+                if (property)
+                    trans->PAppend("DELETE FROM rps_property_decor WHERE propertyId={} AND id<>{} AND CAST(sourceValue AS BINARY)<>'{}'",
+                        key, pendingDye, RpsCollection::HomeScene::Source);
+                else
+                    trans->PAppend("DELETE FROM character_housing_decor WHERE ownerGuid={} AND id<>{}", key, pendingDye);
+                continue;
+            }
+            if (property && index == CHAR_DEL_CHARACTER_HOUSING_DECOR)
+            {
+                // A player save queued before a placement can run after it. Match
+                // the durable marker at execution time, even if Homes is now off.
+                trans->PAppend("DELETE FROM rps_property_decor WHERE propertyId={} AND CAST(sourceValue AS BINARY)<>'{}'",
+                    key, RpsCollection::HomeScene::Source);
+                continue;
+            }
+            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(property ? GetPropertyStatement(index) : index);
+            stmt->setUInt64(0, key);
+            trans->Append(stmt);
+        }
+    }
 
     // House type (HouseExteriorWmoData) of the component a hook hangs on, 0 if unknown.
     uint32 GetHookOwnerWmo(uint32 hookId)
@@ -97,15 +141,22 @@ Housing::Housing(Player* owner, ObjectGuid ownerGuid /*= ObjectGuid::Empty*/)
 
 void Housing::InitializeDbIdGenerators()
 {
+    bool const properties = RpsProperty::Enabled();
     {
-        QueryResult result = CharacterDatabase.Query("SELECT COALESCE(MAX(id), 0) FROM character_housing_decor");
+        QueryResult result = properties
+            ? CharacterDatabase.Query("SELECT CAST(GREATEST(COALESCE((SELECT MAX(id) FROM character_housing_decor), 0), "
+                "COALESCE((SELECT MAX(id) FROM rps_property_decor WHERE id < 9223372036854775808), 0)) AS UNSIGNED)")
+            : CharacterDatabase.Query("SELECT COALESCE(MAX(id), 0) FROM character_housing_decor");
         uint64 maxDecorId = result ? (*result)[0].GetUInt64() : 0;
         s_nextDecorDbId.store(maxDecorId + 1);
         TC_LOG_INFO("housing", "Housing::InitializeDbIdGenerators: Decor ID generator starting at {} (MAX in DB: {})",
             maxDecorId + 1, maxDecorId);
     }
     {
-        QueryResult result = CharacterDatabase.Query("SELECT COALESCE(MAX(id), 0) FROM character_housing_rooms");
+        QueryResult result = properties
+            ? CharacterDatabase.Query("SELECT CAST(GREATEST(COALESCE((SELECT MAX(id) FROM character_housing_rooms), 0), "
+                "COALESCE((SELECT MAX(id) FROM rps_property_rooms), 0)) AS UNSIGNED)")
+            : CharacterDatabase.Query("SELECT COALESCE(MAX(id), 0) FROM character_housing_rooms");
         uint64 maxRoomId = result ? (*result)[0].GetUInt64() : 0;
         s_nextRoomDbId.store(maxRoomId + 1);
         TC_LOG_INFO("housing", "Housing::InitializeDbIdGenerators: Room ID generator starting at {} (MAX in DB: {})",
@@ -116,16 +167,20 @@ void Housing::InitializeDbIdGenerators()
 bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
     PreparedQueryResult rooms, PreparedQueryResult fixtures, PreparedQueryResult catalog)
 {
-    if (!housing)
+    if (!housing || (_propertySnapshotAccount
+        ? (!_propertyId || _owner || _ownerGuid.IsEmpty() || (IsCustomPropertyInterior() && !_propertyBoundsSet))
+        : (_propertyId && !CanInitializeProperty())))
         return false;
 
     Field* fields = housing->Fetch();
     // fields[0] is the DB2 entry id, not a GUID counter: the house GUID is rebuilt from the Battle.net account id.
-    uint32 bnetAccountId = _owner->GetSession()->GetBattlenetAccountId();
+    uint32 bnetAccountId = _propertySnapshotAccount ? _propertySnapshotAccount : _owner->GetSession()->GetBattlenetAccountId();
     // Take the neighborhood's real GUID from the manager: arg1 is its NeighborhoodMapID and goes out to the client.
     _neighborhoodGuid.Clear();
     uint32 neighborhoodMapId = 0;
-    if (Neighborhood const* neighborhood = sNeighborhoodMgr.GetNeighborhoodByCounter(fields[1].GetUInt64()))
+    if (_propertyId)
+        neighborhoodMapId = _propertyProfileId;
+    else if (Neighborhood const* neighborhood = sNeighborhoodMgr.GetNeighborhoodByCounter(fields[1].GetUInt64()))
     {
         _neighborhoodGuid = neighborhood->GetGuid();
         neighborhoodMapId = neighborhood->GetNeighborhoodMapID();
@@ -166,7 +221,8 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
                 roomDbId = GenerateRoomDbId();
 
             // arg2=roomEntryId matches the retail Housing GUID format
-            ObjectGuid roomGuid = ObjectGuid::Create<HighGuid::Housing>(/*subType*/ 2, 0, roomEntryId, roomDbId);
+            ObjectGuid roomGuid = ObjectGuid::Create<HighGuid::Housing>(/*subType*/ 2, 0,
+                IsCustomPropertyInterior() ? RpsProperty::Wmo::RoomId : roomEntryId, roomDbId);
 
             Room& room = _rooms[roomGuid];
             room.Guid = roomGuid;
@@ -213,7 +269,13 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
         } while (rooms->NextRow());
     }
 
-    // Runtime fixup for houses saved by older builds: ensure the entry hall and a visual room exist.
+    // A property already has a separately validated layout. Never migrate it to the native starter layout.
+    if (_propertyId)
+    {
+        if (!HasValidPropertyRooms())
+            return false;
+    }
+    else
     {
         // Migrate the exterior geobox room entry to the entry hall entry (the geobox entry is exterior-plot only).
         // 12.1 starters legitimately hold BOTH base entries, so only a save that lacks an entry hall
@@ -323,10 +385,15 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
 
             uint64 decorDbId = fields[0].GetUInt64();
             uint32 decorEntryId = fields[1].GetUInt32();
+            std::string sourceValue = fields[17].GetString();
+            // Rebuild the same client GUID for the owner and guest snapshots.
+            // The database and all HousingMgr lookups keep the native entry.
+            uint32 const clientEntry = _propertyId && sourceValue == RpsCollection::HomeScene::Source
+                ? RpsWorldDecor::Plot::HomeDecor(decorEntryId) : decorEntryId;
             ObjectGuid decorGuid = ObjectGuid::Create<HighGuid::Housing>(
                 /*subType*/ 1,
                 /*arg1*/ sRealmList->GetCurrentRealmId().Realm,
-                /*arg2*/ decorEntryId,
+                /*arg2*/ clientEntry,
                 decorDbId);
 
             PlacedDecor& placed = _placedDecor[decorGuid];
@@ -352,10 +419,14 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
                 if (auto itr = roomGuidByDbId.find(roomDbId); itr != roomGuidByDbId.end())
                     placed.RoomGuid = itr->second;
             }
+            if (_propertyId && (placed.RoomGuid.IsEmpty() || (IsCustomPropertyInterior() &&
+                !IsInsidePropertyInterior(Position(placed.PosX, placed.PosY, placed.PosZ)))))
+                return false;
+
             placed.Locked = fields[14].GetUInt8() != 0;
             placed.PlacementTime = static_cast<time_t>(fields[15].GetUInt64());
             placed.SourceType = fields[16].GetUInt8();
-            placed.SourceValue = fields[17].GetString();
+            placed.SourceValue = std::move(sourceValue);
             if (uint64 petCounter = fields[18].GetUInt64())
                 placed.PetGuid = ObjectGuid::Create<HighGuid::BattlePet>(petCounter);
             placed.PetFlag = fields[19].GetUInt8();
@@ -363,7 +434,7 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
                 pendingParents.emplace_back(placed.Guid, parentCounter);
 
             uint64 expected = s_nextDecorDbId.load();
-            while (decorDbId >= expected && !s_nextDecorDbId.compare_exchange_weak(expected, decorDbId + 1))
+            while (decorDbId < PROPERTY_STORAGE_BASE && decorDbId >= expected && !s_nextDecorDbId.compare_exchange_weak(expected, decorDbId + 1))
                 ;
         } while (decor->NextRow());
     }
@@ -372,14 +443,25 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
     for (auto const& [childGuid, parentCounter] : pendingParents)
         if (auto itr = _placedDecor.find(childGuid); itr != _placedDecor.end())
             for (auto const& [candidateGuid, candidate] : _placedDecor)
-                if (candidateGuid.GetCounter() == parentCounter)
+                if (GetDecorDbId(candidateGuid) == parentCounter)
                 {
                     itr->second.ParentDecorGuid = candidateGuid;
                     break;
                 }
 
+    // A missing or cyclic link would otherwise corrupt a stack on the next save, move or removal.
+    if (_propertyId)
+        for (auto const& [childGuid, parentCounter] : pendingParents)
+        {
+            PlacedDecor const& child = _placedDecor.at(childGuid);
+            if (GetDecorDbId(child.ParentDecorGuid) != parentCounter ||
+                HomeGuard::Managed(*this, childGuid) || HomeGuard::Managed(*this, child.ParentDecorGuid) ||
+                !CanAttachPropertyDecor(childGuid, child.ParentDecorGuid, child.RoomGuid))
+                return false;
+        }
+
     // Load fixtures
-    if (fixtures)
+    if (!_propertyId && fixtures)
     {
         do
         {
@@ -400,8 +482,8 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
             {
                 TC_LOG_INFO("housing", "Housing::LoadFromDB: dropping fixture comp {} (wmo {}) on hook {} of wmo {}",
                     itr->second.OptionId, comp->HouseExteriorWmoDataID, itr->first, hookWmo);
-                CharacterDatabasePreparedStatement* del = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
-                del->setUInt64(0, _ownerGuid.GetCounter());
+                CharacterDatabasePreparedStatement* del = PrepareHousingStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
+                del->setUInt64(0, GetStorageKey());
                 del->setUInt32(1, itr->first);
                 CharacterDatabase.Execute(del);
                 itr = _fixtures.erase(itr);
@@ -412,20 +494,20 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
     }
 
     // A Small-only item facade saved on a bigger house: the client shows no base/roof style when the roots do not match the size.
-    if (_houseType && _houseSize > HOUSING_FIXTURE_SIZE_SMALL && !sHousingMgr.IsHouseSizeAvailableForType(_houseType, _houseSize))
+    if (!_propertyId && _houseType && _houseSize > HOUSING_FIXTURE_SIZE_SMALL && !sHousingMgr.IsHouseSizeAvailableForType(_houseType, _houseSize))
     {
         if (uint8 const size = sHousingMgr.GetLargestHouseSizeForType(_houseType, _houseSize - 1))
         {
             TC_LOG_INFO("housing", "Housing::LoadFromDB: house {} type {} has no size {}, shrinking to {}",
                 _houseGuid.ToString(), _houseType, _houseSize, size);
             _houseSize = size;
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_HOUSE_SIZE);
+            CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_HOUSE_SIZE);
             stmt->setUInt8(0, _houseSize);
-            stmt->setUInt64(1, _ownerGuid.GetCounter());
+            stmt->setUInt64(1, GetStorageKey());
             CharacterDatabase.Execute(stmt);
         }
     }
-    if (_houseSize >= HOUSING_FIXTURE_SIZE_SMALL)
+    if (!_propertyId && _houseSize >= HOUSING_FIXTURE_SIZE_SMALL)
         RemapFixturesForHouseSize(_houseSize);
 
     // Migration: houses created before fixture persistence may miss their starter roots (Base/Roof) or door.
@@ -445,7 +527,7 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
     }
     hasDoor = HasCurrentTypeDoor();
 
-    if ((!hasBaseRoot || !hasRoofRoot || !hasDoor) && _houseType != 0)
+    if (!_propertyId && (!hasBaseRoot || !hasRoofRoot || !hasDoor) && _houseType != 0)
     {
         TC_LOG_INFO("housing", "Housing::LoadFromDB: Missing starter fixtures (base={}, roof={}, door={}) for house {} - populating (migration)",
             hasBaseRoot, hasRoofRoot, hasDoor, _houseGuid.ToString());
@@ -453,23 +535,71 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
     }
 
     // Load catalog
-    if (catalog)
+    bool hasStoredDoor = false;
+    _nativeStockLoaded = _propertySnapshotAccount || NativeDyes::Load({ bool(_propertyId), GetStorageKey() }, _nativeStock, catalog);
+    if (catalog && (!_propertySnapshotAccount || IsCustomPropertyInterior()))
     {
         do
         {
             fields = catalog->Fetch();
+            if (catalog->GetFieldCount() > 4 && !fields[4].IsNull())
+            {
+                if (!_propertySnapshotAccount && !NativeDyes::LoadRow(_nativeStock, fields))
+                    _nativeStockLoaded = false;
+                continue;
+            }
 
             uint32 decorEntryId = fields[0].GetUInt32();
+            if (IsCustomPropertyInterior() && IsStarterDoorDecor(decorEntryId) && fields[1].GetUInt32())
+                hasStoredDoor = true;
+            if (_propertySnapshotAccount)
+                continue; // Only check whether the owner deliberately stored the door.
             CatalogEntry& entry = _catalog[decorEntryId];
             entry.DecorEntryId = decorEntryId;
             entry.Count = fields[1].GetUInt32();
             entry.SourceType = fields[2].GetUInt8();
             entry.SourceValue = fields[3].GetString();
+            if (_propertyId && entry.SourceValue == RpsCollection::HomeScene::Source)
+                return false; // Collection copies are never native catalog stock.
         } while (catalog->NextRow());
     }
 
+    // On rollback there may be no free variants because every copy is
+    // placed. Even after clearing all dyes, item and spell sources must
+    // still survive returning two copies of the same model.
+    _nativeDyeHistory = !_nativeStock.Empty();
+    if (NativeDyes::Ready() && !NativeDyes::Enabled() && !_nativeDyeHistory)
+    {
+        std::unordered_map<uint32, uint8> sources;
+        auto distinct = [&sources](auto const& copy)
+        {
+            if (copy.SourceType == DECOR_SOURCE_ITEM || copy.SourceType == DECOR_SOURCE_SPELL || !copy.SourceValue.empty())
+                return true;
+            auto [it, first] = sources.try_emplace(copy.DecorEntryId, copy.SourceType);
+            return !first && it->second != copy.SourceType;
+        };
+        for (auto const& [entry, stock] : _catalog)
+            if (distinct(stock))
+            {
+                _nativeDyeHistory = true;
+                break;
+            }
+        for (auto const& [guid, decor] : _placedDecor)
+            if (decor.SourceValue != RpsCollection::HomeScene::Source
+                && (decor.DyeSlots != std::array<uint32, MAX_HOUSING_DYE_SLOTS>{} || distinct(decor)))
+            {
+                _nativeDyeHistory = true;
+                break;
+            }
+    }
+    if (TracksNativeDyes() && !ValidateNativeStock())
+        _nativeStockLoaded = false;
+    if (!_nativeStockLoaded)
+        TC_LOG_ERROR("housing", "Housing::LoadFromDB: disabled inconsistent native catalog for house {}", _houseGuid.ToString());
+
     // Fixup: houses created before the catalog was populated start with the starter decor.
-    if (_catalog.empty() && !_houseGuid.IsEmpty() && _owner)
+    if (NativeStockReady() && !_propertyId && _catalog.empty() && !_houseGuid.IsEmpty() && _owner
+        && (!TracksNativeDyes() || _placedDecor.empty()))
     {
         // The house's neighborhood, not the loading character: another character of the account may be of the other faction.
         auto starterDecorWithQty = sHousingMgr.GetStarterDecorWithQuantities(GetNeighborhoodFaction() == NEIGHBORHOOD_FACTION_HORDE ? HORDE : ALLIANCE);
@@ -491,9 +621,9 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
                 CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
                 for (auto const& [entryId, entry] : _catalog)
                 {
-                    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_CATALOG);
+                    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_CATALOG);
                     uint8 idx = 0;
-                    stmt->setUInt64(idx++, _ownerGuid.GetCounter());
+                    stmt->setUInt64(idx++, GetStorageKey());
                     stmt->setUInt32(idx++, entry.DecorEntryId);
                     stmt->setUInt32(idx++, entry.Count);
                     stmt->setUInt8(idx++, entry.SourceType);
@@ -509,6 +639,9 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
 
     RecalculateBudgets();
 
+    if (IsCustomPropertyInterior() && !SeedPropertyDoors(hasStoredDoor))
+        return false;
+
     // FHousingStorage_C is NOT populated at login - the client only expects it on edit mode / REQUEST_STORAGE.
 
     SyncUpdateFields();
@@ -517,12 +650,11 @@ bool Housing::LoadFromDB(PreparedQueryResult housing, PreparedQueryResult decor,
 }
 
 // Single place binding the CHAR_INS_CHARACTER_HOUSING_DECOR column list, shared by every insert site.
-static void BindDecorInsert(CharacterDatabasePreparedStatement* stmt, ObjectGuid::LowType ownerGuid,
-    ObjectGuid decorGuid, Housing::PlacedDecor const& decor)
+void Housing::BindDecorInsert(CharacterDatabasePreparedStatement* stmt, ObjectGuid decorGuid, PlacedDecor const& decor) const
 {
     uint8 index = 0;
-    stmt->setUInt64(index++, ownerGuid);
-    stmt->setUInt64(index++, decorGuid.GetCounter());
+    stmt->setUInt64(index++, GetStorageKey());
+    stmt->setUInt64(index++, GetDecorDbId(decorGuid));
     stmt->setUInt32(index++, decor.DecorEntryId);
     stmt->setFloat(index++, decor.PosX);
     stmt->setFloat(index++, decor.PosY);
@@ -543,18 +675,33 @@ static void BindDecorInsert(CharacterDatabasePreparedStatement* stmt, ObjectGuid
     stmt->setString(index++, decor.SourceValue);
     stmt->setUInt64(index++, decor.PetGuid.IsEmpty() ? 0 : decor.PetGuid.GetCounter());
     stmt->setUInt8(index++, decor.PetFlag);
-    stmt->setUInt64(index++, decor.ParentDecorGuid.IsEmpty() ? 0 : decor.ParentDecorGuid.GetCounter());
+    stmt->setUInt64(index++, decor.ParentDecorGuid.IsEmpty() ? 0 : GetDecorDbId(decor.ParentDecorGuid));
 }
 
 void Housing::SaveToDB(CharacterDatabaseTransaction trans)
 {
-    ObjectGuid::LowType ownerGuid = _ownerGuid.GetCounter();
+    if (_propertySnapshotAccount || !NativeStockReady() || (!_propertyId && sHousingMgr.IsOwnerChanging(_ownerGuid)))
+        return;
 
-    DeleteFromDB(ownerGuid, trans);
+    ObjectGuid::LowType storageKey = GetStorageKey();
+
+    // Keep native rooms and stock durable during collection edits. Take the
+    // property lock before its child rows, in the same order as HomeWrite.
+    if (_propertyId && RpsCollection::HomesEnabled())
+        trans->PAppend("UPDATE rps_property SET propertyId=propertyId WHERE propertyId={}", storageKey);
+
+    bool skipStock = false;
+    uint64 const pendingDye = NativeDyes::TrackSave(*this, trans, &skipStock);
+    if (skipStock)
+        DeleteHousingScene(storageKey, _propertyId != 0, trans, 0, true);
+    else if (pendingDye)
+        DeleteHousingScene(storageKey, _propertyId != 0, trans, pendingDye);
+    else
+        DeleteHousingScene(storageKey, _propertyId != 0, trans);
 
     // Save main housing record
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING);
-    stmt->setUInt64(0, ownerGuid);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING);
+    stmt->setUInt64(0, storageKey);
     stmt->setUInt64(1, _houseGuid.GetCounter());
     stmt->setUInt64(2, _neighborhoodGuid.GetCounter());
     stmt->setUInt8(3, _plotIndex);
@@ -564,28 +711,37 @@ void Housing::SaveToDB(CharacterDatabaseTransaction trans)
     stmt->setUInt8(7, _exteriorLocked ? 1 : 0);
     stmt->setUInt8(8, _houseSize);
     stmt->setUInt32(9, _houseType);
-    stmt->setFloat(10, _housePosX);
-    stmt->setFloat(11, _housePosY);
-    stmt->setFloat(12, _housePosZ);
-    stmt->setFloat(13, _houseFacing);
-    stmt->setString(14, _houseName);
-    stmt->setString(15, _houseDescription);
+    // A full property save replaces the row but must preserve the scene's creation time.
+    uint8 field = 10;
+    if (_propertyId)
+        stmt->setUInt32(field++, _createTime);
+    stmt->setFloat(field++, _housePosX);
+    stmt->setFloat(field++, _housePosY);
+    stmt->setFloat(field++, _housePosZ);
+    stmt->setFloat(field++, _houseFacing);
+    stmt->setString(field++, _houseName);
+    stmt->setString(field, _houseDescription);
     trans->Append(stmt);
 
     // Save placed decor
     for (auto const& [guid, decor] : _placedDecor)
     {
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_DECOR);
-        BindDecorInsert(stmt, ownerGuid, guid, decor);
+        // Only the collection transaction may create, update or return this row.
+        if (skipStock || HomeGuard::Managed(*this, guid))
+            continue;
+        if (pendingDye && GetDecorDbId(guid) == pendingDye)
+            continue;
+        stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_DECOR);
+        BindDecorInsert(stmt, guid, decor);
         trans->Append(stmt);
     }
 
     // Save rooms
     for (auto const& [guid, room] : _rooms)
     {
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_ROOMS);
+        stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_ROOMS);
         uint8 index = 0;
-        stmt->setUInt64(index++, ownerGuid);
+        stmt->setUInt64(index++, storageKey);
         stmt->setUInt64(index++, guid.GetCounter());
         stmt->setUInt32(index++, room.RoomEntryId);
         stmt->setUInt32(index++, room.SlotIndex);
@@ -611,52 +767,46 @@ void Housing::SaveToDB(CharacterDatabaseTransaction trans)
         trans->Append(stmt);
     }
 
-    // Save fixtures
-    for (auto const& [pointId, fixture] : _fixtures)
+    if (!_propertyId)
     {
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
-        uint8 index = 0;
-        stmt->setUInt64(index++, ownerGuid);
-        stmt->setUInt32(index++, fixture.FixturePointId);
-        stmt->setUInt32(index++, fixture.OptionId);
-        trans->Append(stmt);
+        for (auto const& [pointId, fixture] : _fixtures)
+        {
+            stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
+            uint8 index = 0;
+            stmt->setUInt64(index++, storageKey);
+            stmt->setUInt32(index++, fixture.FixturePointId);
+            stmt->setUInt32(index++, fixture.OptionId);
+            trans->Append(stmt);
+        }
     }
 
-    // Save catalog
+    if (skipStock)
+        return;
+
+    // Only native stock belongs to the catalog. Collection offers are a
+    // temporary Account view, never an additional copy of a stored item.
     for (auto const& [entryId, entry] : _catalog)
     {
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_CATALOG);
+        if (_propertyId && entry.SourceValue == RpsCollection::HomeScene::Source)
+            continue;
+        stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_CATALOG);
         uint8 index = 0;
-        stmt->setUInt64(index++, ownerGuid);
+        stmt->setUInt64(index++, storageKey);
         stmt->setUInt32(index++, entry.DecorEntryId);
         stmt->setUInt32(index++, entry.Count);
         stmt->setUInt8(index++, entry.SourceType);
         stmt->setString(index++, entry.SourceValue);
         trans->Append(stmt);
     }
+    if (TracksNativeDyes())
+        NativeDyes::Save(trans, { bool(_propertyId), storageKey }, _nativeStock);
 }
 
 void Housing::DeleteFromDB(ObjectGuid::LowType ownerGuid, CharacterDatabaseTransaction trans)
 {
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING);
-    stmt->setUInt64(0, ownerGuid);
-    trans->Append(stmt);
-
-    stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_DECOR);
-    stmt->setUInt64(0, ownerGuid);
-    trans->Append(stmt);
-
-    stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_ROOMS);
-    stmt->setUInt64(0, ownerGuid);
-    trans->Append(stmt);
-
-    stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURES);
-    stmt->setUInt64(0, ownerGuid);
-    trans->Append(stmt);
-
-    stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_CATALOG);
-    stmt->setUInt64(0, ownerGuid);
-    trans->Append(stmt);
+    DeleteHousingScene(ownerGuid, false, trans);
+    if (NativeDyes::Ready())
+        NativeDyes::Save(trans, { false, ownerGuid }, {});
 }
 
 void Housing::SetEditorMode(HousingEditorMode mode)
@@ -706,6 +856,11 @@ void Housing::SetEditorMode(HousingEditorMode mode)
 
 HousingResult Housing::Create(ObjectGuid neighborhoodGuid, uint8 plotIndex)
 {
+    if (!NativeStockReady())
+        return HOUSING_RESULT_DB_ERROR;
+    if (_propertyId && (!neighborhoodGuid.IsEmpty() || plotIndex != 0 || !CanInitializeProperty()))
+        return HOUSING_RESULT_INVALID_HOUSE;
+
     if (!_houseGuid.IsEmpty())
         return HOUSING_RESULT_INVALID_HOUSE;
 
@@ -734,13 +889,27 @@ HousingResult Housing::Create(ObjectGuid neighborhoodGuid, uint8 plotIndex)
             _ownerGuid.ToString());
         bnetAccountId = static_cast<uint32>(_ownerGuid.GetCounter());
     }
-    Neighborhood const* neighborhood = sNeighborhoodMgr.GetNeighborhood(neighborhoodGuid);
-    _houseGuid = MakeHouseGuid(neighborhood ? neighborhood->GetNeighborhoodMapID() : 0, bnetAccountId);
+    if (_propertyId)
+        _houseGuid = MakeHouseGuid(_propertyProfileId, bnetAccountId);
+    else
+    {
+        Neighborhood const* neighborhood = sNeighborhoodMgr.GetNeighborhood(neighborhoodGuid);
+        _houseGuid = MakeHouseGuid(neighborhood ? neighborhood->GetNeighborhoodMapID() : 0, bnetAccountId);
+    }
 
     SyncUpdateFields();
 
     // Every new house starts with an entry hall room (the exterior geobox room is handled by SpawnRoomForPlot).
-    PlaceRoom(sHousingMgr.GetEntryHallRoomEntryId(), /*slotIndex*/ 0, /*orientation*/ 0, /*mirrored*/ false);
+    HousingResult entryResult = PlaceRoom(sHousingMgr.GetEntryHallRoomEntryId(), /*slotIndex*/ 0, /*orientation*/ 0, /*mirrored*/ false);
+    if (_propertyId)
+    {
+        if (entryResult != HOUSING_RESULT_SUCCESS)
+            return entryResult;
+
+        SeedPropertyCatalog();
+        if (IsCustomPropertyInterior())
+            return SeedPropertyDoors(false) ? HOUSING_RESULT_SUCCESS : HOUSING_RESULT_INVALID_DECOR_ITEM;
+    }
 
     // Also place a default visual room so the interior renders walls/floor/ceiling.
     uint32 visualRoom = sHousingMgr.GetDefaultVisualRoomEntry();
@@ -766,6 +935,8 @@ HousingResult Housing::Create(ObjectGuid neighborhoodGuid, uint8 plotIndex)
         }
 
         HousingResult visualResult = PlaceRoom(visualRoom, /*slotIndex*/ 1, /*orientation*/ 0, /*mirrored*/ false, nullptr, gridX, gridY);
+        if (_propertyId && visualResult != HOUSING_RESULT_SUCCESS)
+            return visualResult;
         if (visualResult == HOUSING_RESULT_SUCCESS)
         {
             TC_LOG_DEBUG("housing", "Housing::Create: Auto-placed visual room entry {} in slot 1 at grid ({}, {}) for player {}",
@@ -780,18 +951,24 @@ HousingResult Housing::Create(ObjectGuid neighborhoodGuid, uint8 plotIndex)
     }
     else
     {
+        if (_propertyId)
+            return HOUSING_RESULT_ROOM_NOT_FOUND;
         TC_LOG_ERROR("housing", "Housing::Create: No visual room entry found - interior will be empty for player {}",
             _owner->GetName());
     }
 
-    // Starter fixtures (Base + Roof) are persisted so spawning only reads what is stored.
-    PopulateStarterFixtures();
+    // A standalone interior has no facade. Its first write is the complete purchase transaction.
+    if (!_propertyId)
+        PopulateStarterFixtures();
 
     return HOUSING_RESULT_SUCCESS;
 }
 
 ObjectGuid Housing::GetPlotGuid() const
 {
+    if (_propertyId)
+        return ObjectGuid::Empty;
+
     // Deterministic PlotGUID: subType=2 encodes neighborhood + plot index
     return ObjectGuid::Create<HighGuid::Housing>(
         /*subType*/ 2,
@@ -800,14 +977,125 @@ ObjectGuid Housing::GetPlotGuid() const
         _neighborhoodGuid.GetCounter());
 }
 
-void Housing::Delete()
+namespace
 {
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-    DeleteFromDB(_ownerGuid.GetCounter(), trans);
-    CharacterDatabase.CommitTransaction(trans);
+    struct PlotPayment
+    {
+        ObjectGuid Payer;
+        ObjectGuid NeighborhoodGuid;
+        uint8 OldPlot, NewPlot;
+        std::function<void(Player*, bool)> Done;
+        bool Settled = false;
+        std::chrono::steady_clock::time_point CheckAt = std::chrono::steady_clock::time_point::max();
+    };
 
-    // Release the neighborhood plot so it becomes vacant and re-purchasable instead of being orphaned.
-    if (!_neighborhoodGuid.IsEmpty())
+    // WORLD only. A second character on the account can load the same house.
+    std::unordered_map<ObjectGuid, PlotPayment> PlotPayments;
+    AsyncCallbackProcessor<TransactionCallback> PlotWrites;
+    QueryCallbackProcessor PlotChecks;
+
+    void FinishPlotWrite(ObjectGuid owner, bool committed)
+    {
+        auto payment = PlotPayments.extract(owner);
+        if (payment.empty())
+            return;
+
+        Player* player = ObjectAccessor::FindConnectedPlayer(payment.mapped().Payer);
+        if (player && player->IsPayingForPlot(owner))
+            player->FinishPlotPayment(committed);
+        else
+            player = nullptr; // A new session loads the committed wallet from the database.
+        payment.mapped().Done(player, committed);
+    }
+}
+
+bool Housing::PaymentPending(ObjectGuid owner)
+{
+    return sHousingMgr.IsOwnerChanging(owner) || PlotPayments.contains(owner) || std::any_of(PlotPayments.begin(), PlotPayments.end(),
+        [owner](auto const& entry) { return entry.second.Payer == owner; });
+}
+
+void Housing::CommitPayment(CharacterDatabaseTransaction const& trans, ObjectGuid owner, ObjectGuid payer,
+    ObjectGuid neighborhood, uint8 oldPlot, uint8 newPlot, std::function<void(Player*, bool)> done)
+{
+    ASSERT(!PaymentPending(owner) && !PaymentPending(payer));
+    PlotPayments.emplace(owner, PlotPayment{ payer, neighborhood, oldPlot, newPlot, std::move(done) });
+    trans->RequireSession();
+    PlotWrites.AddCallback(CharacterDatabase.AsyncCommitTransaction(trans)).AfterComplete([owner](bool acknowledged)
+    {
+        if (acknowledged)
+            FinishPlotWrite(owner, true);
+        else
+            PlotPayments.at(owner).CheckAt = std::chrono::steady_clock::now();
+    });
+}
+
+void Housing::UpdatePayments()
+{
+    sHousingMgr.UpdateOwnerChanges();
+    PlotWrites.ProcessReadyCallbacks();
+    PlotChecks.ProcessReadyCallbacks();
+    auto const now = std::chrono::steady_clock::now();
+    for (auto& [owner, payment] : PlotPayments)
+    {
+        if (payment.CheckAt > now)
+            continue;
+
+        payment.CheckAt = std::chrono::steady_clock::time_point::max();
+        if (!payment.Settled)
+        {
+            // The original transaction holds the payer row through COMMIT.
+            // MariaDB ignores FOR UPDATE in autocommit. Wait on a DB worker
+            // in a separate transaction before interpreting an absent scene.
+            auto barrier = CharacterDatabase.BeginTransaction();
+            barrier->RequireSession();
+            barrier->PAppend("DO (SELECT guid FROM characters WHERE guid={} FOR UPDATE)", payment.Payer.GetCounter());
+            PlotWrites.AddCallback(CharacterDatabase.AsyncCommitTransaction(barrier)).AfterComplete([owner](bool settled)
+            {
+                PlotPayment& pending = PlotPayments.at(owner);
+                pending.Settled = settled;
+                pending.CheckAt = std::chrono::steady_clock::now() + (settled ? std::chrono::seconds(0) : std::chrono::seconds(3));
+            });
+            continue;
+        }
+
+        // A move keeps the same scene GUID. Both the scene and roster must
+        // agree on the old or the new plot before we can release the wallet.
+        std::string sql = Trinity::StringFormat(
+            "SELECT COALESCE((SELECT IF(neighborhoodGuid={},plotIndex,256) FROM character_housing WHERE guid={}),255),"
+            "COALESCE((SELECT plotIndex FROM neighborhood_members WHERE neighborhoodGuid={} AND playerGuid={}),255)",
+            payment.NeighborhoodGuid.GetCounter(), owner.GetCounter(), payment.NeighborhoodGuid.GetCounter(), owner.GetCounter());
+        PlotChecks.AddCallback(CharacterDatabase.AsyncQuery(sql.c_str()).WithCallback([owner](QueryResult result)
+        {
+            PlotPayment& pending = PlotPayments.at(owner);
+            if (result)
+            {
+                Field const* row = result->Fetch();
+                uint64 const plot = row[0].GetUInt64();
+                if (plot == row[1].GetUInt64() && (plot == pending.NewPlot || plot == pending.OldPlot))
+                    return FinishPlotWrite(owner, plot == pending.NewPlot);
+            }
+            pending.CheckAt = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        }));
+    }
+}
+
+void Housing::Delete(bool alreadyDeleted)
+{
+    // Plot deletion may never orphan a property. Its lifecycle belongs to the property registry.
+    if (_propertyId || (!alreadyDeleted && NativeMutationBlocked()))
+        return;
+
+    if (!alreadyDeleted)
+    {
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        DeleteFromDB(_ownerGuid.GetCounter(), trans);
+        CharacterDatabase.CommitTransaction(trans);
+    }
+
+    // The payment callback already released the claim. A second queued write
+    // could run after a new purchase on the same plot.
+    if (!alreadyDeleted && !_neighborhoodGuid.IsEmpty())
     {
         if (Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(_neighborhoodGuid))
             neighborhood->ReleasePlot(_ownerGuid);
@@ -826,9 +1114,15 @@ void Housing::Delete()
         for (auto const& [decorGuid, decor] : _placedDecor)
             ++placedCountByEntry[decor.DecorEntryId];
 
-        uint64 const catalogGuidBase = _ownerGuid.GetCounter() * STORAGE_GUID_OWNER_SCALE;
+        uint64 const catalogGuidBase = GetCatalogGuidBase();
         for (auto const& [entryId, entry] : _catalog)
         {
+            if (TracksNativeDyes())
+            {
+                for (uint32 slot : _nativeStock.Free(entryId, entry.Count, NativePlacedSlots(entryId)))
+                    account.RemoveHousingDecorStorageEntry(NativeGuid(entryId, slot));
+                continue;
+            }
             uint32 const placedOfType = placedCountByEntry.count(entryId) ? placedCountByEntry[entryId] : 0;
             for (uint32 i = 0; i < entry.Count + placedOfType; ++i)
             {
@@ -859,6 +1153,9 @@ void Housing::Delete()
     _rooms.clear();
     _fixtures.clear();
     _catalog.clear();
+    _nativeStock = {};
+    _nativeStockLoaded = true;
+    _nativeDyeHistory = false;
 }
 
 ObjectGuid Housing::GenerateDecorGuid(uint32 decorEntryId)
@@ -870,6 +1167,14 @@ ObjectGuid Housing::GenerateDecorGuid(uint32 decorEntryId)
 
 ObjectGuid Housing::StartPlacingNewDecor(uint32 catalogEntryId, HousingResult& result)
 {
+    if (!NativeStockReady() || TracksNativeDyes())
+    {
+        ObjectGuid const guid = MintStorageDecorInstance(catalogEntryId, result);
+        if (!guid.IsEmpty())
+            _pendingPlacements[guid] = catalogEntryId;
+        return guid;
+    }
+
     if (_houseGuid.IsEmpty())
     {
         result = HOUSING_RESULT_HOUSE_NOT_FOUND;
@@ -914,6 +1219,22 @@ static float GetDecorInitialScale(uint32 decorEntryId)
     return decorData && decorData->InitialScale >= 0.01f ? decorData->InitialScale : 1.0f;
 }
 
+static HousingResult ValidateDecorPosition(Housing const& house, uint32 entry, ObjectGuid room, float x, float y, float z)
+{
+    Position const target(x, y, z);
+    if (house.IsCustomPropertyInterior())
+    {
+        // The extracted island can extend past the generic 1024-yard guard.
+        // Only use a point as its own anchor after validating its room and world bounds.
+        if (HousingResult result = house.CheckInteriorDecorBounds(room, x, y, z); result != HOUSING_RESULT_SUCCESS)
+            return result;
+        return sHousingMgr.ValidateDecorPlacement(entry, target, target, house.GetLevel());
+    }
+
+    HousingResult result = sHousingMgr.ValidateDecorPlacement(entry, target, house.GetDecorPlacementAnchor(room), house.GetLevel());
+    return result == HOUSING_RESULT_SUCCESS ? house.CheckInteriorDecorBounds(room, x, y, z) : result;
+}
+
 HousingResult Housing::PlaceDecorWithGuid(ObjectGuid decorGuid, uint32 decorEntryId, float x, float y, float z,
     float rotX, float rotY, float rotZ, float rotW, ObjectGuid roomGuid, float scale,
     ObjectGuid parentDecorGuid /*= ObjectGuid::Empty*/)
@@ -921,17 +1242,18 @@ HousingResult Housing::PlaceDecorWithGuid(ObjectGuid decorGuid, uint32 decorEntr
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
+    if (NativeMutationBlocked())
+        return HOUSING_RESULT_TOO_MANY_REQUESTS;
+    if (HomeGuard::Pending(*this) || HomeGuard::Managed(*this, decorGuid) || HomeGuard::Managed(*this, parentDecorGuid)
+        || (_propertyId && RpsCollection::HousingCatalogEnabled() && RpsCollection::Catalog::IsOffer(decorGuid)))
+        return HOUSING_RESULT_INVALID_INTERACTION;
+
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
         !std::isfinite(rotX) || !std::isfinite(rotY) || !std::isfinite(rotZ) || !std::isfinite(rotW))
         return HOUSING_RESULT_BOUNDS_FAILURE_ROOM;
 
-    HousingResult validationResult = sHousingMgr.ValidateDecorPlacement(decorEntryId, Position(x, y, z),
-        GetDecorPlacementAnchor(roomGuid), _level);
-    if (validationResult != HOUSING_RESULT_SUCCESS)
-        return validationResult;
-
-    if (HousingResult boundsResult = CheckInteriorDecorBounds(roomGuid, x, y, z); boundsResult != HOUSING_RESULT_SUCCESS)
-        return boundsResult;
+    if (HousingResult result = ValidateDecorPosition(*this, decorEntryId, roomGuid, x, y, z); result != HOUSING_RESULT_SUCCESS)
+        return result;
 
     // The client always sends a non-Empty RoomGuid; exterior placements use the plot's base room identity,
     // routed to the exterior budget with the RoomGuid preserved as-sent.
@@ -984,9 +1306,17 @@ HousingResult Housing::PlaceDecorWithGuid(ObjectGuid decorGuid, uint32 decorEntr
     if (_placedDecor.contains(decorGuid))
         return HOUSING_RESULT_INVALID_DECOR_ITEM;
 
-    uint64 const clientDbId = decorGuid.GetCounter();
+    if (_propertyId && ((!TracksNativeDyes() && !OwnsPropertyDecorGuid(decorGuid, decorEntryId))
+        || !CanAttachPropertyDecor(decorGuid, parentDecorGuid, roomGuid)))
+        return HOUSING_RESULT_INVALID_DECOR_ITEM;
+
+    uint64 const clientDbId = GetDecorDbId(decorGuid);
+    NativeDyes::Copy copy;
+    if (HousingResult result = TakeNativeCopy(decorGuid, catalogItr->second, copy); result != HOUSING_RESULT_SUCCESS)
+        return result;
+
     uint64 expectedDbId = s_nextDecorDbId.load();
-    while (clientDbId >= expectedDbId && !s_nextDecorDbId.compare_exchange_weak(expectedDbId, clientDbId + 1))
+    while (clientDbId < PROPERTY_STORAGE_BASE && clientDbId >= expectedDbId && !s_nextDecorDbId.compare_exchange_weak(expectedDbId, clientDbId + 1))
         ;
 
     _pendingPlacements.erase(decorGuid);
@@ -1005,7 +1335,7 @@ HousingResult Housing::PlaceDecorWithGuid(ObjectGuid decorGuid, uint32 decorEntr
     decor.RotationW = rotW;
     // Place at the scale the client sent; dropping it would spawn resized decor bigger than the preview.
     decor.Scale = std::isfinite(scale) && scale >= MIN_DECOR_SCALE ? std::min(scale, MAX_DECOR_SCALE) : GetDecorInitialScale(decorEntryId);
-    decor.DyeSlots = {};
+    decor.DyeSlots = copy.Dyes;
     decor.RoomGuid = roomGuid;
     decor.ParentDecorGuid = parentDecorGuid;
     // A stack never crosses rooms: the child belongs to the parent's room regardless of the packet.
@@ -1013,9 +1343,8 @@ HousingResult Housing::PlaceDecorWithGuid(ObjectGuid decorGuid, uint32 decorEntr
         if (auto parentItr = _placedDecor.find(parentDecorGuid); parentItr != _placedDecor.end())
             decor.RoomGuid = parentItr->second.RoomGuid;
     decor.PlacementTime = GameTime::GetGameTime();
-    // Inherit acquisition source from catalog entry
-    decor.SourceType = catalogItr->second.SourceType;
-    decor.SourceValue = catalogItr->second.SourceValue;
+    decor.SourceType = copy.SourceType;
+    decor.SourceValue = std::move(copy.SourceValue);
 
     catalogItr->second.Count--;
     if (catalogItr->second.Count == 0)
@@ -1027,28 +1356,16 @@ HousingResult Housing::PlaceDecorWithGuid(ObjectGuid decorGuid, uint32 decorEntr
     else
         _interiorDecorWeightUsed += weightCost;
 
-    {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_DECOR);
-        BindDecorInsert(stmt, _ownerGuid.GetCounter(), decorGuid, decor);
-        CharacterDatabase.Execute(stmt);
-    }
-
-    {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_CATALOG_COUNT);
-        auto catItr = _catalog.find(decorEntryId);
-        stmt->setUInt32(0, catItr != _catalog.end() ? catItr->second.Count : 0);
-        stmt->setUInt64(1, _ownerGuid.GetCounter());
-        stmt->setUInt32(2, decorEntryId);
-        CharacterDatabase.Execute(stmt);
-    }
-
-    if (_owner->GetSession())
-        _owner->GetSession()->GetBattlenetAccount().SetHousingDecorStorageEntry(decorGuid, _houseGuid, decor.SourceType, decor.SourceValue,
-            isExterior ? std::optional<uint8>(HOUSING_DECOR_PLACED_PLOT) : std::nullopt);
+    PersistNativePlacement(decor, true);
+    if (_nativeDraft)
+        return HOUSING_RESULT_SUCCESS;
 
     // CriteriaType::PlaceDecor (270); miscValue1 = HouseDecor entry so decor-scoped conditions can discriminate.
-    _owner->UpdateCriteria(CriteriaType::PlaceDecor, decorEntryId);
-    sScriptMgr->OnPlayerHousingDecorAdd(_owner, decorEntryId);
+    if (!_propertyId)
+    {
+        _owner->UpdateCriteria(CriteriaType::PlaceDecor, decorEntryId);
+        sScriptMgr->OnPlayerHousingDecorAdd(_owner, decorEntryId);
+    }
 
     SyncUpdateFields();
     return HOUSING_RESULT_SUCCESS;
@@ -1057,6 +1374,14 @@ HousingResult Housing::PlaceDecorWithGuid(ObjectGuid decorGuid, uint32 decorEntr
 HousingResult Housing::PlaceDecor(uint32 decorEntryId, float x, float y, float z,
     float rotX, float rotY, float rotZ, float rotW, ObjectGuid roomGuid)
 {
+    if (NativeMutationBlocked() || HomeGuard::Pending(*this))
+        return HOUSING_RESULT_TOO_MANY_REQUESTS;
+
+    if (IsCustomPropertyInterior() && IsStarterDoorDecor(decorEntryId))
+        for (auto const& [guid, placed] : _placedDecor)
+            if (IsStarterDoorDecor(placed.DecorEntryId))
+                return HOUSING_RESULT_INVALID_DECOR_ITEM;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -1064,13 +1389,8 @@ HousingResult Housing::PlaceDecor(uint32 decorEntryId, float x, float y, float z
         !std::isfinite(rotX) || !std::isfinite(rotY) || !std::isfinite(rotZ) || !std::isfinite(rotW))
         return HOUSING_RESULT_BOUNDS_FAILURE_ROOM;
 
-    HousingResult validationResult = sHousingMgr.ValidateDecorPlacement(decorEntryId, Position(x, y, z),
-        GetDecorPlacementAnchor(roomGuid), _level);
-    if (validationResult != HOUSING_RESULT_SUCCESS)
-        return validationResult;
-
-    if (HousingResult boundsResult = CheckInteriorDecorBounds(roomGuid, x, y, z); boundsResult != HOUSING_RESULT_SUCCESS)
-        return boundsResult;
+    if (HousingResult result = ValidateDecorPosition(*this, decorEntryId, roomGuid, x, y, z); result != HOUSING_RESULT_SUCCESS)
+        return result;
 
     uint32 weightCost = sHousingMgr.GetDecorWeightCost(decorEntryId);
     bool const isExterior = IsExteriorDecorPlacement(roomGuid);
@@ -1111,11 +1431,19 @@ HousingResult Housing::PlaceDecor(uint32 decorEntryId, float x, float y, float z
     if (catalogItr == _catalog.end() || catalogItr->second.Count == 0)
         return HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
 
-    // Must use subType=1 (decor GUID format) - subType=0 returns ObjectGuid::Empty!
-    uint64 newDbId = GenerateDecorDbId();
-    ObjectGuid decorGuid = ObjectGuid::Create<HighGuid::Housing>(
-        /*subType*/ 1, /*arg1*/ sRealmList->GetCurrentRealmId().Realm,
-        /*arg2*/ decorEntryId, newDbId);
+    ObjectGuid decorGuid;
+    if (TracksNativeDyes())
+    {
+        HousingResult result;
+        decorGuid = MintStorageDecorInstance(decorEntryId, result);
+        if (result != HOUSING_RESULT_SUCCESS)
+            return result;
+    }
+    else
+        decorGuid = GenerateDecorGuid(decorEntryId);
+    NativeDyes::Copy copy;
+    if (HousingResult result = TakeNativeCopy(decorGuid, catalogItr->second, copy); result != HOUSING_RESULT_SUCCESS)
+        return result;
 
     NormalizeDecorRotation(rotX, rotY, rotZ, rotW);
 
@@ -1130,12 +1458,11 @@ HousingResult Housing::PlaceDecor(uint32 decorEntryId, float x, float y, float z
     decor.RotationZ = rotZ;
     decor.RotationW = rotW;
     decor.Scale = GetDecorInitialScale(decorEntryId);
-    decor.DyeSlots = {};
+    decor.DyeSlots = copy.Dyes;
     decor.RoomGuid = roomGuid;
     decor.PlacementTime = GameTime::GetGameTime();
-    // Inherit acquisition source from catalog entry
-    decor.SourceType = catalogItr->second.SourceType;
-    decor.SourceValue = catalogItr->second.SourceValue;
+    decor.SourceType = copy.SourceType;
+    decor.SourceValue = std::move(copy.SourceValue);
 
     catalogItr->second.Count--;
     if (catalogItr->second.Count == 0)
@@ -1147,29 +1474,48 @@ HousingResult Housing::PlaceDecor(uint32 decorEntryId, float x, float y, float z
     else
         _interiorDecorWeightUsed += weightCost;
 
-    // Immediate persist for crash safety
-    {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_DECOR);
-        BindDecorInsert(stmt, _ownerGuid.GetCounter(), decorGuid, decor);
-        CharacterDatabase.Execute(stmt);
-    }
-
-    {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_CATALOG_COUNT);
-        auto catItr = _catalog.find(decorEntryId);
-        stmt->setUInt32(0, catItr != _catalog.end() ? catItr->second.Count : 0);
-        stmt->setUInt64(1, _ownerGuid.GetCounter());
-        stmt->setUInt32(2, decorEntryId);
-        CharacterDatabase.Execute(stmt);
-    }
-
-    // Update account decor storage UpdateField (only if storage is populated - not during LoadFromDB)
-    if (_storagePopulated && _owner->GetSession())
-        _owner->GetSession()->GetBattlenetAccount().SetHousingDecorStorageEntry(decorGuid, _houseGuid, decor.SourceType, decor.SourceValue,
-            isExterior ? std::optional<uint8>(HOUSING_DECOR_PLACED_PLOT) : std::nullopt);
-
+    PersistNativePlacement(decor, _storagePopulated);
     SyncUpdateFields();
     return HOUSING_RESULT_SUCCESS;
+}
+
+void Housing::PersistNativePlacement(PlacedDecor const& decor, bool updateAccount)
+{
+    uint32 const decorEntryId = decor.DecorEntryId;
+    ObjectGuid const decorGuid = decor.Guid;
+    NativeBatch batch(*this);
+    CharacterDatabaseTransaction trans = _nativeBatch;
+    if (!trans && _propertyId)
+        trans = CharacterDatabase.BeginTransaction();
+    {
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_DECOR);
+        BindDecorInsert(stmt, decorGuid, decor);
+        CharacterDatabase.ExecuteOrAppend(trans, stmt);
+    }
+
+    {
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_CATALOG_COUNT);
+        auto catItr = _catalog.find(decorEntryId);
+        stmt->setUInt32(0, catItr != _catalog.end() ? catItr->second.Count : 0);
+        stmt->setUInt64(1, GetStorageKey());
+        stmt->setUInt32(2, decorEntryId);
+        CharacterDatabase.ExecuteOrAppend(trans, stmt);
+        if (_nativeDraft)
+            RpsWorldDecor::Links::Guard(trans);
+    }
+    if (_nativeBatch)
+        _nativeEntries.insert(decorEntryId);
+    else if (trans)
+        CharacterDatabase.CommitTransaction(trans);
+
+    if (!_nativeDraft && updateAccount && _owner->GetSession())
+    {
+        bool const isExterior = IsExteriorDecorPlacement(decor.RoomGuid);
+        _owner->GetSession()->GetBattlenetAccount().SetHousingDecorStorageEntry(decorGuid, _houseGuid, decor.SourceType, decor.SourceValue,
+            isExterior ? std::optional<uint8>(HOUSING_DECOR_PLACED_PLOT) : std::nullopt);
+        if (TracksNativeDyes())
+            _owner->GetSession()->GetBattlenetAccount().SetHousingDecorDyeSlots(decorGuid, decor.DyeSlots);
+    }
 }
 
 namespace
@@ -1195,6 +1541,45 @@ namespace
     }
 }
 
+// Reject the entire move before changing the first item if it would carry a child through a WMO boundary.
+bool Housing::IsPropertyStackInBounds(ObjectGuid guid, Position const& oldPos, Position const& newPos, QuaternionData const& rotation) const
+{
+    if (!IsCustomPropertyInterior())
+        return true;
+
+    struct Level
+    {
+        ObjectGuid Guid;
+        Position Old;
+        Position New;
+    };
+    std::vector<Level> pending = { { guid, oldPos, newPos } };
+    std::size_t visited = 0;
+    while (!pending.empty())
+    {
+        if (++visited > _placedDecor.size())
+            return false;
+
+        Level const level = pending.back();
+        pending.pop_back();
+        for (auto const& [childGuid, child] : _placedDecor)
+        {
+            if (child.ParentDecorGuid != level.Guid)
+                continue;
+
+            float dx = child.PosX - level.Old.GetPositionX();
+            float dy = child.PosY - level.Old.GetPositionY();
+            float dz = child.PosZ - level.Old.GetPositionZ();
+            RotateByQuat(dx, dy, dz, rotation);
+            Position const target(level.New.GetPositionX() + dx, level.New.GetPositionY() + dy, level.New.GetPositionZ() + dz);
+            if (!IsInsidePropertyInterior(target))
+                return false;
+            pending.push_back({ childGuid, Position(child.PosX, child.PosY, child.PosZ), target });
+        }
+    }
+    return true;
+}
+
 HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z,
     float rotX, float rotY, float rotZ, float rotW, float scale /*= 1.0f*/,
     ObjectGuid parentDecorGuid /*= ObjectGuid::Empty*/,
@@ -1217,14 +1602,12 @@ HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z
     if (itr == _placedDecor.end())
         return HOUSING_RESULT_DECOR_NOT_FOUND;
 
-    // Validate the move target like a placement so an item cannot be flung to arbitrary coordinates.
-    HousingResult validationResult = sHousingMgr.ValidateDecorPlacement(itr->second.DecorEntryId, Position(x, y, z),
-        GetDecorPlacementAnchor(itr->second.RoomGuid), _level);
-    if (validationResult != HOUSING_RESULT_SUCCESS)
-        return validationResult;
+    if (NativeMutationBlocked() || HomeGuard::BlocksStack(*this, decorGuid) || HomeGuard::Managed(*this, parentDecorGuid))
+        return HOUSING_RESULT_INVALID_INTERACTION;
 
-    if (HousingResult boundsResult = CheckInteriorDecorBounds(itr->second.RoomGuid, x, y, z); boundsResult != HOUSING_RESULT_SUCCESS)
-        return boundsResult;
+    // Validate the move target like a placement so an item cannot be flung to arbitrary coordinates.
+    if (HousingResult result = ValidateDecorPosition(*this, itr->second.DecorEntryId, itr->second.RoomGuid, x, y, z); result != HOUSING_RESULT_SUCCESS)
+        return result;
 
     // excludeGuid skips the decor being moved so an in-place nudge never collides with itself.
     if (HousingResult overlap = CheckLightOverlap(itr->second.DecorEntryId, x, y, z,
@@ -1244,6 +1627,10 @@ HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z
     QuaternionData const invOldRot(-oldRot.x, -oldRot.y, -oldRot.z, oldRot.w);
     QuaternionData const stackRotation = QuatMultiply(newRot, invOldRot);
 
+    if (_propertyId && (!CanAttachPropertyDecor(decorGuid, parentDecorGuid, decor.RoomGuid)
+        || !IsPropertyStackInBounds(decorGuid, oldPos, Position(x, y, z), stackRotation)))
+        return HOUSING_RESULT_BOUNDS_FAILURE_ROOM;
+
     // The client's AttachParentGuid is the full truth: empty means the drop broke the stack link.
     bool const parentChanged = parentDecorGuid != decor.ParentDecorGuid;
     if (parentChanged)
@@ -1257,8 +1644,9 @@ HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z
     decor.RotationW = rotW;
     decor.Scale = scale;
 
-    // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
+    // A placed stack and its attachment links must move together.
+    CharacterDatabaseTransaction trans = _propertyId ? CharacterDatabase.BeginTransaction() : nullptr;
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
     stmt->setFloat(0, x);
     stmt->setFloat(1, y);
     stmt->setFloat(2, z);
@@ -1267,17 +1655,17 @@ HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z
     stmt->setFloat(5, rotZ);
     stmt->setFloat(6, rotW);
     stmt->setFloat(7, scale);
-    stmt->setUInt64(8, _ownerGuid.GetCounter());
-    stmt->setUInt64(9, decorGuid.GetCounter());
-    CharacterDatabase.Execute(stmt);
+    stmt->setUInt64(8, GetStorageKey());
+    stmt->setUInt64(9, GetDecorDbId(decorGuid));
+    CharacterDatabase.ExecuteOrAppend(trans, stmt);
 
     if (parentChanged)
     {
-        CharacterDatabasePreparedStatement* parentStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_PARENT);
-        parentStmt->setUInt64(0, decor.ParentDecorGuid.GetCounter());
-        parentStmt->setUInt64(1, _ownerGuid.GetCounter());
-        parentStmt->setUInt64(2, decorGuid.GetCounter());
-        CharacterDatabase.Execute(parentStmt);
+        CharacterDatabasePreparedStatement* parentStmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_PARENT);
+        parentStmt->setUInt64(0, GetDecorDbId(decor.ParentDecorGuid));
+        parentStmt->setUInt64(1, GetStorageKey());
+        parentStmt->setUInt64(2, GetDecorDbId(decorGuid));
+        CharacterDatabase.ExecuteOrAppend(trans, parentStmt);
     }
 
     // Transform the stack level by level: each child rides its own parent's old->new placement.
@@ -1315,7 +1703,7 @@ HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z
             child.RotationZ = turned.z;
             child.RotationW = turned.w;
 
-            CharacterDatabasePreparedStatement* childStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
+            CharacterDatabasePreparedStatement* childStmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
             childStmt->setFloat(0, child.PosX);
             childStmt->setFloat(1, child.PosY);
             childStmt->setFloat(2, child.PosZ);
@@ -1324,9 +1712,9 @@ HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z
             childStmt->setFloat(5, child.RotationZ);
             childStmt->setFloat(6, child.RotationW);
             childStmt->setFloat(7, child.Scale);
-            childStmt->setUInt64(8, _ownerGuid.GetCounter());
-            childStmt->setUInt64(9, childGuid.GetCounter());
-            CharacterDatabase.Execute(childStmt);
+            childStmt->setUInt64(8, GetStorageKey());
+            childStmt->setUInt64(9, GetDecorDbId(childGuid));
+            CharacterDatabase.ExecuteOrAppend(trans, childStmt);
 
             if (movedChildren)
                 movedChildren->push_back(childGuid);
@@ -1334,8 +1722,55 @@ HousingResult Housing::MoveDecor(ObjectGuid decorGuid, float x, float y, float z
         }
     }
 
+    if (trans)
+        CharacterDatabase.CommitTransaction(trans);
     SyncUpdateFields();
     return HOUSING_RESULT_SUCCESS;
+}
+
+bool Housing::StageNativeReturns(std::vector<ObjectGuid> const& removed)
+{
+    // Validate the entire stack before changing budgets, stock or placement.
+    // An old server-generated GUID has no catalog slot. Reserve existing free
+    // and placed slots first so such a return cannot displace another copy.
+    NativeDyes::Stock staged;
+    std::map<uint32, std::set<uint32>> occupied;
+    for (ObjectGuid guid : removed)
+    {
+        auto const& decor = _placedDecor.at(guid);
+        uint32 const entry = decor.DecorEntryId;
+        auto [it, first] = occupied.try_emplace(entry);
+        auto& used = it->second;
+        if (first)
+        {
+            used = NativePlacedSlots(entry);
+            auto const cat = _catalog.find(entry);
+            uint32 const count = cat == _catalog.end() ? 0 : cat->second.Count;
+            if (!_nativeStock.Valid(entry, count, used))
+                return false;
+            auto const free = _nativeStock.Free(entry, count, used);
+            used.insert(free.begin(), free.end());
+        }
+        auto slot = NativeSlot(guid, entry, true);
+        if (!slot)
+        {
+            if (used.size() == NativeDyes::Stock::SlotLimit)
+                return false;
+            uint32 next = 0;
+            while (used.contains(next))
+                ++next;
+            used.insert(next);
+            slot = next;
+        }
+        if (!staged.Put(entry, *slot, { decor.SourceType, decor.SourceValue, decor.DyeSlots }))
+            return false;
+    }
+
+    for (auto const& [entry, copies] : staged.All())
+        for (auto const& [slot, copy] : copies)
+            _nativeStock.Put(entry, slot, copy);
+    _nativeDyeHistory = true;
+    return true;
 }
 
 HousingResult Housing::RemoveDecor(ObjectGuid decorGuid, std::vector<RemovedDecor>* removedChildren /*= nullptr*/)
@@ -1346,6 +1781,24 @@ HousingResult Housing::RemoveDecor(ObjectGuid decorGuid, std::vector<RemovedDeco
     auto itr = _placedDecor.find(decorGuid);
     if (itr == _placedDecor.end())
         return HOUSING_RESULT_DECOR_NOT_FOUND;
+
+    if (NativeMutationBlocked())
+        return HOUSING_RESULT_TOO_MANY_REQUESTS;
+    if (HomeGuard::BlocksStack(*this, decorGuid))
+        return HOUSING_RESULT_INVALID_INTERACTION;
+
+    std::vector<ObjectGuid> stack{ decorGuid };
+    for (size_t i = 0; i < stack.size(); ++i)
+        for (auto const& [childGuid, child] : _placedDecor)
+            if (child.ParentDecorGuid == stack[i])
+            {
+                if (stack.size() >= _placedDecor.size())
+                    return HOUSING_RESULT_INVALID_INTERACTION; // Cycle in old data.
+                stack.push_back(childGuid);
+            }
+    bool const track = TracksNativeDyes();
+    if (track && !StageNativeReturns(stack))
+        return HOUSING_RESULT_INVALID_INTERACTION;
 
     // Lock only prevents OTHER editors from modifying; the owner can always remove their own decor.
 
@@ -1371,33 +1824,53 @@ HousingResult Housing::RemoveDecor(ObjectGuid decorGuid, std::vector<RemovedDeco
     CatalogEntry& catEntry = _catalog[decorEntryId];
     catEntry.DecorEntryId = decorEntryId;
     catEntry.Count++;
-    if (itr->second.SourceType != DECOR_SOURCE_STANDARD || !itr->second.SourceValue.empty())
+    if (!track && (itr->second.SourceType != DECOR_SOURCE_STANDARD || !itr->second.SourceValue.empty()))
     {
         catEntry.SourceType = itr->second.SourceType;
         catEntry.SourceValue = itr->second.SourceValue;
     }
 
-    // Removing a stack's root returns everything standing on it to storage as well.
-    std::vector<ObjectGuid> descendants;
-    {
-        std::vector<ObjectGuid> level = { decorGuid };
-        while (!level.empty())
-        {
-            ObjectGuid parent = level.back();
-            level.pop_back();
-            for (auto& [childGuid, child] : _placedDecor)
-                if (child.ParentDecorGuid == parent)
-                {
-                    descendants.push_back(childGuid);
-                    level.push_back(childGuid);
-                }
-        }
-    }
-
     _placedDecor.erase(itr);
 
-    for (ObjectGuid childGuid : descendants)
+    NativeBatch batch(*this);
+    CharacterDatabaseTransaction trans = _nativeBatch;
+    if (!trans && _propertyId)
+        trans = CharacterDatabase.BeginTransaction();
+    auto persistRemoval = [&](ObjectGuid removedGuid, CatalogEntry const& stock)
     {
+        CharacterDatabasePreparedStatement* del = PrepareHousingStatement(CHAR_DEL_CHARACTER_HOUSING_DECOR_SINGLE);
+        del->setUInt64(0, GetStorageKey());
+        del->setUInt64(1, GetDecorDbId(removedGuid));
+        CharacterDatabase.ExecuteOrAppend(trans, del);
+        if (_nativeDraft)
+            RpsWorldDecor::Links::Guard(trans);
+
+        if (track)
+            _nativeEntries.insert(stock.DecorEntryId);
+        if (trans)
+        {
+            // A full save omits depleted stock. Returning its first copy must recreate that row.
+            CharacterDatabasePreparedStatement* restore = PrepareHousingStatement(CHAR_REP_CHARACTER_HOUSING_CATALOG);
+            restore->setUInt64(0, GetStorageKey());
+            restore->setUInt32(1, stock.DecorEntryId);
+            restore->setUInt32(2, stock.Count);
+            restore->setUInt8(3, stock.SourceType);
+            restore->setString(4, stock.SourceValue);
+            trans->Append(restore);
+        }
+        else
+        {
+            CharacterDatabasePreparedStatement* update = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_CATALOG_COUNT);
+            update->setUInt32(0, stock.Count);
+            update->setUInt64(1, GetStorageKey());
+            update->setUInt32(2, stock.DecorEntryId);
+            CharacterDatabase.Execute(update);
+        }
+    };
+
+    for (size_t i = 1; i < stack.size(); ++i)
+    {
+        ObjectGuid const childGuid = stack[i];
         auto childItr = _placedDecor.find(childGuid);
         if (childItr == _placedDecor.end())
             continue;
@@ -1414,7 +1887,7 @@ HousingResult Housing::RemoveDecor(ObjectGuid decorGuid, std::vector<RemovedDeco
         CatalogEntry& childCat = _catalog[childEntryId];
         childCat.DecorEntryId = childEntryId;
         childCat.Count++;
-        if (childSourceType != DECOR_SOURCE_STANDARD || !childSourceValue.empty())
+        if (!track && (childSourceType != DECOR_SOURCE_STANDARD || !childSourceValue.empty()))
         {
             childCat.SourceType = childSourceType;
             childCat.SourceValue = childSourceValue;
@@ -1422,22 +1895,16 @@ HousingResult Housing::RemoveDecor(ObjectGuid decorGuid, std::vector<RemovedDeco
 
         _placedDecor.erase(childItr);
 
-        CharacterDatabasePreparedStatement* childDel = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_DECOR_SINGLE);
-        childDel->setUInt64(0, _ownerGuid.GetCounter());
-        childDel->setUInt64(1, childGuid.GetCounter());
-        CharacterDatabase.Execute(childDel);
+        persistRemoval(childGuid, childCat);
 
-        CharacterDatabasePreparedStatement* childCatStmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_CATALOG_COUNT);
-        childCatStmt->setUInt32(0, _catalog[childEntryId].Count);
-        childCatStmt->setUInt64(1, _ownerGuid.GetCounter());
-        childCatStmt->setUInt32(2, childEntryId);
-        CharacterDatabase.Execute(childCatStmt);
-
-        if (_storagePopulated && _owner->GetSession())
+        if (!_nativeDraft && _storagePopulated && _owner->GetSession())
             _owner->GetSession()->GetBattlenetAccount().RemoveHousingDecorStorageEntry(childGuid);
 
-        _owner->UpdateCriteria(CriteriaType::RemoveDecor, childEntryId);
-        sScriptMgr->OnPlayerHousingDecorRemove(_owner, childEntryId);
+        if (!_nativeDraft && !_propertyId)
+        {
+            _owner->UpdateCriteria(CriteriaType::RemoveDecor, childEntryId);
+            sScriptMgr->OnPlayerHousingDecorRemove(_owner, childEntryId);
+        }
 
         if (removedChildren)
         {
@@ -1449,29 +1916,22 @@ HousingResult Housing::RemoveDecor(ObjectGuid decorGuid, std::vector<RemovedDeco
         }
     }
 
-    // Immediate persist for crash safety
-    {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_DECOR_SINGLE);
-        stmt->setUInt64(0, _ownerGuid.GetCounter());
-        stmt->setUInt64(1, decorGuid.GetCounter());
-        CharacterDatabase.Execute(stmt);
-    }
-
-    {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_CATALOG_COUNT);
-        stmt->setUInt32(0, _catalog[decorEntryId].Count);
-        stmt->setUInt64(1, _ownerGuid.GetCounter());
-        stmt->setUInt32(2, decorEntryId);
-        CharacterDatabase.Execute(stmt);
-    }
+    persistRemoval(decorGuid, _catalog.at(decorEntryId));
+    if (_nativeDraft)
+        return HOUSING_RESULT_SUCCESS;
+    if (trans && !_nativeBatch)
+        CharacterDatabase.CommitTransaction(trans);
 
     // Remove from account decor storage UpdateField (only if storage is populated)
     if (_storagePopulated && _owner->GetSession())
         _owner->GetSession()->GetBattlenetAccount().RemoveHousingDecorStorageEntry(decorGuid);
 
     // CriteriaType::RemoveDecor (271, "Remove any decor"); miscValue1 = the HouseDecor entry removed.
-    _owner->UpdateCriteria(CriteriaType::RemoveDecor, decorEntryId);
-    sScriptMgr->OnPlayerHousingDecorRemove(_owner, decorEntryId);
+    if (!_propertyId)
+    {
+        _owner->UpdateCriteria(CriteriaType::RemoveDecor, decorEntryId);
+        sScriptMgr->OnPlayerHousingDecorRemove(_owner, decorEntryId);
+    }
 
     SyncUpdateFields();
     return HOUSING_RESULT_SUCCESS;
@@ -1485,6 +1945,9 @@ HousingResult Housing::CommitDecorDyes(ObjectGuid decorGuid, std::array<uint32, 
     auto itr = _placedDecor.find(decorGuid);
     if (itr == _placedDecor.end())
         return HOUSING_RESULT_DECOR_NOT_FOUND;
+
+    if (NativeMutationBlocked() || HomeGuard::Pending(*this) || HomeGuard::Managed(*this, decorGuid))
+        return HOUSING_RESULT_INVALID_INTERACTION;
 
     // A color of 0 clears the slot; each newly dyed slot consumes one DyeColor.ItemID from the bags.
     std::map<uint32, uint32> dyeItems; // itemId -> count
@@ -1510,19 +1973,22 @@ HousingResult Housing::CommitDecorDyes(ObjectGuid decorGuid, std::array<uint32, 
         _owner->DestroyItemCount(itemId, count, true);
 
     itr->second.DyeSlots = dyeSlots;
+    if (NativeDyes::Ready() && dyeSlots != std::array<uint32, MAX_HOUSING_DYE_SLOTS>{})
+        _nativeDyeHistory = true;
 
     // The account storage entry carries the dyes too (FHousingStorage_C Decor[guid].DyeSlots).
     if (_owner->GetSession())
         _owner->GetSession()->GetBattlenetAccount().SetHousingDecorDyeSlots(decorGuid, dyeSlots);
 
     // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_DYES);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_DYES);
     stmt->setUInt32(0, dyeSlots[0]);
     stmt->setUInt32(1, dyeSlots[1]);
     stmt->setUInt32(2, dyeSlots[2]);
-    stmt->setUInt64(3, _ownerGuid.GetCounter());
-    stmt->setUInt64(4, decorGuid.GetCounter());
-    CharacterDatabase.Execute(stmt);
+    stmt->setUInt64(3, GetStorageKey());
+    stmt->setUInt64(4, GetDecorDbId(decorGuid));
+    NativeBatch batch(*this);
+    CharacterDatabase.ExecuteOrAppend(_nativeBatch, stmt);
 
     SyncUpdateFields();
     return HOUSING_RESULT_SUCCESS;
@@ -1534,16 +2000,30 @@ HousingResult Housing::SetDecorLocked(ObjectGuid decorGuid, bool locked)
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
     auto itr = _placedDecor.find(decorGuid);
+    bool const tracked = TracksNativeDyes();
+    if (tracked)
+    {
+        // HousingDecorShared.isLocked is another editor's selection. Do not
+        // persist a new selection or expose an uncommitted draft to the map.
+        if ((!_propertyId && sHousingMgr.IsOwnerChanging(_ownerGuid)) || (locked && NativeMutationBlocked())
+            || !NativeDyes::Selection(*this, decorGuid, locked))
+            return itr == _placedDecor.end() ? HOUSING_RESULT_DECOR_NOT_FOUND : HOUSING_RESULT_INVALID_INTERACTION;
+        if (!locked && itr != _placedDecor.end())
+            itr->second.Locked = false;
+        return HOUSING_RESULT_SUCCESS;
+    }
     if (itr == _placedDecor.end())
         return HOUSING_RESULT_DECOR_NOT_FOUND;
+    if (NativeMutationBlocked() || HomeGuard::Pending(*this) || HomeGuard::Managed(*this, decorGuid))
+        return HOUSING_RESULT_INVALID_INTERACTION;
 
     itr->second.Locked = locked;
 
     // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_LOCKED);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_LOCKED);
     stmt->setUInt8(0, locked ? 1 : 0);
-    stmt->setUInt64(1, _ownerGuid.GetCounter());
-    stmt->setUInt64(2, decorGuid.GetCounter());
+    stmt->setUInt64(1, GetStorageKey());
+    stmt->setUInt64(2, GetDecorDbId(decorGuid));
     CharacterDatabase.Execute(stmt);
 
     SyncUpdateFields();
@@ -1559,15 +2039,18 @@ HousingResult Housing::SetDecorPet(ObjectGuid decorGuid, ObjectGuid petGuid, uin
     if (itr == _placedDecor.end())
         return HOUSING_RESULT_DECOR_NOT_FOUND;
 
+    if (NativeMutationBlocked() || HomeGuard::Pending(*this) || HomeGuard::Managed(*this, decorGuid))
+        return HOUSING_RESULT_INVALID_INTERACTION;
+
     itr->second.PetGuid = petGuid;
     itr->second.PetFlag = petFlag;
 
     // Immediate targeted persist for crash safety (mirrors SetDecorLocked).
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_PET);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_PET);
     stmt->setUInt64(0, petGuid.IsEmpty() ? 0 : petGuid.GetCounter());
     stmt->setUInt8(1, petFlag);
-    stmt->setUInt64(2, _ownerGuid.GetCounter());
-    stmt->setUInt64(3, decorGuid.GetCounter());
+    stmt->setUInt64(2, GetStorageKey());
+    stmt->setUInt64(3, GetDecorDbId(decorGuid));
     CharacterDatabase.Execute(stmt);
 
     SyncUpdateFields();
@@ -1583,6 +2066,9 @@ HousingResult Housing::ResetDecor(uint8 scope, uint32* outRemoved /*= nullptr*/)
     if (scope != 1 && scope != 2)
         return HOUSING_RESULT_GENERIC_FAILURE;
 
+    if (NativeMutationBlocked() || HomeGuard::Pending(*this))
+        return HOUSING_RESULT_TOO_MANY_REQUESTS;
+
     bool wantExterior = (scope == 2);
 
     // Snapshot the matching guids first - RemoveDecor mutates _placedDecor.
@@ -1591,10 +2077,15 @@ HousingResult Housing::ResetDecor(uint8 scope, uint32* outRemoved /*= nullptr*/)
     for (auto const& [guid, decor] : _placedDecor)
     {
         if (IsExteriorDecorPlacement(decor.RoomGuid) == wantExterior)
+        {
+            if (HomeGuard::Managed(*this, guid))
+                return HOUSING_RESULT_INVALID_INTERACTION;
             toRemove.push_back(guid);
+        }
     }
 
     uint32 removed = 0;
+    NativeBatch batch(*this);
     for (ObjectGuid const& guid : toRemove)
     {
         // RemoveDecor refunds budget, returns the item to the catalog and deletes the DB row per item.
@@ -1628,6 +2119,10 @@ std::vector<Housing::PlacedDecor const*> Housing::GetAllPlacedDecor() const
 
 HousingResult Housing::PlaceRoom(uint32 roomEntryId, uint32 slotIndex, uint32 orientation, bool mirrored, ObjectGuid* outRoomGuid, int32 gridX, int32 gridY, int32 floorIndex)
 {
+    if (IsCustomPropertyInterior() && (!_rooms.empty() || roomEntryId != sHousingMgr.GetEntryHallRoomEntryId()
+        || slotIndex || orientation || mirrored || gridX || gridY || floorIndex))
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -1679,7 +2174,8 @@ HousingResult Housing::PlaceRoom(uint32 roomEntryId, uint32 slotIndex, uint32 or
 
     // arg2=roomEntryId matches the retail Housing GUID format
     uint64 newDbId = GenerateRoomDbId();
-    ObjectGuid roomGuid = ObjectGuid::Create<HighGuid::Housing>(/*subType*/ 2, 0, roomEntryId, newDbId);
+    ObjectGuid roomGuid = ObjectGuid::Create<HighGuid::Housing>(/*subType*/ 2, 0,
+        IsCustomPropertyInterior() ? RpsProperty::Wmo::RoomId : roomEntryId, newDbId);
 
     Room& room = _rooms[roomGuid];
     room.Guid = roomGuid;
@@ -1705,6 +2201,9 @@ HousingResult Housing::PlaceRoom(uint32 roomEntryId, uint32 slotIndex, uint32 or
 
 HousingResult Housing::RemoveRoom(ObjectGuid roomGuid)
 {
+    if (IsCustomPropertyInterior() || NativeMutationBlocked() || HomeGuard::Pending(*this))
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -1735,14 +2234,19 @@ HousingResult Housing::RemoveRoom(ObjectGuid roomGuid)
         if (decor.RoomGuid != roomGuid)
             continue;
 
+        if (HomeGuard::Managed(*this, guid))
+            return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
         if (IsStarterDoorDecor(decor.DecorEntryId))
             doorGuids.push_back(guid);
         else
             decorToRemove.push_back(guid);
     }
+    NativeBatch batch(*this);
     for (ObjectGuid const& decorGuid : decorToRemove)
     {
-        RemoveDecor(decorGuid);
+        if (_placedDecor.contains(decorGuid) && RemoveDecor(decorGuid) != HOUSING_RESULT_SUCCESS)
+            return HOUSING_RESULT_ROOM_UPDATE_FAILED;
     }
 
     // Refund room WeightCost budget
@@ -1788,6 +2292,9 @@ HousingResult Housing::RemoveRoom(ObjectGuid roomGuid)
 
 HousingResult Housing::RotateRoom(ObjectGuid roomGuid, bool clockwise)
 {
+    if (IsCustomPropertyInterior())
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -1806,6 +2313,9 @@ HousingResult Housing::RotateRoom(ObjectGuid roomGuid, bool clockwise)
     std::vector<Room const*> column = GetStairwellColumn(room);
     if (column.empty())
         column.push_back(&room);
+
+    if (NativeMutationBlocked() || HomeGuard::BlocksColumn(*this, column))
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
 
     auto attachedRooms = [](Room const& r, std::vector<Room const*> const& layout)
     {
@@ -1932,7 +2442,7 @@ void Housing::SetRoomPlacement(Room& room, int32 gridX, int32 gridY, uint32 orie
         decor.RotationZ = cz * qz + sz * qw;
         decor.RotationW = cz * qw - sz * qz;
 
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
         stmt->setFloat(0, decor.PosX);
         stmt->setFloat(1, decor.PosY);
         stmt->setFloat(2, decor.PosZ);
@@ -1941,8 +2451,8 @@ void Housing::SetRoomPlacement(Room& room, int32 gridX, int32 gridY, uint32 orie
         stmt->setFloat(5, decor.RotationZ);
         stmt->setFloat(6, decor.RotationW);
         stmt->setFloat(7, decor.Scale);
-        stmt->setUInt64(8, _ownerGuid.GetCounter());
-        stmt->setUInt64(9, decorGuid.GetCounter());
+        stmt->setUInt64(8, GetStorageKey());
+        stmt->setUInt64(9, GetDecorDbId(decorGuid));
         trans->Append(stmt);
     }
     CharacterDatabase.CommitTransaction(trans);
@@ -2298,6 +2808,9 @@ std::vector<Housing::Room const*> Housing::GetStairwellColumn(Room const& room) 
 HousingResult Housing::MoveRoom(ObjectGuid roomGuid, ObjectGuid targetRoomGuid, uint32 sourceDoorComponentId,
     uint32 targetDoorComponentId)
 {
+    if (IsCustomPropertyInterior())
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -2329,6 +2842,8 @@ HousingResult Housing::MoveRoom(ObjectGuid roomGuid, ObjectGuid targetRoomGuid, 
     std::vector<Room const*> column = GetStairwellColumn(room);
     if (column.empty())
         column.push_back(&room);
+    if (NativeMutationBlocked() || HomeGuard::BlocksColumn(*this, column))
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
     std::unordered_set<ObjectGuid> columnGuids{ roomGuid };
     for (Room const* half : column)
         columnGuids.insert(half->Guid);
@@ -2540,6 +3055,9 @@ bool Housing::IsRoomGraphConnectedWithout(std::unordered_set<ObjectGuid> const& 
 
 HousingResult Housing::ApplyRoomTheme(ObjectGuid roomGuid, uint32 themeSetId, std::vector<uint32> const& optionIds)
 {
+    if (IsCustomPropertyInterior())
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -2567,6 +3085,9 @@ HousingResult Housing::ApplyRoomTheme(ObjectGuid roomGuid, uint32 themeSetId, st
 
 HousingResult Housing::ApplyRoomMaterial(ObjectGuid roomGuid, uint32 textureId, int32 colorOverride, std::vector<uint32> const& optionIds)
 {
+    if (IsCustomPropertyInterior())
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -2596,6 +3117,9 @@ HousingResult Housing::ApplyRoomMaterial(ObjectGuid roomGuid, uint32 textureId, 
 
 HousingResult Housing::SetDoorType(ObjectGuid roomGuid, uint32 doorTypeId, uint8 doorSlot)
 {
+    if (IsCustomPropertyInterior())
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -2634,6 +3158,9 @@ HousingResult Housing::SetDoorType(ObjectGuid roomGuid, uint32 doorTypeId, uint8
 
 HousingResult Housing::SetCeilingType(ObjectGuid roomGuid, uint32 ceilingTypeId, uint8 ceilingSlot)
 {
+    if (IsCustomPropertyInterior())
+        return HOUSING_RESULT_ROOM_UPDATE_FAILED;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -2701,7 +3228,7 @@ void Housing::MoveHookFixtures(uint32 oldCompId, uint32 newCompId)
             moves.emplace_back(oldHook->ID, best->ID);
     }
 
-    uint64 const ownerGuid = _ownerGuid.GetCounter();
+    uint64 const ownerGuid = GetStorageKey();
     for (auto const& [oldHookId, newHookId] : moves)
     {
         uint32 const optionId = _fixtures[oldHookId].OptionId;
@@ -2710,12 +3237,12 @@ void Housing::MoveHookFixtures(uint32 oldCompId, uint32 newCompId)
         moved.FixturePointId = newHookId;
         moved.OptionId = optionId;
 
-        CharacterDatabasePreparedStatement* del = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
+        CharacterDatabasePreparedStatement* del = PrepareHousingStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
         del->setUInt64(0, ownerGuid);
         del->setUInt32(1, oldHookId);
         CharacterDatabase.Execute(del);
 
-        CharacterDatabasePreparedStatement* ins = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
+        CharacterDatabasePreparedStatement* ins = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
         ins->setUInt64(0, ownerGuid);
         ins->setUInt32(1, newHookId);
         ins->setUInt32(2, optionId);
@@ -2779,7 +3306,7 @@ void Housing::RemapFixturesForHouseSize(uint8 newSize)
             rootMoves.emplace_back(pointId, newCompId);
     }
 
-    uint64 const ownerGuid = _ownerGuid.GetCounter();
+    uint64 const ownerGuid = GetStorageKey();
     for (auto const& [oldCompId, newCompId] : rootMoves)
     {
         // Hook fixtures hang on the old root's hooks; re-key them before the root row itself moves.
@@ -2790,7 +3317,7 @@ void Housing::RemapFixturesForHouseSize(uint8 newSize)
         uint32 const optionId = _fixtures[oldCompId].OptionId;
         _fixtures.erase(oldCompId);
 
-        CharacterDatabasePreparedStatement* del = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
+        CharacterDatabasePreparedStatement* del = PrepareHousingStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
         del->setUInt64(0, ownerGuid);
         del->setUInt32(1, oldCompId);
         CharacterDatabase.Execute(del);
@@ -2802,7 +3329,7 @@ void Housing::RemapFixturesForHouseSize(uint8 newSize)
         moved.FixturePointId = newCompId;
         moved.OptionId = optionId;
 
-        CharacterDatabasePreparedStatement* ins = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
+        CharacterDatabasePreparedStatement* ins = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
         ins->setUInt64(0, ownerGuid);
         ins->setUInt32(1, newCompId);
         ins->setUInt32(2, optionId);
@@ -2871,8 +3398,8 @@ HousingResult Housing::SelectFixtureOption(uint32 fixturePointId, uint32 optionI
         for (uint32 conflictHookId : conflictHooks)
         {
             _fixtures.erase(conflictHookId);
-            CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
-            stmt->setUInt64(0, _ownerGuid.GetCounter());
+            CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
+            stmt->setUInt64(0, GetStorageKey());
             stmt->setUInt32(1, conflictHookId);
             CharacterDatabase.Execute(stmt);
             if (_fixtureWeightUsed > 0)
@@ -2905,8 +3432,8 @@ HousingResult Housing::SelectFixtureOption(uint32 fixturePointId, uint32 optionI
             for (uint32 oldKey : toRemove)
             {
                 _fixtures.erase(oldKey);
-                CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
-                stmt->setUInt64(0, _ownerGuid.GetCounter());
+                CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
+                stmt->setUInt64(0, GetStorageKey());
                 stmt->setUInt32(1, oldKey);
                 CharacterDatabase.Execute(stmt);
                 if (_fixtureWeightUsed > 0)
@@ -2938,9 +3465,9 @@ HousingResult Housing::SelectFixtureOption(uint32 fixturePointId, uint32 optionI
         PersistFixtureToDB(fixturePointId, optionId);
     else
     {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
         uint8 index = 0;
-        stmt->setUInt64(index++, _ownerGuid.GetCounter());
+        stmt->setUInt64(index++, GetStorageKey());
         stmt->setUInt32(index++, fixturePointId);
         stmt->setUInt32(index++, optionId);
         CharacterDatabase.Execute(stmt);
@@ -2990,8 +3517,8 @@ HousingResult Housing::RemoveFixture(uint32 componentID, uint32* outHookID /*= n
 
     // Immediate persist - delete single fixture from DB
     {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
-        stmt->setUInt64(0, _ownerGuid.GetCounter());
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_DEL_CHARACTER_HOUSING_FIXTURE_SINGLE);
+        stmt->setUInt64(0, GetStorageKey());
         stmt->setUInt32(1, hookID);
         CharacterDatabase.Execute(stmt);
     }
@@ -3094,32 +3621,246 @@ uint32 Housing::GetCoreExteriorComponentID() const
     return 0;
 }
 
+bool Housing::NativeStockReady() const
+{
+    return _nativeStockLoaded && NativeDyes::Usable();
+}
+
+bool Housing::TracksNativeDyes() const
+{
+    // Keep existing variants usable after disabling new purchases.
+    return NativeDyes::Enabled() || _nativeDyeHistory || !_nativeStock.Empty();
+}
+
+bool Housing::NativeMutationBlocked() const
+{
+    return (!_propertyId && sHousingMgr.IsOwnerChanging(_ownerGuid)) || !NativeStockReady()
+        || NativeDyes::Pending(*this) || NativeDyes::Saving(*this, _nativeBatch);
+}
+
+Housing::NativeBatch::NativeBatch(Housing& house)
+{
+    if (house.TracksNativeDyes() && !house._nativeBatch)
+    {
+        _house = &house;
+        house._nativeBatch = CharacterDatabase.BeginTransaction();
+        NativeDyes::TrackSave(house, house._nativeBatch);
+    }
+}
+
+Housing::NativeBatch::~NativeBatch()
+{
+    if (!_house)
+        return;
+    auto trans = std::move(_house->_nativeBatch);
+    for (uint32 entry : _house->_nativeEntries)
+        NativeDyes::Save(trans, { bool(_house->_propertyId), _house->GetStorageKey() }, _house->_nativeStock, entry);
+    _house->_nativeEntries.clear();
+    if (trans->GetSize())
+        CharacterDatabase.CommitTransaction(trans);
+}
+
+ObjectGuid Housing::NativeGuid(uint32 entry, uint32 slot) const
+{
+    static_assert(STORAGE_GUID_ENTRY_SCALE == NativeDyes::Stock::SlotLimit);
+    static_assert(STORAGE_GUID_OWNER_SCALE / STORAGE_GUID_ENTRY_SCALE == NativeDyes::Stock::EntryLimit);
+    uint64 const id = GetCatalogGuidBase() + uint64(entry) * STORAGE_GUID_ENTRY_SCALE + slot;
+    return ObjectGuid::Create<HighGuid::Housing>(1, sRealmList->GetCurrentRealmId().Realm, entry, id);
+}
+
+std::optional<uint32> Housing::NativeSlot(ObjectGuid guid, uint32 entry, bool placed) const
+{
+    if (!entry || entry >= NativeDyes::Stock::EntryLimit)
+        return std::nullopt;
+    uint64 const start = GetCatalogGuidBase() + uint64(entry) * STORAGE_GUID_ENTRY_SCALE;
+    uint64 const id = guid.GetRawValue(0);
+    if (id >= start && id - start < STORAGE_GUID_ENTRY_SCALE && guid == NativeGuid(entry, uint32(id - start)))
+        return uint32(id - start);
+
+    // Character houses historically persist only the low 40 bits. Reserve
+    // those slots after reload too, but never accept a truncated client GUID.
+    if (placed && !_propertyId && id == guid.GetCounter())
+    {
+        uint64 const slot = (id - start) & 0xFFFFFFFFFFULL;
+        if (slot < STORAGE_GUID_ENTRY_SCALE && guid.GetRawValue(1) == NativeGuid(entry, uint32(slot)).GetRawValue(1))
+            return uint32(slot);
+    }
+    return std::nullopt;
+}
+
+std::set<uint32> Housing::NativePlacedSlots(uint32 entry) const
+{
+    std::set<uint32> result;
+    for (auto const& [guid, decor] : _placedDecor)
+        if (decor.DecorEntryId == entry)
+            if (auto slot = NativeSlot(guid, entry, true))
+                result.insert(*slot);
+    return result;
+}
+
+bool Housing::ValidateNativeStock() const
+{
+    for (auto const& [entry, slots] : _nativeStock.All())
+        if (!_catalog.contains(entry))
+            return false;
+    for (auto const& [entry, stock] : _catalog)
+        if (!_nativeStock.Valid(entry, stock.Count, NativePlacedSlots(entry)))
+            return false;
+    return true;
+}
+
+NativeDyes::Copy Housing::NativeCopy(CatalogEntry const& entry, uint32 slot) const
+{
+    auto const& copies = _nativeStock.Get(entry.DecorEntryId);
+    if (auto it = copies.find(slot); it != copies.end())
+        return it->second;
+    return { entry.SourceType, entry.SourceValue, {} };
+}
+
+HousingResult Housing::TakeNativeCopy(ObjectGuid guid, CatalogEntry const& entry, NativeDyes::Copy& copy)
+{
+    copy = { entry.SourceType, entry.SourceValue, {} };
+    if (!TracksNativeDyes())
+        return HOUSING_RESULT_SUCCESS;
+    auto const slot = NativeSlot(guid, entry.DecorEntryId);
+    uint64 const dbId = GetDecorDbId(guid);
+    if (!slot || !dbId || std::ranges::any_of(_placedDecor,
+        [&](auto const& pair) { return GetDecorDbId(pair.first) == dbId; }))
+        return HOUSING_RESULT_INVALID_DECOR_ITEM;
+    auto const free = _nativeStock.Free(entry.DecorEntryId, entry.Count, NativePlacedSlots(entry.DecorEntryId));
+    if (!std::ranges::binary_search(free, *slot))
+        return HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
+    if (auto stored = _nativeStock.Take(entry.DecorEntryId, *slot))
+    {
+        copy = std::move(*stored);
+        _nativeDyeHistory = true;
+    }
+    return HOUSING_RESULT_SUCCESS;
+}
+
+void Housing::PublishNativeStock(CatalogEntry const& entry)
+{
+    Battlenet::Account& account = _owner->GetSession()->GetBattlenetAccount();
+    uint32 const id = entry.DecorEntryId;
+    for (uint32 slot : _nativeStock.Free(id, entry.Count, NativePlacedSlots(id)))
+    {
+        ObjectGuid const guid = NativeGuid(id, slot);
+        auto const copy = NativeCopy(entry, slot);
+        account.SetHousingDecorStorageEntry(guid, ObjectGuid::Empty, copy.SourceType, copy.SourceValue);
+        account.SetHousingDecorDyeSlots(guid, copy.Dyes);
+    }
+}
+
+void Housing::PublishNativeDyes(ObjectGuid guid, std::array<uint32, MAX_HOUSING_DYE_SLOTS> const& dyes)
+{
+    auto it = _placedDecor.find(guid);
+    if (it == _placedDecor.end() || HomeGuard::Managed(*this, guid))
+        return;
+    it->second.DyeSlots = dyes;
+    _nativeDyeHistory = true;
+    if (_owner && _owner->IsInWorld() && _owner->GetSession() && _owner->GetHousing() == this)
+    {
+        _owner->GetSession()->GetBattlenetAccount().SetHousingDecorDyeSlots(guid, dyes);
+        SyncUpdateFields();
+    }
+}
+
+ObjectGuid Housing::MintStorageDecorVariant(uint32 entry, HousingResult& result, std::array<uint32, MAX_HOUSING_DYE_SLOTS> const& dyes)
+{
+    result = HOUSING_RESULT_INVALID_INTERACTION;
+    if (!NativeStockReady() || !TracksNativeDyes())
+        return ObjectGuid::Empty;
+    result = HOUSING_RESULT_HOUSE_NOT_FOUND;
+    if (_houseGuid.IsEmpty())
+        return ObjectGuid::Empty;
+    result = HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
+    auto it = _catalog.find(entry);
+    if (it == _catalog.end())
+        return ObjectGuid::Empty;
+
+    // A blueprint can fall back to an unpainted copy. Never spend a different
+    // palette for a requested variant, or any palette for a deferred reward.
+    ObjectGuid base;
+    for (uint32 slot : _nativeStock.Free(entry, it->second.Count, NativePlacedSlots(entry)))
+    {
+        auto const copy = NativeCopy(it->second, slot);
+        if (copy.Dyes == dyes)
+        {
+            result = HOUSING_RESULT_SUCCESS;
+            return NativeGuid(entry, slot);
+        }
+        if (base.IsEmpty() && copy.Dyes == std::array<uint32, MAX_HOUSING_DYE_SLOTS>{})
+            base = NativeGuid(entry, slot);
+    }
+    if (!base.IsEmpty())
+        result = HOUSING_RESULT_SUCCESS;
+    return base;
+}
+
 HousingResult Housing::AddToCatalog(uint32 decorEntryId, uint8 sourceType, std::string sourceValue)
 {
+    if (!NativeStockReady() || (!_propertyId && sHousingMgr.IsOwnerChanging(_ownerGuid)))
+        return HOUSING_RESULT_DB_ERROR;
+    if (_propertyId && sourceValue == RpsCollection::HomeScene::Source)
+        return HOUSING_RESULT_INVALID_DECOR_ITEM;
+
+    if (IsCustomPropertyInterior() && IsStarterDoorDecor(decorEntryId))
+        return HOUSING_RESULT_INVALID_DECOR_ITEM;
+
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
     // "First time" is exactly "no row existed before this add" (CriteriaType::CollectUniqueDecor 272).
     bool const firstTimeAcquired = !_catalog.contains(decorEntryId);
+    bool const track = TracksNativeDyes();
+    if (track && !_nativeBatch)
+        return NativeDyes::QueueGrant(*this, decorEntryId, sourceType, std::move(sourceValue));
+    if (track)
+    {
+        auto const& placed = NativePlacedSlots(decorEntryId);
+        uint32 const count = firstTimeAcquired ? 0 : _catalog.at(decorEntryId).Count;
+        if (count >= NativeDyes::Stock::SlotLimit || !_nativeStock.Valid(decorEntryId, count + 1, placed)
+            || sourceValue == RpsCollection::HomeScene::Source)
+            return HOUSING_RESULT_INVALID_DECOR_ITEM;
+        // Stock without an override inherits the aggregate's source. Do not
+        // change it under existing copies when a new source is acquired.
+        if (!firstTimeAcquired && (sourceType != _catalog.at(decorEntryId).SourceType
+            || sourceValue != _catalog.at(decorEntryId).SourceValue))
+        {
+            auto const free = _nativeStock.Free(decorEntryId, count, placed);
+            uint32 slot = 0;
+            while (placed.contains(slot) || std::ranges::binary_search(free, slot))
+                ++slot;
+            if (!_nativeStock.Put(decorEntryId, slot, { sourceType, sourceValue, {} }))
+                return HOUSING_RESULT_INVALID_DECOR_ITEM;
+        }
+    }
 
     CatalogEntry& entry = _catalog[decorEntryId];
     entry.DecorEntryId = decorEntryId;
     entry.Count++;
-    // Store the most recent source info (all instances of an entry share it).
-    if (sourceType != DECOR_SOURCE_STANDARD || !sourceValue.empty())
+    if ((!track || firstTimeAcquired) && (sourceType != DECOR_SOURCE_STANDARD || !sourceValue.empty()))
     {
         entry.SourceType = sourceType;
         entry.SourceValue = std::move(sourceValue);
     }
 
     // Persist to DB immediately (crash safety); REPLACE INTO handles both first-add and count-increment.
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CHARACTER_HOUSING_CATALOG);
-    stmt->setUInt64(0, _ownerGuid.GetCounter());
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_REP_CHARACTER_HOUSING_CATALOG);
+    stmt->setUInt64(0, GetStorageKey());
     stmt->setUInt32(1, decorEntryId);
     stmt->setUInt32(2, entry.Count);
     stmt->setUInt8(3, entry.SourceType);
     stmt->setString(4, entry.SourceValue);
-    CharacterDatabase.Execute(stmt);
+    if (_nativeBatch)
+    {
+        _nativeBatch->Append(stmt);
+        _nativeEntries.insert(decorEntryId);
+    }
+    else
+        CharacterDatabase.Execute(stmt);
+    if (_nativeDraft)
+        return HOUSING_RESULT_SUCCESS;
 
     // CriteriaType::CollectUniqueDecor (272) - counted once per distinct HouseDecor entry ever acquired.
     if (firstTimeAcquired)
@@ -3134,6 +3875,8 @@ HousingResult Housing::AddToCatalog(uint32 decorEntryId, uint8 sourceType, std::
 
 HousingResult Housing::RemoveFromCatalog(uint32 decorEntryId)
 {
+    if (NativeMutationBlocked())
+        return HOUSING_RESULT_INVALID_INTERACTION;
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
@@ -3141,6 +3884,9 @@ HousingResult Housing::RemoveFromCatalog(uint32 decorEntryId)
     if (itr == _catalog.end() || itr->second.Count == 0)
         return HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
 
+    // This API has no GUID and must never implicitly discard a saved variant.
+    if (itr->second.Count <= _nativeStock.Get(decorEntryId).size())
+        return HOUSING_RESULT_INVALID_INTERACTION;
     itr->second.Count--;
     if (itr->second.Count == 0)
         _catalog.erase(itr);
@@ -3151,7 +3897,7 @@ HousingResult Housing::RemoveFromCatalog(uint32 decorEntryId)
 
 void Housing::ReturnStorageEntryToAccount(uint32 decorEntryId, uint8 sourceType, std::string const& sourceValue)
 {
-    if (!_owner || !_owner->GetSession())
+    if (!_owner || !_owner->GetSession() || (_propertyId && sourceValue == RpsCollection::HomeScene::Source))
         return;
 
     // The catalog copy already exists (the refund incremented it); only its storage
@@ -3166,6 +3912,18 @@ void Housing::ReturnStorageEntryToAccount(uint32 decorEntryId, uint8 sourceType,
 
 ObjectGuid Housing::MintStorageDecorInstance(uint32 decorEntryId, HousingResult& result)
 {
+    if (!NativeStockReady() || TracksNativeDyes())
+    {
+        ObjectGuid const base = MintStorageDecorVariant(decorEntryId, result, {});
+        if (result != HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE)
+            return base;
+        if (auto const& copies = _nativeStock.Get(decorEntryId); !copies.empty())
+        {
+            result = HOUSING_RESULT_SUCCESS;
+            return NativeGuid(decorEntryId, copies.begin()->first);
+        }
+        return ObjectGuid::Empty;
+    }
     result = HOUSING_RESULT_SUCCESS;
 
     if (_houseGuid.IsEmpty())
@@ -3180,15 +3938,15 @@ ObjectGuid Housing::MintStorageDecorInstance(uint32 decorEntryId, HousingResult&
             ++placedOfType;
 
     auto itr = _catalog.find(decorEntryId);
-    if (itr == _catalog.end() || itr->second.Count <= placedOfType)
+    if (itr == _catalog.end() || !itr->second.Count || (!_propertyId && itr->second.Count <= placedOfType))
     {
         result = HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
         return ObjectGuid::Empty;
     }
 
     // Must reuse the synthetic band PopulateOwnStorageEntries emits, or the client's Decor map accumulates it forever.
-    uint64 const catalogGuidBase = _ownerGuid.GetCounter() * STORAGE_GUID_OWNER_SCALE;
-    for (uint32 i = 0; i < itr->second.Count; ++i)
+    uint64 const catalogGuidBase = GetCatalogGuidBase();
+    for (uint32 i = 0; i < itr->second.Count + (_propertyId ? placedOfType : 0); ++i)
     {
         ObjectGuid candidate = ObjectGuid::Create<HighGuid::Housing>(
             /*subType*/ 1,
@@ -3210,12 +3968,21 @@ ObjectGuid Housing::MintStorageDecorInstance(uint32 decorEntryId, HousingResult&
 
 HousingResult Housing::DestroyAllCopies(uint32 decorEntryId)
 {
+    if (NativeMutationBlocked() || !_nativeStock.Get(decorEntryId).empty())
+        return HOUSING_RESULT_INVALID_INTERACTION;
     if (_houseGuid.IsEmpty())
         return HOUSING_RESULT_HOUSE_NOT_FOUND;
 
     auto itr = _catalog.find(decorEntryId);
     if (itr == _catalog.end())
         return HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
+
+    if (HomeGuard::Pending(*this))
+        return HOUSING_RESULT_TOO_MANY_REQUESTS;
+    if (_propertyId)
+        for (auto const& [guid, decor] : _placedDecor)
+            if (decor.DecorEntryId == decorEntryId && HomeGuard::Managed(*this, guid))
+                return HOUSING_RESULT_INVALID_INTERACTION;
 
     _catalog.erase(itr);
 
@@ -3261,10 +4028,10 @@ void Housing::SetLevel(uint32 level)
 
     _level = level;
 
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR);
     stmt->setUInt32(0, _level);
     stmt->setUInt32(1, _favor);
-    stmt->setUInt64(2, _ownerGuid.GetCounter());
+    stmt->setUInt64(2, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     SyncUpdateFields();
@@ -3281,10 +4048,10 @@ void Housing::AddLevel(uint32 amount)
     _level = newLevel;
 
     // Persist level/favor to DB immediately
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR);
     stmt->setUInt32(0, _level);
     stmt->setUInt32(1, _favor);
-    stmt->setUInt64(2, _ownerGuid.GetCounter());
+    stmt->setUInt64(2, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     RecalculateBudgets();
@@ -3302,10 +4069,10 @@ void Housing::AddFavor(uint64 amount, HousingFavorUpdateSource /*source*/ /*= HO
     _favor = static_cast<uint32>(std::min<uint64>(_favor64, std::numeric_limits<uint32>::max()));
 
     // Persist level/favor to DB immediately
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_LEVEL_FAVOR);
     stmt->setUInt32(0, _level);
     stmt->setUInt32(1, _favor);
-    stmt->setUInt64(2, _ownerGuid.GetCounter());
+    stmt->setUInt64(2, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     SyncUpdateFields();
@@ -3377,6 +4144,9 @@ uint32 Housing::GetMaxFixtureBudget() const
 
 Position Housing::GetDecorPlacementAnchor(ObjectGuid roomGuid) const
 {
+    if (IsCustomPropertyInterior())
+        return _propertyEntry;
+
     if (!IsExteriorDecorPlacement(roomGuid))
     {
         if (NeighborhoodMapData const* interior = sHousingMgr.GetNeighborhoodMapDataForWorldMap(HOUSE_INTERIOR_MAP_ID))
@@ -3389,6 +4159,11 @@ Position Housing::GetDecorPlacementAnchor(ObjectGuid roomGuid) const
 
 HousingResult Housing::CheckInteriorDecorBounds(ObjectGuid roomGuid, float x, float y, float z) const
 {
+    if (_propertyId && (IsExteriorDecorPlacement(roomGuid) || !_rooms.contains(roomGuid)))
+        return HOUSING_RESULT_ROOM_NOT_FOUND;
+    if (IsCustomPropertyInterior())
+        return IsInsidePropertyInterior(Position(x, y, z)) ? HOUSING_RESULT_SUCCESS : HOUSING_RESULT_BOUNDS_FAILURE_ROOM;
+
     if (IsExteriorDecorPlacement(roomGuid) || _rooms.empty())
         return HOUSING_RESULT_SUCCESS;
 
@@ -3426,6 +4201,9 @@ HousingResult Housing::CheckInteriorDecorBounds(ObjectGuid roomGuid, float x, fl
 
 ObjectGuid Housing::FindRoomGuidAtPosition(float x, float y, float z) const
 {
+    if (IsCustomPropertyInterior())
+        return IsInsidePropertyInterior(Position(x, y, z)) ? GetEntryHallRoomGuid() : ObjectGuid::Empty;
+
     NeighborhoodMapData const* interior = sHousingMgr.GetNeighborhoodMapDataForWorldMap(HOUSE_INTERIOR_MAP_ID);
     if (!interior)
         return ObjectGuid::Empty;
@@ -3518,7 +4296,16 @@ void Housing::RecalculateBudgets()
 
 void Housing::SyncUpdateFields()
 {
+    if (_propertyId && (!_owner || _owner->GetHousing() != this))
+        return;
+
     if (!_owner || !_owner->GetSession())
+        return;
+
+    // The world editor temporarily owns the session's single Housing/3
+    // entity. Native rewards remain persisted and are projected on exit.
+    if (_owner->m_playerHouseInfoComponentData.has_value()
+        && RpsWorldDecor::Plot::IsSynthetic(*_owner->m_playerHouseInfoComponentData->CurrentHouse))
         return;
 
     // FHousingPlayerHouse_C belongs on the Housing/3 entity, NOT the BNetAccount entity.
@@ -3544,6 +4331,9 @@ void Housing::SyncUpdateFields()
 
 Housing::PlacedDecor const* Housing::EnsureStarterDoorPlaced()
 {
+    if (IsCustomPropertyInterior())
+        return nullptr;
+
     for (auto const& [decorGuid, decor] : _placedDecor)
         if (IsStarterDoorDecor(decor.DecorEntryId))
             return nullptr;
@@ -3662,6 +4452,9 @@ Position Housing::ComputeInteriorEntryPosition(PlacedDecor const& decor, std::ve
 
 Position Housing::GetInteriorEntryPosition() const
 {
+    if (IsCustomPropertyInterior())
+        return _propertyEntry;
+
     // Arrivals anchor to the placed front door: wherever the owner moved it, entering players
     // appear by it. Without one (never placed or withdrawn) the entry hall origin stands in.
     std::vector<Room const*> rooms;
@@ -3688,22 +4481,40 @@ void Housing::PopulateCatalogStorageEntries()
     if (!account)
         return;
 
-    // Converge, not accumulate: drop every unplaced (HouseGUID-empty) stock entry first - stale
-    // keys from migrated ownership bands, undelivered deletions or split housing objects would
-    // otherwise pile up on the client - then re-emit the authoritative catalog from scratch.
+    // A delayed refresh from another scene must not replace the active catalog.
+    bool const collection = RpsCollection::HousingCatalogEnabled();
+    if (collection && (_owner->GetActivePropertyId() != _propertyId || (_propertyId && _owner->GetHousing() != this)))
+        return;
+
+    // Rebuild native stock. Only the active property's offer registry can
+    // reconcile its free GUIDs. A placed copy keeps its GUID and gains a house.
+    bool const editing = collection && _propertyId
+        && (_editorMode == HOUSING_EDITOR_MODE_BASIC_DECOR || _editorMode == HOUSING_EDITOR_MODE_EXPERT_DECOR);
     for (auto const& [decorGuid, houseGuid] : account->GetHousingDecorStorageEntries())
-        if (houseGuid.IsEmpty())
+    {
+        bool const offer = collection && RpsCollection::Catalog::IsStorageEntry(*account, decorGuid);
+        if (offer && editing && houseGuid.IsEmpty())
+            continue;
+        bool const stalePlacement = offer && (!_propertyId || !_placedDecor.contains(decorGuid));
+        if (houseGuid.IsEmpty() || (_propertyId && houseGuid != _houseGuid) || stalePlacement)
             account->RemoveHousingDecorStorageEntry(decorGuid);
+    }
 
     for (Housing const* accountHousing : _owner->GetAllHousings())
         const_cast<Housing*>(accountHousing)->ResetStoragePopulated();
 
+    // Properties are kept outside the character's native house collection.
+    if (_propertyId)
+        ResetStoragePopulated();
     PopulateOwnStorageEntries();
+    if (_propertyId && collection)
+        RpsCollection::Catalog::Populate(*_owner, *this);
 
-    // Ordering matters: the changes above only mark the update field, and any other
-    // ClearUpdateMask() before the next flush would silently drop them - push the
-    // reconciled snapshot out right now.
-    account->SendUpdateToPlayer(_owner);
+    // SetMap and interior preload run before SendInitSelf recreates the account.
+    // Its old client GUID is still known, so a direct send would emit VALUES too early.
+    // In world, flush now before another ClearUpdateMask can drop the changes.
+    if (_owner->IsInWorld() && account->IsInWorld())
+        account->SendUpdateToPlayer(_owner);
 }
 
 void Housing::PopulateOwnStorageEntries()
@@ -3726,13 +4537,22 @@ void Housing::PopulateOwnStorageEntries()
 
     // 2. Catalog (unplaced) entries -> HouseGUID=Empty. Catalog Count IS the free stock; emit exactly Count
     // entries, skipping synthetic GUIDs currently occupied by placed instances of this entry.
+    if (!NativeStockReady())
+        return;
     std::unordered_map<uint32, uint32> placedCountByEntry;
     for (auto const& [decorGuid, decor] : _placedDecor)
         ++placedCountByEntry[decor.DecorEntryId];
 
-    uint64 catalogGuidBase = _ownerGuid.GetCounter() * STORAGE_GUID_OWNER_SCALE;
+    uint64 catalogGuidBase = GetCatalogGuidBase();
     for (auto const& [entryId, entry] : _catalog)
     {
+        if (_propertyId && entry.SourceValue == RpsCollection::HomeScene::Source)
+            continue;
+        if (TracksNativeDyes())
+        {
+            PublishNativeStock(entry);
+            continue;
+        }
         auto const placedItr = placedCountByEntry.find(entryId);
         uint32 const placedOfType = placedItr != placedCountByEntry.end() ? placedItr->second : 0;
 
@@ -3760,9 +4580,9 @@ void Housing::SaveSettings(uint32 settingsFlags)
     _settingsFlags = settingsFlags;
 
     // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_SETTINGS);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_SETTINGS);
     stmt->setUInt32(0, _settingsFlags);
-    stmt->setUInt64(1, _ownerGuid.GetCounter());
+    stmt->setUInt64(1, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     // Mirror onto the in-memory neighborhood plot so visitor checks work while the owner is offline.
@@ -3777,10 +4597,10 @@ void Housing::SetHouseNameDescription(std::string const& name, std::string const
     _houseName = name.substr(0, HOUSING_MAX_NAME_LENGTH);
     _houseDescription = desc.substr(0, 256);
 
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_NAME_DESC);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_NAME_DESC);
     stmt->setString(0, _houseName);
     stmt->setString(1, _houseDescription);
-    stmt->setUInt64(2, _ownerGuid.GetCounter());
+    stmt->setUInt64(2, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     SyncUpdateFields();
@@ -3791,53 +4611,44 @@ void Housing::SetExteriorLocked(bool locked)
     _exteriorLocked = locked;
 
     // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_EXTERIOR_LOCKED);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_EXTERIOR_LOCKED);
     stmt->setUInt8(0, locked ? 1 : 0);
-    stmt->setUInt64(1, _ownerGuid.GetCounter());
+    stmt->setUInt64(1, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     SyncUpdateFields();
 }
 
-HousingResult Housing::ChangeOwner(ObjectGuid newOwnerGuid)
+HousingResult Housing::ChangeOwner(ObjectGuid newOwnerGuid, std::function<void(Player&, Housing&, HousingResult)> done)
 {
-    if (newOwnerGuid == _ownerGuid)
-        return HOUSING_RESULT_SUCCESS;
+    if (_propertyId || !_owner || !_owner->GetSession() || newOwnerGuid.IsEmpty() || newOwnerGuid == _ownerGuid)
+        return HOUSING_RESULT_INVALID_HOUSE;
+    if (NativeMutationBlocked() || !done)
+        return HOUSING_RESULT_TRANSACTION_FAILURE;
 
-    Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(_neighborhoodGuid);
-    if (!neighborhood)
-        return HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND;
-
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-    if (!neighborhood->TransferPlot(_ownerGuid, newOwnerGuid, trans))
-        return HOUSING_RESULT_PLOT_NOT_FOUND;
-
-    auto rekey = [&](CharacterDatabaseStatements index)
+    HousingMgr::OwnerChange const change{ _ownerGuid, newOwnerGuid, _owner->GetSession()->GetAccountId(),
+        _neighborhoodGuid.GetCounter(), _plotIndex };
+    auto trans = CharacterDatabase.BeginTransaction();
+    if (!sHousingMgr.PrepareOwnerChange(change, trans))
+        return HOUSING_RESULT_TRANSACTION_FAILURE;
+    sHousingMgr.CommitOwnerChange(change, trans, [change, actor = _owner->GetGUID(), ref = _owner->GetWeakPtr(),
+        house = _houseGuid, done = std::move(done)](bool applied)
     {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(index);
-        stmt->setUInt64(0, newOwnerGuid.GetCounter());
-        stmt->setUInt64(1, _ownerGuid.GetCounter());
-        trans->Append(stmt);
-    };
-    rekey(CHAR_UPD_CHARACTER_HOUSING_OWNER);
-    rekey(CHAR_UPD_CHARACTER_HOUSING_DECOR_OWNER);
-    rekey(CHAR_UPD_CHARACTER_HOUSING_ROOMS_OWNER);
-    rekey(CHAR_UPD_CHARACTER_HOUSING_FIXTURES_OWNER);
-
-    // The catalog travels with the house; rows left from an earlier house of the new owner would collide
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_CATALOG);
-    stmt->setUInt64(0, newOwnerGuid.GetCounter());
-    trans->Append(stmt);
-    rekey(CHAR_UPD_CHARACTER_HOUSING_CATALOG_OWNER);
-
-    CharacterDatabase.CommitTransaction(trans);
-
-    _ownerGuid = newOwnerGuid;
-    // The storage stock keys live in the owner's synthetic band; the rekey moved the band.
-    // Re-emit under the new band on the next populate (its reconcile drops the old band's keys).
-    _storagePopulated = false;
-    SyncUpdateFields();
-    return HOUSING_RESULT_SUCCESS;
+        Player* player = ObjectAccessor::FindConnectedPlayer(actor);
+        if (!player || ref.lock().get() != player || !player->GetSession() || player->GetSession()->PlayerLogout())
+            return;
+        Housing* current = player->GetHousingByOwner(change.Owner);
+        if (!current || current->GetHouseGuid() != house)
+            return;
+        if (applied)
+        {
+            current->_ownerGuid = change.Heir;
+            current->_storagePopulated = false;
+            current->SyncUpdateFields();
+        }
+        done(*player, *current, applied ? HOUSING_RESULT_SUCCESS : HOUSING_RESULT_TRANSACTION_FAILURE);
+    });
+    return HOUSING_RESULT_SUCCESS; // accepted; the callback sends the result
 }
 
 void Housing::SetHouseSize(uint8 size)
@@ -3846,9 +4657,9 @@ void Housing::SetHouseSize(uint8 size)
     _houseSize = size;
 
     // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_HOUSE_SIZE);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_HOUSE_SIZE);
     stmt->setUInt8(0, size);
-    stmt->setUInt64(1, _ownerGuid.GetCounter());
+    stmt->setUInt64(1, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     // Stored root fixtures reference old-size components; re-resolve them to the same style at the new size.
@@ -3873,9 +4684,9 @@ void Housing::SetHouseType(uint32 typeId)
     _houseType = typeId;
 
     // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_HOUSE_TYPE);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_HOUSE_TYPE);
     stmt->setUInt32(0, typeId);
-    stmt->setUInt64(1, _ownerGuid.GetCounter());
+    stmt->setUInt64(1, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     // Keep the neighborhood's mirror in step: it builds this house at map load when the owner is offline.
@@ -3902,12 +4713,12 @@ void Housing::SetHousePosition(float x, float y, float z, float facing)
     _hasCustomPosition = true;
 
     // Immediate persist for crash safety
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_POSITION);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_POSITION);
     stmt->setFloat(0, x);
     stmt->setFloat(1, y);
     stmt->setFloat(2, z);
     stmt->setFloat(3, facing);
-    stmt->setUInt64(4, _ownerGuid.GetCounter());
+    stmt->setUInt64(4, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     // Keep the neighborhood's mirror in step: it builds this house at map load when the owner is offline.
@@ -3921,31 +4732,60 @@ void Housing::ResetHousePosition()
     _housePosX = _housePosY = _housePosZ = _houseFacing = 0.0f;
 
     // All-zero coordinates load back as "no custom position" (Housing::LoadFromDB).
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_POSITION);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_POSITION);
     stmt->setFloat(0, 0.0f);
     stmt->setFloat(1, 0.0f);
     stmt->setFloat(2, 0.0f);
     stmt->setFloat(3, 0.0f);
-    stmt->setUInt64(4, _ownerGuid.GetCounter());
+    stmt->setUInt64(4, GetStorageKey());
     CharacterDatabase.Execute(stmt);
 
     if (Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(_neighborhoodGuid))
         neighborhood->UpdatePlotHousePosition(_ownerGuid, {});
 }
 
-void Housing::RelocateExteriorDecor(Position const& fromFrame, Position const& toFrame)
+void Housing::RelocateToPlot(PlotMove const& move, CharacterDatabaseTransaction const& trans)
 {
+    Position const pos = move.HousePosition.value_or(Position{});
+    if (trans)
+    {
+        trans->PAppend("UPDATE character_housing SET plotIndex={} WHERE guid={}", uint32(move.Target), GetStorageKey());
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_POSITION);
+        stmt->setFloat(0, pos.GetPositionX());
+        stmt->setFloat(1, pos.GetPositionY());
+        stmt->setFloat(2, pos.GetPositionZ());
+        stmt->setFloat(3, pos.GetOrientation());
+        stmt->setUInt64(4, GetStorageKey());
+        trans->Append(stmt);
+    }
+    else
+    {
+        _plotIndex = move.Target;
+        _hasCustomPosition = move.HousePosition.has_value();
+        _housePosX = pos.GetPositionX();
+        _housePosY = pos.GetPositionY();
+        _housePosZ = pos.GetPositionZ();
+        _houseFacing = pos.GetOrientation();
+        if (Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(_neighborhoodGuid))
+            neighborhood->UpdatePlotHousePosition(_ownerGuid, move.HousePosition);
+    }
+
+    Position const& fromFrame = move.FromFrame;
+    Position const& toFrame = move.ToFrame;
     float const turn = toFrame.GetOrientation() - fromFrame.GetOrientation();
     float const cz = std::cos(turn / 2.0f);
     float const sz = std::sin(turn / 2.0f);
     float const cosTo = std::cos(toFrame.GetOrientation());
     float const sinTo = std::sin(toFrame.GetOrientation());
 
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-    for (auto& [decorGuid, decor] : _placedDecor)
+    for (auto& [decorGuid, placed] : _placedDecor)
     {
-        if (!decor.RoomGuid.IsEmpty())
+        if (!placed.RoomGuid.IsEmpty())
             continue; // interior
+
+        // Compute the same transform for the transaction and for publication.
+        // Leave the live placement untouched until the commit is confirmed.
+        PlacedDecor decor = placed;
 
         Position const local = HousingWorldToRoomLocal(fromFrame, Position(decor.PosX, decor.PosY, decor.PosZ));
         decor.PosX = toFrame.GetPositionX() + local.GetPositionX() * cosTo - local.GetPositionY() * sinTo;
@@ -3959,7 +4799,13 @@ void Housing::RelocateExteriorDecor(Position const& fromFrame, Position const& t
         decor.RotationZ = cz * qz + sz * qw;
         decor.RotationW = cz * qw - sz * qz;
 
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
+        if (!trans)
+        {
+            placed = std::move(decor);
+            continue;
+        }
+
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_DECOR_POSITION);
         stmt->setFloat(0, decor.PosX);
         stmt->setFloat(1, decor.PosY);
         stmt->setFloat(2, decor.PosZ);
@@ -3968,11 +4814,10 @@ void Housing::RelocateExteriorDecor(Position const& fromFrame, Position const& t
         stmt->setFloat(5, decor.RotationZ);
         stmt->setFloat(6, decor.RotationW);
         stmt->setFloat(7, decor.Scale);
-        stmt->setUInt64(8, _ownerGuid.GetCounter());
-        stmt->setUInt64(9, decorGuid.GetCounter());
+        stmt->setUInt64(8, GetStorageKey());
+        stmt->setUInt64(9, GetDecorDbId(decorGuid));
         trans->Append(stmt);
     }
-    CharacterDatabase.CommitTransaction(trans);
 }
 
 uint64 Housing::GenerateDecorDbId()
@@ -3987,7 +4832,7 @@ uint64 Housing::GenerateRoomDbId()
 
 void Housing::PersistRoomToDB(ObjectGuid roomGuid, Room const& room)
 {
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_ROOM);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_ROOM);
     uint8 index = 0;
     stmt->setUInt32(index++, room.SlotIndex);
     stmt->setInt32(index++, room.GridX);
@@ -4009,16 +4854,16 @@ void Housing::PersistRoomToDB(ObjectGuid roomGuid, Room const& room)
     stmt->setUInt32(index++, room.CeilingThemeId);
     stmt->setString(index++, SerializeDoorTypes(room));
     stmt->setString(index++, SerializeComponentStyles(room));
-    stmt->setUInt64(index++, _ownerGuid.GetCounter());
+    stmt->setUInt64(index++, GetStorageKey());
     stmt->setUInt64(index++, roomGuid.GetCounter());
     CharacterDatabase.Execute(stmt);
 }
 
 void Housing::PersistFixtureToDB(uint32 fixturePointId, uint32 optionId)
 {
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHARACTER_HOUSING_FIXTURE);
+    CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_UPD_CHARACTER_HOUSING_FIXTURE);
     stmt->setUInt32(0, optionId);
-    stmt->setUInt64(1, _ownerGuid.GetCounter());
+    stmt->setUInt64(1, GetStorageKey());
     stmt->setUInt32(2, fixturePointId);
     CharacterDatabase.Execute(stmt);
 }
@@ -4081,7 +4926,7 @@ void Housing::PopulateStarterFixtures()
         existingRootTypes.insert(comp->Type);
     }
 
-    uint64 ownerGuid = _ownerGuid.GetCounter();
+    uint64 ownerGuid = GetStorageKey();
 
     for (uint8 fixtureType : starterTypes)
     {
@@ -4100,7 +4945,7 @@ void Housing::PopulateStarterFixtures()
         fixture.FixturePointId = compID;
         fixture.OptionId = 0;
 
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
+        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
         uint8 index = 0;
         stmt->setUInt64(index++, ownerGuid);
         stmt->setUInt32(index++, compID);
@@ -4148,7 +4993,7 @@ void Housing::PopulateStarterFixtures()
                         doorFixture.FixturePointId = doorHookID;
                         doorFixture.OptionId = doorCompID;
 
-                        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
+                        CharacterDatabasePreparedStatement* stmt = PrepareHousingStatement(CHAR_INS_CHARACTER_HOUSING_FIXTURES);
                         uint8 index = 0;
                         stmt->setUInt64(index++, ownerGuid);
                         stmt->setUInt32(index++, doorHookID);
@@ -4171,8 +5016,12 @@ void Housing::PopulateStarterFixtures()
 
 void Housing::PopulateStarterDecor()
 {
+    if (IsCustomPropertyInterior() || NativeMutationBlocked())
+        return;
+
     if (STARTER_DECOR_SET.empty())
         return;
+    NativeBatch batch(*this);
 
     // Starter decor hangs on the entry hall - the anchor room of every starter layout.
     Room const* entryRoom = GetRoom(GetEntryHallRoomGuid());
@@ -4254,7 +5103,14 @@ uint32 Housing::GetNextRoomSlotIndex() const
 
 void Housing::RemoveAllRoomsExceptEntryHall()
 {
+    if (IsCustomPropertyInterior() || NativeMutationBlocked() || HomeGuard::Pending(*this))
+        return;
+
     uint32 const entryHallEntry = sHousingMgr.GetEntryHallRoomEntryId();
+    if (_propertyId)
+        for (auto const& [guid, decor] : _placedDecor)
+            if (Room const* room = GetRoom(decor.RoomGuid); room && room->RoomEntryId != entryHallEntry && HomeGuard::Managed(*this, guid))
+                return;
     for (auto itr = _rooms.begin(); itr != _rooms.end();)
     {
         if (itr->second.RoomEntryId == entryHallEntry)
@@ -4269,6 +5125,9 @@ void Housing::RemoveAllRoomsExceptEntryHall()
 
 void Housing::SetRoomAppearance(ObjectGuid roomGuid, Room const& appearance)
 {
+    if (IsCustomPropertyInterior())
+        return;
+
     auto itr = _rooms.find(roomGuid);
     if (itr == _rooms.end())
         return;

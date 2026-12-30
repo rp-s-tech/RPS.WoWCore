@@ -18,6 +18,7 @@
 #include "HousingPlayerHouseEntity.h"
 #include "Map.h"
 #include "Player.h"
+#include "RoleplayProperty.h"
 #include "StringFormat.h"
 #include "UpdateData.h"
 #include "WorldSession.h"
@@ -47,7 +48,9 @@ void HousingPlayerHouseEntity::BuildUpdate(UpdateDataMapType& data_map)
 {
     BuildUpdateChangesMask();
 
-    if (Player* owner = _session->GetPlayer())
+    // SyncUpdateFields can queue this entity before the purchase callback sends its first CREATE.
+    if (Player* owner = _session->GetPlayer(); owner && (!RpsProperty::Enabled()
+        || (owner->HaveAtClient(this) && _session->CanSeeHousingPlayerHouseEntity())))
         BuildFieldsUpdate(owner, data_map);
 
     ClearUpdateMask(false);
@@ -95,6 +98,8 @@ void HousingPlayerHouseEntity::SendCreateToPlayer(Player* player)
     BuildCreateUpdateBlockForPlayer(&upd, player);
     upd.BuildPacket(&packet);
     player->SendDirectMessage(&packet);
+    if (RpsProperty::Enabled())
+        player->m_clientGUIDs.insert(GetGUID());
     ClearUpdateMask(true);
 }
 

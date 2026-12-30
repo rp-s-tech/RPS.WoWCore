@@ -14,10 +14,11 @@ namespace RoleplayVisibilityContext
     // rp_phase_spawn; players use active character context; owner-derived
     // transient objects (pets, summons, traps, corpses) inherit the owner.
     // Objects without a phase mapping resolve to common (0), which has its own layers.
+    // Property interiors return {0, 0}. Use CanShare for visibility, never compare these masks directly.
     TC_GAME_API RoleplayLayer::Context ResolveContext(WorldObject const& object);
     TC_GAME_API uint64 Resolve(WorldObject const& object);
 
-    // Same effective RP phase (including 0/0) and at least one shared layer.
+    // Same property instance, or same world RP phase with at least one shared layer.
     TC_GAME_API bool CanShare(WorldObject const& left, WorldObject const& right);
 
     // Composite gate: native PhaseShift::CanSee AND logical exclusive match.

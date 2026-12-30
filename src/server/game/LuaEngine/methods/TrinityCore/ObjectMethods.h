@@ -7,6 +7,10 @@
 #ifndef OBJECTMETHODS_H
 #define OBJECTMETHODS_H
 
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionProjection.h"
+#include "RoleplayCollectionSpawnRegistry.h"
+
 /***
  * A basic game object (either an [Item] or a [WorldObject]).
  *
@@ -24,6 +28,14 @@
  */
 namespace LuaObject
 {
+    // RPS: these Object methods are inherited by GameObject.
+    static bool IsEditBlocked(Object const* object)
+    {
+        GameObject const* go = object->ToGameObject();
+        return go && (RpsCollection::Projection::IsManaged(*go) || RpsCollection::GoLock::Busy(go->GetSpawnId())
+            || RpsCollection::Spawn::Bound(go->GetSpawnId()));
+    }
+
     /**
      * Returns `true` if the specified flag is set, otherwise `false`.
      *
@@ -49,6 +61,9 @@ namespace LuaObject
      */
     int SetFlag(Eluna* E, Object* obj)
     {
+        if (IsEditBlocked(obj))
+            return 0;
+
         uint32 flag = E->CHECKVAL<uint32>(2);
 
         obj->SetDynamicFlag(flag);
@@ -157,6 +172,9 @@ namespace LuaObject
      */
     int SetScale(Eluna* E, Object* obj)
     {
+        if (IsEditBlocked(obj))
+            return 0;
+
         float size = E->CHECKVAL<float>(2);
 
         obj->SetObjectScale(size);
@@ -171,6 +189,9 @@ namespace LuaObject
      */
     int RemoveFlag(Eluna* E, Object* obj)
     {
+        if (IsEditBlocked(obj))
+            return 0;
+
         uint32 flag = E->CHECKVAL<uint32>(2);
 
         obj->RemoveDynamicFlag(flag);

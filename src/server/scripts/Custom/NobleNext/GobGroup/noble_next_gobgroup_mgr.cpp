@@ -8,6 +8,7 @@
 #include "DB2Stores.h"
 #include "GameEventMgr.h"
 #include "GameObject.h"
+#include "GameObjectCollectionMgr.h"
 #include "GameObjectData.h"
 #include "GridDefines.h"
 #include "Log.h"
@@ -16,6 +17,8 @@
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "RoleplayPhaseMgr.h"
 #include "StringFormat.h"
@@ -140,6 +143,23 @@ bool GobGroupMgr::IsVisibleInLogicalContext(Player const* viewer, ObjectGuid::Lo
 bool GobGroupMgr::ValidateSpawnForGroup(ObjectGuid::LowType spawnId, ObjectGuid::LowType expectedMapRoot,
     bool asRoot, std::string& error) const
 {
+    if (RpsCollection::Spawn::Bound(spawnId))
+    {
+        error = Trinity::StringFormat("GO {} связан с декором. Перемещайте его отдельно или верните в декор через .gdecor fromgo {}.", spawnId, spawnId);
+        return false;
+    }
+
+    if (RpsCollection::GoLock::Busy(spawnId))
+    {
+        error = Trinity::StringFormat("Объект {} открыт в редакторе участка.", spawnId);
+        return false;
+    }
+
+    if (_nearWrites.contains(spawnId))
+    {
+        error = Trinity::StringFormat("GO {} уже участвует в сохранении группы.", spawnId);
+        return false;
+    }
     GameObjectData const* data = sObjectMgr->GetGameObjectData(spawnId);
     std::string reason;
     if (IsUnsupportedGo(data, reason))
@@ -301,195 +321,156 @@ void GobGroupMgr::ClearDirty(GroupRecord& group)
     group.DirtyReason.clear();
 }
 
-void GobGroupMgr::LoadAndValidate()
+namespace
 {
-    std::scoped_lock lock(_mutex);
-
-    _groups.clear();
-    _memberToRoot.clear();
-    _jobs.clear();
-
-    struct RawMember
-    {
-        ObjectGuid::LowType MemberGuid = 0;
-        ObjectGuid::LowType RootGuid = 0;
-        MemberRelativeTransform Rel;
-    };
-
-    std::unordered_map<ObjectGuid::LowType, GroupRecord> pending;
-    std::vector<RawMember> rawMembers;
-    std::vector<ObjectGuid::LowType> orphanRoots;
-    std::vector<ObjectGuid::LowType> orphanMembers;
-
-    if (QueryResult rootResult = WorldDatabase.Query(
-        "SELECT r.root_guid, r.name, r.created_by, g.guid "
-        "FROM gameobject_group_root r LEFT JOIN gameobject g ON g.guid = r.root_guid"))
-    {
-        do
-        {
-            Field* fields = rootResult->Fetch();
-            GroupRecord group;
-            group.RootGuid = fields[0].GetUInt64();
-            group.Name = fields[1].GetString();
-            group.CreatedBy = fields[2].GetUInt32();
-
-            if (fields[3].IsNull())
-            {
-                orphanRoots.push_back(group.RootGuid);
-                continue;
-            }
-
-            pending.emplace(group.RootGuid, std::move(group));
-        } while (rootResult->NextRow());
-    }
-
-    if (QueryResult memberResult = WorldDatabase.Query(
-        "SELECT gg.member_guid, gg.root_guid, gg.offset_x, gg.offset_y, gg.offset_z, gg.offset_o, "
-        "gg.rotation0, gg.rotation1, gg.rotation2, gg.rotation3, "
-        "member_go.guid AS member_exists, root_go.guid AS root_exists "
-        "FROM gameobject_group gg "
-        "LEFT JOIN gameobject member_go ON member_go.guid = gg.member_guid "
-        "LEFT JOIN gameobject root_go ON root_go.guid = gg.root_guid"))
-    {
-        do
-        {
-            Field* fields = memberResult->Fetch();
-            RawMember raw;
-            raw.MemberGuid = fields[0].GetUInt64();
-            raw.RootGuid = fields[1].GetUInt64();
-            raw.Rel.OffsetX = fields[2].GetFloat();
-            raw.Rel.OffsetY = fields[3].GetFloat();
-            raw.Rel.OffsetZ = fields[4].GetFloat();
-            raw.Rel.OffsetO = fields[5].GetFloat();
-            raw.Rel.RelativeRotation = GobGroupTransform::Unitize(QuaternionData(
-                fields[6].GetFloat(), fields[7].GetFloat(), fields[8].GetFloat(), fields[9].GetFloat()));
-
-            if (fields[10].IsNull() || fields[11].IsNull())
-            {
-                orphanMembers.push_back(raw.MemberGuid);
-                continue;
-            }
-
-            rawMembers.push_back(raw);
-        } while (memberResult->NextRow());
-    }
-
-    std::unordered_map<ObjectGuid::LowType, ObjectGuid::LowType> tempMemberIndex;
-    for (RawMember const& raw : rawMembers)
-    {
-        auto groupIt = pending.find(raw.RootGuid);
-        if (groupIt == pending.end())
-        {
-            orphanMembers.push_back(raw.MemberGuid);
-            continue;
-        }
-
-        if (!sObjectMgr->GetGameObjectData(raw.MemberGuid))
-        {
-            orphanMembers.push_back(raw.MemberGuid);
-            continue;
-        }
-
-        if (tempMemberIndex.contains(raw.MemberGuid))
-        {
-            TC_LOG_ERROR("scripts.noblenext.gobgroup",
-                "Fail-closed: member {} duplicated (roots {} / {})",
-                raw.MemberGuid, tempMemberIndex[raw.MemberGuid], raw.RootGuid);
-            groupIt->second.Dirty = true;
-            groupIt->second.DirtyReason = "duplicate member metadata";
-            continue;
-        }
-
-        tempMemberIndex[raw.MemberGuid] = raw.RootGuid;
-        groupIt->second.Members.push_back(raw.MemberGuid);
-        groupIt->second.Relatives.emplace(raw.MemberGuid, raw.Rel);
-    }
-
-    if (!orphanRoots.empty() || !orphanMembers.empty())
-    {
-        std::sort(orphanRoots.begin(), orphanRoots.end());
-        orphanRoots.erase(std::unique(orphanRoots.begin(), orphanRoots.end()), orphanRoots.end());
-        std::sort(orphanMembers.begin(), orphanMembers.end());
-        orphanMembers.erase(std::unique(orphanMembers.begin(), orphanMembers.end()), orphanMembers.end());
-
-        WorldDatabaseTransaction cleanup = WorldDatabase.BeginTransaction();
-        for (ObjectGuid::LowType rootGuid : orphanRoots)
-        {
-            cleanup->PAppend("DELETE FROM gameobject_group WHERE root_guid = {}", rootGuid);
-            cleanup->PAppend("DELETE FROM gameobject_group_root WHERE root_guid = {}", rootGuid);
-        }
-        for (ObjectGuid::LowType memberGuid : orphanMembers)
-            cleanup->PAppend("DELETE FROM gameobject_group WHERE member_guid = {}", memberGuid);
-        WorldDatabase.DirectCommitTransaction(cleanup);
-
-        TC_LOG_WARN("scripts.noblenext.gobgroup",
-            "Removed orphan metadata for {} deleted roots and {} deleted/mislinked members",
-            orphanRoots.size(), orphanMembers.size());
-    }
-
-    std::unordered_map<ObjectGuid::LowType, bool> invalidRoots;
-    for (auto const& [rootGuid, group] : pending)
-    {
-        auto memberIt = tempMemberIndex.find(rootGuid);
-        if (memberIt == tempMemberIndex.end())
-            continue;
-
-        invalidRoots[rootGuid] = true;
-        invalidRoots[memberIt->second] = true;
-        TC_LOG_ERROR("scripts.noblenext.gobgroup",
-            "Fail-closed: GO {} is both root and member of group {}; both groups rejected",
-            rootGuid, memberIt->second);
-    }
-
-    uint32 loaded = 0;
-    uint32 rejected = 0;
-    for (auto& [rootGuid, group] : pending)
-    {
-        if (invalidRoots.contains(rootGuid))
-        {
-            ++rejected;
-            continue;
-        }
-
-        std::sort(group.Members.begin(), group.Members.end());
-        std::string error;
-        if (!ValidateGroupIntegrity(group, error))
-        {
-            TC_LOG_ERROR("scripts.noblenext.gobgroup", "Fail-closed load reject for root {}: {}", rootGuid, error);
-            ++rejected;
-            continue;
-        }
-
-        _groups.emplace(rootGuid, std::move(group));
-        IndexGroup(_groups[rootGuid]);
-        ++loaded;
-    }
-
-    for (auto it = _activeRootByAccount.begin(); it != _activeRootByAccount.end();)
-    {
-        if (!_groups.contains(it->second))
-            it = _activeRootByAccount.erase(it);
-        else
-            ++it;
-    }
-
-    TC_LOG_INFO("scripts.noblenext.gobgroup",
-        "Loaded {} gameobject groups ({} rejected, {} member rows scanned)",
-        loaded, rejected, uint32(rawMembers.size()));
+    // One statement gives a consistent snapshot. The sentinel distinguishes an
+    // empty set of groups from a failed read, even on a fresh installation.
+    constexpr char GroupSnapshotSql[] =
+        "SELECT r.root_guid,r.name,r.created_by,g.guid AS root_spawn,m.member_guid,b.guid AS member_spawn,"
+        "m.offset_x,m.offset_y,m.offset_z,m.offset_o,m.rotation0,m.rotation1,m.rotation2,m.rotation3 "
+        "FROM (SELECT 1) s LEFT JOIN gameobject_group_root r ON 1=1 "
+        "LEFT JOIN gameobject g ON g.guid=r.root_guid "
+        "LEFT JOIN gameobject_group m ON m.root_guid=r.root_guid "
+        "LEFT JOIN gameobject b ON b.guid=m.member_guid";
 }
 
-bool GobGroupMgr::Reload(std::string& error)
+void GobGroupMgr::LoadAndValidate()
 {
+    // Startup only. In-game commands always schedule asynchronous reads.
+    QueryResult result = WorldDatabase.Query(GroupSnapshotSql);
+    std::scoped_lock lock(_mutex);
+    std::string error;
+    if (!InstallSnapshot(result, true, error))
+        TC_LOG_ERROR("scripts.noblenext.gobgroup", "Initial GobGroup load failed: {}", error);
+}
+
+bool GobGroupMgr::InstallSnapshot(QueryResult const& result, bool startup, std::string& error)
+{
+    // Keep the old groups on a failed reload, but do not use that stale cache
+    // as proof that a world spawn is independent.
+    _snapshotReady = false;
+    using namespace GobGroupTransform;
+    Version const version = CurrentVersion();
+    if (!result)
     {
-        std::scoped_lock lock(_mutex);
-        if (HasBusyJobsUnlocked())
+        error = "Не удалось прочитать группы из БД. Кэш сохранён.";
+        return false;
+    }
+
+    decltype(_groups) pending;
+    decltype(_memberToRoot) members;
+    std::unordered_set<ObjectGuid::LowType> invalid;
+    do
+    {
+        Field* f = result->Fetch();
+        if (f[0].IsNull())
+            continue;
+
+        auto const root = f[0].GetUInt64();
+        auto [it, inserted] = pending.try_emplace(root);
+        GroupRecord& group = it->second;
+        if (inserted)
         {
-            error = "Cannot reload GobGroup cache while a transform job is active";
-            return false;
+            group.RootGuid = root;
+            group.Name = f[1].GetString();
+            group.CreatedBy = f[2].GetUInt32();
+        }
+        if (f[3].IsNull())
+            invalid.insert(root);
+        if (f[4].IsNull())
+            continue;
+
+        auto const member = f[4].GetUInt64();
+        auto [index, unique] = members.emplace(member, root);
+        if (!unique || f[5].IsNull())
+        {
+            invalid.insert(root);
+            invalid.insert(index->second);
+            continue;
+        }
+        MemberRelativeTransform rel;
+        rel.OffsetX = f[6].GetFloat();
+        rel.OffsetY = f[7].GetFloat();
+        rel.OffsetZ = f[8].GetFloat();
+        rel.OffsetO = f[9].GetFloat();
+        QuaternionData const rotation(f[10].GetFloat(), f[11].GetFloat(), f[12].GetFloat(), f[13].GetFloat());
+        if (!rotation.isUnit())
+        {
+            invalid.insert(root);
+            continue;
+        }
+        rel.RelativeRotation = Unitize(rotation);
+        group.Members.push_back(member);
+        group.Relatives.emplace(member, rel);
+    } while (result->NextRow());
+
+    for (auto const& [member, root] : members)
+        if (pending.contains(member))
+        {
+            invalid.insert(root);
+            invalid.insert(member);
+        }
+
+    for (auto& [root, group] : pending)
+    {
+        std::sort(group.Members.begin(), group.Members.end());
+        std::string reason;
+        if (invalid.contains(root) || !ValidateGroupIntegrity(group, reason))
+        {
+            TC_LOG_ERROR("scripts.noblenext.gobgroup", "Rejected group {}: {}", root,
+                reason.empty() ? "missing spawn, invalid quaternion or conflicting membership" : reason);
+            invalid.insert(root);
+            continue;
+        }
+
+        // World DB rows stay legacy even when rigid transforms are enabled.
+        // Rebase from the world pose only for matching legacy rows. A drift
+        // must remain visible to check/sync instead of being silently captured.
+        if (version == Version::Rigid)
+        {
+            GameObjectData const& base = *sObjectMgr->GetGameObjectData(root);
+            for (auto& [id, rel] : group.Relatives)
+            {
+                GameObjectData const& data = *sObjectMgr->GetGameObjectData(id);
+                auto const legacy = ApplyRelativeRotation(rel.RelativeRotation, base.rotation, Version::Legacy);
+                if (QuatNearlyEqual(legacy, data.rotation)
+                    && PosNearlyEqual(ApplyLocalOffsetDouble(base.spawnPoint, base.rotation, rel), data.spawnPoint))
+                    rel.RelativeRotation = ComputeRelativeRotation(data.rotation, base.rotation, version);
+                else
+                    rel = ConvertRelative(rel, base.rotation, Version::Legacy, version);
+            }
+        }
+        if (!CheckRelativeConsistency(group, reason))
+        {
+            MarkDirty(group, reason);
+            if (!startup)
+            {
+                error = Trinity::StringFormat("Группа {} расходится с позами объектов. Кэш сохранён.", root);
+                return false;
+            }
         }
     }
 
-    LoadAndValidate();
+    if (!startup && !invalid.empty())
+    {
+        error = Trinity::StringFormat("Отклонено групп: {}. Проверьте журнал. Кэш сохранён.", invalid.size());
+        return false;
+    }
+    // A rejected group is not proof that its spawns are free for independent edits.
+    _rejectedSpawns = invalid;
+    for (auto const& [member, root] : members)
+        if (invalid.contains(root))
+            _rejectedSpawns.insert(member);
+    for (auto root : invalid)
+        pending.erase(root);
+    std::erase_if(members, [&](auto const& row) { return !pending.contains(row.second); });
+    _groups.swap(pending);
+    _memberToRoot.swap(members);
+    _snapshotReady = true;
+    std::erase_if(_activeRootByAccount, [&](auto const& row) { return !_groups.contains(row.second); });
+    std::erase_if(_jobs, [&](auto const& job) { return !_groups.contains(job.first); });
+    TC_LOG_INFO("scripts.noblenext.gobgroup", "Loaded {} gameobject groups ({} rejected, {} members, transform v{})",
+        _groups.size(), invalid.size(), _memberToRoot.size(), uint32(version));
     return true;
 }
 
@@ -526,11 +507,31 @@ bool GobGroupMgr::TryResolveGroupUnlocked(ObjectGuid::LowType anyGuid, ResolvedG
     return true;
 }
 
-bool GobGroupMgr::RequireGroupUnlocked(ObjectGuid::LowType anyGuid, ResolvedGroup& out, std::string& error) const
+bool GobGroupMgr::RequireGroupUnlocked(ObjectGuid::LowType anyGuid, ResolvedGroup& out, std::string& error,
+    GroupAccess access) const
 {
     if (!TryResolveGroupUnlocked(anyGuid, out))
     {
         error = Trinity::StringFormat("GO {} is not part of any group", anyGuid);
+        return false;
+    }
+    if (access == GroupAccess::Inspect)
+        return true;
+
+    // A linked group can change its pose as a unit. Membership and blueprint
+    // capture remain locked, including groups with only a partial binding.
+    auto const& members = _groups.at(out.RootGuid).Members;
+    bool const bound = RpsCollection::Spawn::Bound(out.RootGuid);
+    if ((bound && access == GroupAccess::Composition)
+        || std::any_of(members.begin(), members.end(), [bound](uint64 id) { return RpsCollection::Spawn::Bound(id) != bound; }))
+    {
+        error = "В группе есть GO из коллекции декора. Перед изменением состава верните всю группу в декор.";
+        return false;
+    }
+    if (_collectionWrites.contains(out.RootGuid) || RpsCollection::GoLock::Busy(out.RootGuid)
+        || std::any_of(members.begin(), members.end(), RpsCollection::GoLock::Busy))
+    {
+        error = "Дождитесь завершения правки или обмена объектов группы.";
         return false;
     }
     return true;
@@ -554,8 +555,33 @@ bool GobGroupMgr::IsMember(ObjectGuid::LowType guid) const
     return _memberToRoot.contains(guid);
 }
 
+bool GobGroupMgr::IsStandalone(ObjectGuid::LowType spawnId) const
+{
+    std::scoped_lock lock(_mutex);
+    return IsGroupedUnlocked(spawnId) == false;
+}
+
+Optional<bool> GobGroupMgr::TryIsGrouped(ObjectGuid::LowType spawnId) const
+{
+    std::unique_lock lock(_mutex, std::try_to_lock);
+    if (!lock)
+        return {};
+    return IsGroupedUnlocked(spawnId);
+}
+
+Optional<bool> GobGroupMgr::IsGroupedUnlocked(ObjectGuid::LowType spawnId) const
+{
+    // A dissolve publishes its cache change before the metadata commit returns.
+    if (!spawnId || !_snapshotReady || _maintenancePending || _pendingDetach.contains(spawnId)
+        || _nearWrites.contains(spawnId) || _rejectedSpawns.contains(spawnId))
+        return {};
+    return FindRootGuidUnlocked(spawnId) != 0;
+}
+
 bool GobGroupMgr::IsBusyUnlocked(ObjectGuid::LowType rootGuid) const
 {
+    if (_maintenancePending || _nearWrites.contains(rootGuid) || _collectionWrites.contains(rootGuid))
+        return true;
     auto it = _jobs.find(rootGuid);
     if (it == _jobs.end() || !it->second)
         return false;
@@ -566,7 +592,7 @@ bool GobGroupMgr::IsBusyUnlocked(ObjectGuid::LowType rootGuid) const
 
 bool GobGroupMgr::HasBusyJobsUnlocked() const
 {
-    return std::any_of(_jobs.begin(), _jobs.end(), [this](auto const& entry)
+    return !_collectionWrites.empty() || std::any_of(_jobs.begin(), _jobs.end(), [this](auto const& entry)
     {
         return IsBusyUnlocked(entry.first);
     });
@@ -575,6 +601,8 @@ bool GobGroupMgr::HasBusyJobsUnlocked() const
 bool GobGroupMgr::IsBusy(ObjectGuid::LowType anyGuid) const
 {
     std::scoped_lock lock(_mutex);
+    if (_nearWrites.contains(anyGuid) || RpsCollection::GoLock::Busy(anyGuid))
+        return true;
     ObjectGuid::LowType const rootGuid = FindRootGuidUnlocked(anyGuid);
     return rootGuid && IsBusyUnlocked(rootGuid);
 }
@@ -708,8 +736,23 @@ bool GobGroupMgr::PersistRelativeRows(ObjectGuid::LowType rootGuid,
         return true;
 
     WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
-    GobGroupTransform::AppendRelativeUpsertChunks(trans, rootGuid, rows);
-    WorldDatabase.CommitTransaction(trans);
+    using namespace GobGroupTransform;
+    if (CurrentVersion() == Version::Rigid)
+    {
+        GameObjectData const* root = sObjectMgr->GetGameObjectData(rootGuid);
+        if (!root)
+        {
+            error = "Root spawn missing";
+            return false;
+        }
+        auto legacy = rows;
+        for (auto& row : legacy)
+            row.second = ConvertRelative(row.second, root->rotation, Version::Rigid, Version::Legacy);
+        AppendRelativeUpsertChunks(trans, rootGuid, legacy);
+    }
+    else
+        AppendRelativeUpsertChunks(trans, rootGuid, rows);
+    CommitMetadata(trans);
     return true;
 }
 
@@ -729,6 +772,11 @@ bool GobGroupMgr::Create(Player* player, ObjectGuid::LowType rootGuid, std::stri
     }
 
     std::scoped_lock lock(_mutex);
+    if (_maintenancePending)
+    {
+        error = "Дождитесь завершения обслуживания групп.";
+        return false;
+    }
     if (!ValidateSpawnForGroup(rootGuid, rootGuid, true, error))
         return false;
 
@@ -738,9 +786,11 @@ bool GobGroupMgr::Create(Player* player, ObjectGuid::LowType rootGuid, std::stri
     std::string escaped = groupName;
     WorldDatabase.EscapeString(escaped);
 
-    WorldDatabase.PExecute(
+    auto tx = WorldDatabase.BeginTransaction();
+    tx->PAppend(
         "INSERT INTO gameobject_group_root (root_guid, name, created_by) VALUES ({}, '{}', {})",
         rootGuid, escaped, player->GetSession()->GetAccountId());
+    CommitMetadata(tx);
 
     GroupRecord group;
     group.RootGuid = rootGuid;
@@ -751,19 +801,122 @@ bool GobGroupMgr::Create(Player* player, ObjectGuid::LowType rootGuid, std::stri
     return true;
 }
 
-bool GobGroupMgr::PublishSpawnedGroup(Player* player, ObjectGuid::LowType rootGuid, std::string const& name,
+bool GobGroupMgr::PublishSpawnedGroup(uint32 accountId, ObjectGuid::LowType rootGuid, std::string const& name,
     std::vector<ObjectGuid::LowType> const& membersOrdered,
     std::unordered_map<ObjectGuid::LowType, MemberRelativeTransform> const& relatives,
     std::string& error)
 {
-    if (!player)
-    {
-        error = "Player required";
-        return false;
-    }
     if (!rootGuid || membersOrdered.empty() || membersOrdered.front() != rootGuid)
     {
         error = "PublishSpawnedGroup requires membersOrdered with root first";
+        return false;
+    }
+    std::scoped_lock lock(_mutex);
+    return PublishGroupUnlocked(accountId, name, membersOrdered, relatives, false, error);
+}
+
+bool GobGroupMgr::ReserveCollectionGroup(std::vector<uint64> const& ids, bool exporting, std::string& error,
+    std::string* name)
+{
+    std::scoped_lock lock(_mutex);
+    if (ids.size() < 2 || ids.size() > 1 + GOBGROUP_MAX_MEMBERS || !ids.front())
+    {
+        error = "Выберите корень и всю группу до 128 участников помимо корня.";
+        return false;
+    }
+
+    uint64 const root = ids.front();
+    if (!_snapshotReady || IsBusyUnlocked(root) || (!exporting && !_metadataWrites.Empty()))
+    {
+        error = "Дождитесь загрузки и сохранения групп, затем повторите обмен.";
+        return false;
+    }
+    GroupRecord const* group = FindGroup(root);
+    if (!exporting && (!group || group->Dirty || group->Members.size() + 1 != ids.size()))
+    {
+        error = "Состав группы изменился или позиции расходятся. Выполните .gobject group check.";
+        return false;
+    }
+
+    bool const linked = RpsCollection::Spawn::Bound(root);
+    std::unordered_set<uint64> unique;
+    for (uint64 id : ids)
+    {
+        if (!id || !unique.insert(id).second || !RpsCollection::GoLock::Busy(id)
+            || _pendingDetach.contains(id) || _nearWrites.contains(id) || _rejectedSpawns.contains(id)
+            || FindRootGuidUnlocked(id) != (exporting ? 0 : root)
+            || RpsCollection::Spawn::Bound(id) != (!exporting && linked)
+            || (exporting && sObjectMgr->GetGameObjectData(id)))
+        {
+            error = Trinity::StringFormat("GO {} не соответствует составу группы или ещё сохраняется.", id);
+            return false;
+        }
+    }
+    if (!exporting)
+    {
+        if (!ValidateGroupIntegrity(*group, error) || !CheckRelativeConsistency(*group, error))
+            return false;
+        if (name)
+            *name = group->Name;
+    }
+    _collectionWrites.emplace(root, CollectionWrite{ ids, exporting });
+    return true;
+}
+
+void GobGroupMgr::ReleaseCollectionGroup(std::vector<uint64> const& ids)
+{
+    std::scoped_lock lock(_mutex);
+    auto it = ids.empty() ? _collectionWrites.end() : _collectionWrites.find(ids.front());
+    if (it != _collectionWrites.end() && it->second.Ids == ids)
+        _collectionWrites.erase(it);
+}
+
+bool GobGroupMgr::PublishCollectionGroup(uint32 accountId, std::string const& name, std::vector<uint64> const& ids,
+    std::unordered_map<uint64, MemberRelativeTransform> const& relatives, std::string& error)
+{
+    std::scoped_lock lock(_mutex);
+    auto it = ids.empty() ? _collectionWrites.end() : _collectionWrites.find(ids.front());
+    if (it == _collectionWrites.end() || !it->second.Exporting || it->second.Ids != ids)
+    {
+        error = "Состав группы при публикации отличается от зарезервированного.";
+        return false;
+    }
+
+    if (PublishGroupUnlocked(accountId, name, ids, relatives, true, error))
+        return true;
+    // The transaction has already committed. Do not expose a failed publication
+    // as loose spawns before a verified reload reconciles their membership.
+    _rejectedSpawns.insert(ids.begin(), ids.end());
+    return false;
+}
+
+void GobGroupMgr::WithdrawCollectionGroup(std::vector<uint64> const& ids)
+{
+    std::scoped_lock lock(_mutex);
+    auto it = ids.empty() ? _collectionWrites.end() : _collectionWrites.find(ids.front());
+    if (it == _collectionWrites.end() || it->second.Exporting || it->second.Ids != ids)
+    {
+        TC_LOG_ERROR("scripts.noblenext.gobgroup", "Cannot withdraw converted group without its reservation");
+        return;
+    }
+    uint64 const root = ids.front();
+    if (auto* group = FindGroup(root))
+    {
+        UnindexGroup(*group);
+        _jobs.erase(root);
+        _groups.erase(root);
+        std::erase_if(_activeRootByAccount, [root](auto const& entry) { return entry.second == root; });
+        std::erase_if(_nearPreviews, [root](auto const& entry) { return entry.second.Scan.RootGuid == root; });
+    }
+}
+
+bool GobGroupMgr::PublishGroupUnlocked(uint32 accountId, std::string const& name,
+    std::vector<uint64> const& membersOrdered, std::unordered_map<uint64, MemberRelativeTransform> const& relatives,
+    bool collection, std::string& error)
+{
+    if (!accountId)
+    {
+        error = "Account required";
         return false;
     }
     if (membersOrdered.size() > 1 + GOBGROUP_MAX_MEMBERS)
@@ -772,7 +925,7 @@ bool GobGroupMgr::PublishSpawnedGroup(Player* player, ObjectGuid::LowType rootGu
         return false;
     }
 
-    std::scoped_lock lock(_mutex);
+    uint64 const rootGuid = membersOrdered.front();
     if (_groups.find(rootGuid) != _groups.end())
     {
         error = Trinity::StringFormat("Group root {} already published", rootGuid);
@@ -780,6 +933,11 @@ bool GobGroupMgr::PublishSpawnedGroup(Player* player, ObjectGuid::LowType rootGu
     }
     for (ObjectGuid::LowType guid : membersOrdered)
     {
+        if (RpsCollection::Spawn::Bound(guid) != collection || RpsCollection::GoLock::Busy(guid) != collection)
+        {
+            error = Trinity::StringFormat("GO {} не соответствует операции публикации группы.", guid);
+            return false;
+        }
         if (_memberToRoot.find(guid) != _memberToRoot.end() || _groups.find(guid) != _groups.end())
         {
             error = Trinity::StringFormat("Spawn {} already belongs to a published group", guid);
@@ -798,7 +956,7 @@ bool GobGroupMgr::PublishSpawnedGroup(Player* player, ObjectGuid::LowType rootGu
     GroupRecord group;
     group.RootGuid = rootGuid;
     group.Name = groupName;
-    group.CreatedBy = player->GetSession()->GetAccountId();
+    group.CreatedBy = accountId;
     group.Members.reserve(membersOrdered.size() > 1 ? membersOrdered.size() - 1 : 0);
     for (size_t i = 1; i < membersOrdered.size(); ++i)
     {
@@ -814,9 +972,11 @@ bool GobGroupMgr::PublishSpawnedGroup(Player* player, ObjectGuid::LowType rootGu
     }
     std::sort(group.Members.begin(), group.Members.end());
 
+    if (collection && (!ValidateGroupIntegrity(group, error) || !CheckRelativeConsistency(group, error)))
+        return false;
     _groups.emplace(rootGuid, std::move(group));
     IndexGroup(_groups[rootGuid]);
-    _activeRootByAccount[player->GetSession()->GetAccountId()] = rootGuid;
+    _activeRootByAccount[accountId] = rootGuid;
     return true;
 }
 
@@ -869,7 +1029,9 @@ bool GobGroupMgr::AddMember(ObjectGuid::LowType groupGuid, ObjectGuid::LowType m
     if (rootPhaseId && !sRoleplayPhaseMgr.AssignPersistentSpawn(RoleplayPhaseSpawnType::GameObject, memberGuid,
         sObjectMgr->GetGameObjectData(memberGuid)->mapId, rootPhaseId))
     {
-        WorldDatabase.PExecute("DELETE FROM gameobject_group WHERE member_guid = {}", memberGuid);
+        auto rollback = WorldDatabase.BeginTransaction();
+        rollback->PAppend("DELETE FROM gameobject_group WHERE member_guid = {} AND root_guid = {}", memberGuid, rootGuid);
+        CommitMetadata(rollback, { memberGuid });
         error = Trinity::StringFormat("Could not assign GO {} to root {} logical RP phase {}", memberGuid, rootGuid, rootPhaseId);
         return false;
     }
@@ -915,7 +1077,9 @@ bool GobGroupMgr::RemoveMember(ObjectGuid::LowType groupGuid, ObjectGuid::LowTyp
         return false;
     }
 
-    WorldDatabase.PExecute("DELETE FROM gameobject_group WHERE member_guid = {}", memberGuid);
+    auto tx = WorldDatabase.BeginTransaction();
+    tx->PAppend("DELETE FROM gameobject_group WHERE member_guid = {}", memberGuid);
+    CommitMetadata(tx, { memberGuid });
     group->Members.erase(it);
     group->Relatives.erase(memberGuid);
     _memberToRoot.erase(memberGuid);
@@ -946,7 +1110,9 @@ bool GobGroupMgr::Dissolve(ObjectGuid::LowType groupGuid, std::string& error)
     WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
     trans->PAppend("DELETE FROM gameobject_group WHERE root_guid = {}", rootGuid);
     trans->PAppend("DELETE FROM gameobject_group_root WHERE root_guid = {}", rootGuid);
-    WorldDatabase.CommitTransaction(trans);
+    auto detached = group->Members;
+    detached.push_back(rootGuid);
+    CommitMetadata(trans, std::move(detached));
 
     UnindexGroup(*group);
     _jobs.erase(rootGuid);
@@ -994,6 +1160,16 @@ bool GobGroupMgr::DeleteFull(ObjectGuid::LowType groupGuid, bool fullForce, std:
     std::vector<ObjectGuid::LowType> spawnIds = group->Members;
     spawnIds.push_back(rootGuid);
 
+    // RPS: a protected member or root must stop the entire deletion.
+    for (ObjectGuid::LowType spawnId : spawnIds)
+    {
+        if (sGameObjectCollectionMgr.IsProtectedSpawn(spawnId))
+        {
+            report = Trinity::StringFormat("Удаление группы отменено. Объект {} нельзя удалить до сверки склада коллекции.", spawnId);
+            return false;
+        }
+    }
+
     uint32 deleted = 0;
     std::vector<ObjectGuid::LowType> alreadyMissing;
     for (ObjectGuid::LowType spawnId : spawnIds)
@@ -1007,7 +1183,7 @@ bool GobGroupMgr::DeleteFull(ObjectGuid::LowType groupGuid, bool fullForce, std:
     WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
     trans->PAppend("DELETE FROM gameobject_group WHERE root_guid = {}", rootGuid);
     trans->PAppend("DELETE FROM gameobject_group_root WHERE root_guid = {}", rootGuid);
-    WorldDatabase.CommitTransaction(trans);
+    CommitMetadata(trans);
 
     UnindexGroup(*group);
     _jobs.erase(rootGuid);
@@ -1035,60 +1211,158 @@ bool GobGroupMgr::DeleteFull(ObjectGuid::LowType groupGuid, bool fullForce, std:
     return true;
 }
 
-bool GobGroupMgr::CleanupOrphans(bool confirm, std::string& report)
+bool GobGroupMgr::MaintenancePending() const
 {
-    std::vector<ObjectGuid::LowType> orphanRoots;
-    std::vector<ObjectGuid::LowType> orphanMembers;
+    std::scoped_lock lock(_mutex);
+    return _maintenancePending;
+}
 
+void GobGroupMgr::CommitMetadata(WorldDatabaseTransaction const& tx, std::vector<ObjectGuid::LowType> detached)
+{
+    tx->RequireSession();
+    _pendingDetach.insert(detached.begin(), detached.end());
+    _metadataWrites.AddCallback(WorldDatabase.AsyncCommitTransaction(tx)).AfterComplete(
+        [this, detached = std::move(detached)](bool success)
     {
-        std::scoped_lock lock(_mutex);
-        if (QueryResult roots = WorldDatabase.Query("SELECT root_guid FROM gameobject_group_root"))
+        // Update processes callbacks under _mutex. A failed detach is unresolved
+        // until a verified snapshot replaces the group cache.
+        for (auto spawnId : detached)
         {
+            _pendingDetach.extract(spawnId);
+            if (!success)
+                _rejectedSpawns.insert(spawnId);
+        }
+        if (!success)
+            TC_LOG_ERROR("scripts.noblenext.gobgroup", "Group metadata commit failed. Check world DB before reloading.");
+    });
+}
+
+void GobGroupMgr::QueueReload(Maintenance action, MaintenanceReply reply)
+{
+    _maintenanceReads.AddCallback(WorldDatabase.AsyncQuery(GroupSnapshotSql).WithCallback(
+        [this, action, reply = std::move(reply)](QueryResult result)
+    {
+        std::string report;
+        if (!_metadataWrites.Empty())
+            report = "Пока загружались группы, состав изменился. Повторите .gobject group reload.";
+        else
+            InstallSnapshot(result, false, report);
+        _maintenancePending = false;
+        if (!report.empty() && action == Maintenance::Cleanup)
+            report = "Очистка записана. " + report;
+        reply(report, 0, 0);
+    }));
+}
+
+bool GobGroupMgr::Maintain(Player const& actor, Maintenance action, MaintenanceReply reply, std::string& error)
+{
+    std::scoped_lock lock(_mutex);
+    if (_maintenancePending || HasBusyJobsUnlocked() || !_metadataWrites.Empty())
+    {
+        error = "Дождитесь завершения работы с группами.";
+        return false;
+    }
+
+    auto const now = std::chrono::steady_clock::now();
+    std::erase_if(_cleanupPreviews, [now](auto const& entry) { return entry.second.Expires <= now; });
+    ObjectGuid const guid = actor.GetGUID();
+    uint32 const account = actor.GetSession()->GetAccountId();
+    uint32 const login = actor.GetInGameTime();
+    if (action == Maintenance::Reload)
+        QueueReload(action, std::move(reply));
+    else if (action == Maintenance::Preview)
+    {
+        _cleanupPreviews.erase(guid);
+        // One sentinel row on an empty scan, NULL member identifies a root.
+        _maintenanceReads.AddCallback(WorldDatabase.AsyncQuery(
+            "SELECT missing.root_guid,missing.member_guid FROM (SELECT 1) s LEFT JOIN ("
+            "SELECT r.root_guid,CAST(NULL AS UNSIGNED) AS member_guid FROM gameobject_group_root r "
+            "LEFT JOIN gameobject g ON g.guid=r.root_guid WHERE g.guid IS NULL UNION ALL "
+            "SELECT m.root_guid,m.member_guid FROM gameobject_group m LEFT JOIN gameobject g ON g.guid=m.root_guid "
+            "LEFT JOIN gameobject b ON b.guid=m.member_guid WHERE g.guid IS NULL OR b.guid IS NULL"
+            ") missing ON 1=1")
+            .WithCallback([this, guid, login, account, reply = std::move(reply)](QueryResult result)
+        {
+            _maintenancePending = false;
+            if (!result)
+                return reply("Не удалось проверить связи групп.", 0, 0);
+            Player const* current = ObjectAccessor::FindConnectedPlayer(guid);
+            if (!current || !current->GetSession() || current->GetSession()->GetAccountId() != account
+                || current->GetInGameTime() != login)
+                return;
+
+            CleanupPreview preview{ account, login, std::chrono::steady_clock::now() + std::chrono::seconds(60), {}, {} };
             do
             {
-                ObjectGuid::LowType rootGuid = roots->Fetch()[0].GetUInt64();
-                if (!sObjectMgr->GetGameObjectData(rootGuid))
-                    orphanRoots.push_back(rootGuid);
-            } while (roots->NextRow());
-        }
+                Field* row = result->Fetch();
+                if (row[0].IsNull())
+                    continue;
+                if (row[1].IsNull())
+                    preview.Roots.push_back(row[0].GetUInt64());
+                else
+                    preview.Links.emplace_back(row[0].GetUInt64(), row[1].GetUInt64());
+            } while (result->NextRow());
 
-        if (QueryResult members = WorldDatabase.Query("SELECT member_guid, root_guid FROM gameobject_group"))
+            auto const roots = preview.Roots.size();
+            auto const members = preview.Links.size();
+            if (roots || members)
+                _cleanupPreviews.emplace(guid, std::move(preview));
+            reply({}, roots, members);
+        }));
+    }
+    else
+    {
+        // Consume once, including on an uncertain commit. Never widen a
+        // confirmation to new orphans or a member reassigned to another root.
+        auto snapshot = _cleanupPreviews.extract(guid);
+        if (!snapshot || snapshot.mapped().AccountId != account || snapshot.mapped().Login != login)
         {
-            do
-            {
-                Field* fields = members->Fetch();
-                ObjectGuid::LowType memberGuid = fields[0].GetUInt64();
-                ObjectGuid::LowType rootGuid = fields[1].GetUInt64();
-                bool orphan = !sObjectMgr->GetGameObjectData(memberGuid)
-                    || !sObjectMgr->GetGameObjectData(rootGuid)
-                    || !_groups.contains(rootGuid);
-                if (orphan)
-                    orphanMembers.push_back(memberGuid);
-            } while (members->NextRow());
+            error = "Сначала проверьте связи через .gobject group cleanup. Подтверждение действует 60 секунд.";
+            return false;
         }
+        auto const& roots = snapshot.mapped().Roots;
+        auto const& links = snapshot.mapped().Links;
+        auto tx = WorldDatabase.BeginTransaction();
+        tx->RequireSession();
+        for (size_t offset = 0; offset < links.size(); offset += GOBGROUP_SQL_CHUNK_SIZE)
+        {
+            std::string pairs;
+            size_t const end = std::min(offset + GOBGROUP_SQL_CHUNK_SIZE, links.size());
+            for (size_t i = offset; i < end; ++i)
+            {
+                if (i != offset)
+                    pairs += ',';
+                pairs += Trinity::StringFormat("({},{})", links[i].first, links[i].second);
+            }
+            tx->PAppend("DELETE m FROM gameobject_group m LEFT JOIN gameobject g ON g.guid=m.root_guid "
+                "LEFT JOIN gameobject b ON b.guid=m.member_guid WHERE (m.root_guid,m.member_guid) IN ({}) "
+                "AND (g.guid IS NULL OR b.guid IS NULL)", pairs);
+        }
+        // Keep a root if it acquired a link outside the confirmed snapshot.
+        for (size_t offset = 0; offset < roots.size(); offset += GOBGROUP_SQL_CHUNK_SIZE)
+        {
+            std::string ids;
+            size_t const end = std::min(offset + GOBGROUP_SQL_CHUNK_SIZE, roots.size());
+            for (size_t i = offset; i < end; ++i)
+            {
+                if (i != offset)
+                    ids += ',';
+                ids += std::to_string(roots[i]);
+            }
+            tx->PAppend("DELETE r FROM gameobject_group_root r LEFT JOIN gameobject g ON g.guid=r.root_guid "
+                "LEFT JOIN gameobject_group m ON m.root_guid=r.root_guid "
+                "WHERE r.root_guid IN ({}) AND g.guid IS NULL AND m.member_guid IS NULL", ids);
+        }
+        _metadataWrites.AddCallback(WorldDatabase.AsyncCommitTransaction(tx)).AfterComplete(
+            [this, reply = std::move(reply)](bool success)
+        {
+            if (success)
+                return QueueReload(Maintenance::Cleanup, std::move(reply));
+            _maintenancePending = false;
+            reply("Очистка не подтверждена. Проверьте связи через .gobject group cleanup.", 0, 0);
+        });
     }
-
-    std::ostringstream oss;
-    oss << "Orphan roots: " << orphanRoots.size() << ", orphan members: " << orphanMembers.size();
-    if (!confirm)
-    {
-        oss << " (dry-run; pass confirm to delete metadata only)";
-        report = oss.str();
-        return true;
-    }
-
-    WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
-    for (ObjectGuid::LowType memberGuid : orphanMembers)
-        trans->PAppend("DELETE FROM gameobject_group WHERE member_guid = {}", memberGuid);
-    for (ObjectGuid::LowType rootGuid : orphanRoots)
-    {
-        trans->PAppend("DELETE FROM gameobject_group WHERE root_guid = {}", rootGuid);
-        trans->PAppend("DELETE FROM gameobject_group_root WHERE root_guid = {}", rootGuid);
-    }
-    WorldDatabase.CommitTransaction(trans);
-
-    LoadAndValidate();
-    report = oss.str() + "; deleted";
+    _maintenancePending = true;
     return true;
 }
 
@@ -1134,7 +1408,8 @@ std::string GobGroupMgr::BuildInfo(Player const* viewer, ObjectGuid::LowType obj
         << "; canonical root=" << rootGuid
         << "\nGroup root " << rootGuid
         << " name='" << group->Name << "'"
-        << " members=" << group->Members.size()
+        << " members=" << group->Members.size() << " (дочерние)"
+        << " total=" << (group->Members.size() + 1) << " (с корнем)"
         << " map=" << (rootData ? rootData->mapId : 0)
         << " dirty=" << (group->Dirty ? "yes" : "no")
         << " busy=" << (IsBusyUnlocked(rootGuid) ? "yes" : "no");
@@ -1189,7 +1464,7 @@ std::string GobGroupMgr::BuildCheck(ObjectGuid::LowType anyGuid) const
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
     std::string error;
-    if (!RequireGroupUnlocked(anyGuid, resolved, error))
+    if (!RequireGroupUnlocked(anyGuid, resolved, error, GroupAccess::Inspect))
         return error;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -1206,7 +1481,7 @@ std::string GobGroupMgr::BuildCheck(ObjectGuid::LowType anyGuid) const
     if (group->Dirty)
         return Trinity::StringFormat("DIRTY flagged: {}", group->DirtyReason.empty() ? "unknown" : group->DirtyReason);
 
-    return Trinity::StringFormat("OK group {} ({} members)", rootGuid, group->Members.size());
+    return Trinity::StringFormat("OK group {} (1 корень, дочерних={}, всего объектов={})", rootGuid, group->Members.size(), group->Members.size() + 1);
 }
 
 char const* GobGroupMgr::PhaseName(JobPhase phase) const
@@ -1228,7 +1503,7 @@ std::string GobGroupMgr::BuildStatus(ObjectGuid::LowType anyGuid) const
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
     std::string error;
-    if (!RequireGroupUnlocked(anyGuid, resolved, error))
+    if (!RequireGroupUnlocked(anyGuid, resolved, error, GroupAccess::Inspect))
         return error;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -1237,7 +1512,8 @@ std::string GobGroupMgr::BuildStatus(ObjectGuid::LowType anyGuid) const
         return "Group cache miss";
 
     std::ostringstream oss;
-    oss << "Group " << rootGuid << " members=" << group->Members.size()
+    oss << "Group " << rootGuid << " members=" << group->Members.size() << " (дочерние)"
+        << " total=" << (group->Members.size() + 1) << " (с корнем)"
         << " dirty=" << (group->Dirty ? "yes" : "no");
 
     auto jobIt = _jobs.find(rootGuid);
@@ -1437,7 +1713,7 @@ bool GobGroupMgr::TryGetStatusSnapshot(ObjectGuid::LowType anyGuid, GobGroupStat
     std::scoped_lock lock(_mutex);
     out = {};
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(anyGuid, resolved, error))
+    if (!RequireGroupUnlocked(anyGuid, resolved, error, GroupAccess::Inspect))
         return false;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -1460,219 +1736,241 @@ bool GobGroupMgr::TryGetStatusSnapshot(ObjectGuid::LowType anyGuid, GobGroupStat
     return true;
 }
 
-uint32 GobGroupMgr::ScanNear(Player* player, ObjectGuid::LowType groupGuid, float radius,
-    std::vector<ObjectGuid::LowType>& outCandidates, std::string& report) const
+void GobGroupMgr::DiscardNearScan(uint32 accountId)
 {
-    outCandidates.clear();
-    if (!player)
+    std::scoped_lock lock(_mutex);
+    _nearPreviews.erase(accountId);
+}
+
+bool GobGroupMgr::BuildNearScanUnlocked(Player* player, ObjectGuid::LowType groupGuid, float radius,
+    NearScan& scan, std::string& report) const
+{
+    if (!player->IsInWorld() || !player->FindMap() || player->GetActivePropertyId())
     {
-        report = "Player required";
-        return 0;
+        report = "Для поиска объектов выйдите из дома и дождитесь загрузки карты.";
+        return false;
     }
 
-    std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
     if (!RequireGroupUnlocked(groupGuid, resolved, report))
-        return 0;
+        return false;
 
-    ObjectGuid::LowType const rootGuid = resolved.RootGuid;
-    GroupRecord const* group = FindGroup(rootGuid);
-    if (!group)
+    GroupRecord const* group = FindGroup(resolved.RootGuid);
+    if (!group || IsBusyUnlocked(resolved.RootGuid))
     {
-        report = Trinity::StringFormat("Group root {} not found", rootGuid);
-        return 0;
+        report = "Группа недоступна или занята. Повторите поиск позже.";
+        return false;
     }
+    if (!ValidateGroupIntegrity(*group, report))
+        return false;
 
-    GameObjectData const* rootData = sObjectMgr->GetGameObjectData(rootGuid);
-    if (!rootData || rootData->mapId != player->GetMapId())
+    scan.Character = player->GetGUID().GetCounter();
+    scan.Login = player->GetInGameTime();
+    scan.MapId = player->GetMapId();
+    scan.InstanceId = player->GetInstanceId();
+    scan.InputGuid = groupGuid;
+    scan.RootGuid = resolved.RootGuid;
+    scan.Radius = radius;
+    auto const viewer = sRoleplayPhaseMgr.GetPlayerContext(scan.Character, scan.MapId);
+    scan.PhaseId = viewer.PhaseId;
+    scan.ViewerLayers = viewer.LayerMask;
+    auto const layersFor = [&](ObjectGuid::LowType spawnId) -> uint32
     {
-        report = "Player must be on the same map as the group root";
-        return 0;
+        auto const context = sRoleplayPhaseMgr.GetSpawnContext(RoleplayPhaseSpawnType::GameObject, spawnId, scan.MapId);
+        return viewer.Shares(context) ? context.LayerMask : 0;
+    };
+
+    GameObjectData const* rootData = sObjectMgr->GetGameObjectData(scan.RootGuid);
+    uint32 const rootLayers = layersFor(scan.RootGuid);
+    if (!rootData || rootData->mapId != scan.MapId || !rootLayers)
+    {
+        report = "Корень должен находиться на вашей карте, в вашей фазе и доступном слое.";
+        return false;
+    }
+    scan.Group.emplace_back(scan.RootGuid, rootLayers);
+    for (ObjectGuid::LowType member : group->Members)
+    {
+        uint32 const layers = layersFor(member);
+        if (!layers)
+        {
+            report = "Часть группы недоступна в ваших слоях. Проверьте состав группы.";
+            return false;
+        }
+        scan.Group.emplace_back(member, layers);
     }
 
     GameObject* rootObject = nullptr;
-    auto bounds = player->GetMap()->GetGameObjectBySpawnIdStore().equal_range(rootGuid);
+    auto bounds = player->GetMap()->GetGameObjectBySpawnIdStore().equal_range(scan.RootGuid);
     for (auto itr = bounds.first; itr != bounds.second; ++itr)
     {
-        if (itr->second)
+        if (itr->second && player->CanSeeInPhaseContexts(itr->second))
         {
             rootObject = itr->second;
             break;
         }
     }
-
     if (!rootObject)
     {
-        report = "Group root must be loaded to scan nearby objects";
-        return 0;
+        report = "Подойдите к корню группы и повторите поиск.";
+        return false;
     }
 
     std::vector<GameObject*> nearby;
     rootObject->GetGameObjectListWithOptionsInGrid(nearby, radius, {});
-
-    uint32 skipped = 0;
-    std::ostringstream oss;
     for (GameObject* go : nearby)
     {
-        if (!go || !go->GetSpawnId())
+        if (!go || !go->GetSpawnId() || go->GetSpawnId() == scan.RootGuid || !player->CanSeeInPhaseContexts(go))
             continue;
 
-        ObjectGuid::LowType spawnId = go->GetSpawnId();
-        if (spawnId == rootGuid)
-            continue;
-
-        std::string error;
-        if (!ValidateSpawnForGroup(spawnId, rootGuid, false, error))
-        {
-            ++skipped;
-            continue;
-        }
-
-        if (!IsVisibleInLogicalContext(player, spawnId))
-        {
-            ++skipped;
-            continue;
-        }
-
-        // already in this group
-        if (std::find(group->Members.begin(), group->Members.end(), spawnId) != group->Members.end())
-        {
-            ++skipped;
-            continue;
-        }
-
-        outCandidates.push_back(spawnId);
+        ObjectGuid::LowType const spawnId = go->GetSpawnId();
+        uint32 const layers = layersFor(spawnId);
+        std::string reason;
+        if (layers && ValidateSpawnForGroup(spawnId, scan.RootGuid, false, reason))
+            scan.Candidates.emplace_back(spawnId, layers);
     }
-
-    std::sort(outCandidates.begin(), outCandidates.end());
-    outCandidates.erase(std::unique(outCandidates.begin(), outCandidates.end()), outCandidates.end());
-
-    oss << "Candidates: " << outCandidates.size() << ", skipped: " << skipped;
-    if (!outCandidates.empty())
-    {
-        oss << " [";
-        for (size_t i = 0; i < outCandidates.size(); ++i)
-        {
-            if (i)
-                oss << ", ";
-            oss << outCandidates[i];
-            if (i >= 31)
-            {
-                oss << ", ...";
-                break;
-            }
-        }
-        oss << ']';
-    }
-    report = oss.str();
-    return uint32(outCandidates.size());
-}
-
-bool GobGroupMgr::AddNear(Player* player, ObjectGuid::LowType groupGuid, float radius, bool confirm, std::string& report)
-{
-    std::vector<ObjectGuid::LowType> candidates;
-    uint32 count = ScanNear(player, groupGuid, radius, candidates, report);
-    if (!confirm)
-    {
-        report += " (dry-run; pass confirm to add)";
-        return count > 0;
-    }
-
-    std::scoped_lock lock(_mutex);
-    ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(groupGuid, resolved, report))
-        return false;
-
-    ObjectGuid::LowType const rootGuid = resolved.RootGuid;
-    GroupRecord* group = FindGroup(rootGuid);
-    if (!group)
-    {
-        report = Trinity::StringFormat("Group root {} not found", rootGuid);
-        return false;
-    }
-
-    if (IsBusyUnlocked(rootGuid))
-    {
-        report = "Group is busy with a transform job";
-        return false;
-    }
+    auto& candidates = scan.Candidates;
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
 
     size_t const available = GOBGROUP_MAX_MEMBERS - group->Members.size();
     if (candidates.size() > available)
-        candidates.resize(available);
-
-    std::vector<std::pair<ObjectGuid::LowType, MemberRelativeTransform>> rows;
-    rows.reserve(candidates.size());
-    uint64 const rootPhaseId = GetLogicalPhaseId(rootGuid);
-    uint32 failed = 0;
-    for (ObjectGuid::LowType spawnId : candidates)
     {
-        std::string error;
-        if (!ValidateSpawnForGroup(spawnId, rootGuid, false, error))
-        {
-            ++failed;
-            continue;
-        }
-        uint64 const memberPhaseId = GetLogicalPhaseId(spawnId);
-        if (memberPhaseId && memberPhaseId != rootPhaseId)
-        {
-            ++failed;
-            continue;
-        }
+        report = Trinity::StringFormat("Найдено {} GO, в группе свободно {}. Уменьшите радиус и повторите поиск.",
+            candidates.size(), available);
+        return false;
+    }
+    return true;
+}
 
-        MemberRelativeTransform relative;
-        if (!ComputeRelativeForMember(rootGuid, spawnId, relative, error))
-        {
-            ++failed;
-            continue;
-        }
+bool GobGroupMgr::ScanNear(Player* player, ObjectGuid::LowType groupGuid, float radius, uint32& count, std::string& report)
+{
+    if (!player || !player->GetSession())
+        return false;
 
-        rows.emplace_back(spawnId, relative);
+    std::scoped_lock lock(_mutex);
+    auto const now = std::chrono::steady_clock::now();
+    std::erase_if(_nearPreviews, [now](auto const& item) { return item.second.Expires <= now; });
+    uint32 const account = player->GetSession()->GetAccountId();
+    _nearPreviews.erase(account);
+    NearScan scan{};
+    if (!BuildNearScanUnlocked(player, groupGuid, radius, scan, report))
+        return false;
+
+    count = uint32(scan.Candidates.size());
+    if (!count)
+    {
+        report = "В этом радиусе нет доступных GO для добавления.";
+        return true;
     }
 
-    std::string error;
-    if (!PersistRelativeRows(rootGuid, rows, error))
+    report = Trinity::StringFormat("Корень {}. В радиусе {} доступно {} GO. GUID объектов", scan.RootGuid, radius, count);
+    // Each line fits even when all ten spawn IDs use 20 decimal digits.
+    for (size_t i = 0; i < scan.Candidates.size(); ++i)
     {
-        report = error.empty() ? "Failed to persist nearby members" : error;
+        report += (i % 10 == 0 ? "\n" : ", ");
+        report += std::to_string(scan.Candidates[i].first);
+    }
+    report += Trinity::StringFormat("\nПодтвердите за 60 секунд — .gobject group addnear {} {} confirm", groupGuid, radius);
+    _nearPreviews.emplace(account, NearPreview{ std::move(scan), now + std::chrono::seconds(60) });
+    return true;
+}
+
+bool GobGroupMgr::AddNear(Player* player, ObjectGuid::LowType groupGuid, float radius, bool bypass, std::string& report,
+    std::function<void(bool, uint32)> reply)
+{
+    if (!player || !player->GetSession())
+        return false;
+
+    std::scoped_lock lock(_mutex);
+    // Consume on every attempt. Never silently replace a preview with a fresh search.
+    auto preview = _nearPreviews.extract(player->GetSession()->GetAccountId());
+    if (preview.empty() || preview.mapped().Expires <= std::chrono::steady_clock::now())
+    {
+        report = "Нет действующего поиска. Выполните .gobject group scan с тем же GUID и радиусом.";
         return false;
     }
 
-    if (rootPhaseId)
+    NearScan current{};
+    if (!BuildNearScanUnlocked(player, groupGuid, radius, current, report))
+        return false;
+    if (current != preview.mapped().Scan)
     {
-        std::vector<uint64> memberIds;
-        memberIds.reserve(rows.size());
-        for (auto const& [memberGuid, relative] : rows)
-            memberIds.push_back(memberGuid);
+        report = "Изменился состав, радиус или контекст поиска. Повторите .gobject group scan.";
+        return false;
+    }
 
-        if (!sRoleplayPhaseMgr.AssignPersistentSpawns(RoleplayPhaseSpawnType::GameObject, memberIds, rootPhaseId))
+    std::vector<std::pair<ObjectGuid::LowType, MemberRelativeTransform>> rows;
+    rows.reserve(current.Candidates.size());
+    for (auto const& candidate : current.Candidates)
+    {
+        ObjectGuid::LowType const spawnId = candidate.first;
+        if (!RoleplayCommandPhaseGuard::AllowsViewerSpawnMutation(player, nullptr,
+            RoleplayPhaseSpawnType::GameObject, spawnId, bypass, "gobgroup_addnear_member", true))
         {
-            WorldDatabaseTransaction rollback = WorldDatabase.BeginTransaction();
-            for (uint64 memberGuid : memberIds)
-                rollback->PAppend("DELETE FROM gameobject_group WHERE member_guid = {}", memberGuid);
-            WorldDatabase.DirectCommitTransaction(rollback);
-            report = "Failed to assign nearby members to the group's logical RP phase";
+            report = "Недостаточно прав для добавления всего набора. Повторите поиск.";
             return false;
         }
+        MemberRelativeTransform relative;
+        if (!ComputeRelativeForMember(current.RootGuid, spawnId, relative, report))
+            return false;
+        rows.emplace_back(spawnId, relative);
     }
 
-    for (auto const& [memberGuid, relative] : rows)
+    // Every candidate already belongs to the root's phase. Grouping must not
+    // rewrite phase bindings or layers in a second database.
+    auto const root = current.RootGuid;
+    auto const* base = sObjectMgr->GetGameObjectData(root);
+    if (!base || rows.empty())
     {
-        group->Members.push_back(memberGuid);
-        group->Relatives[memberGuid] = relative;
-        _memberToRoot[memberGuid] = rootGuid;
+        report = "Проверьте корень и повторите поиск.";
+        return false;
     }
-    std::sort(group->Members.begin(), group->Members.end());
-
-    report = Trinity::StringFormat("Added {} in one DB transaction, failed {}. {}",
-        rows.size(), failed, report);
-    return !rows.empty();
+    auto tx = WorldDatabase.BeginTransaction();
+    tx->RequireSession();
+    auto stored = rows;
+    using namespace GobGroupTransform;
+    if (CurrentVersion() == Version::Rigid)
+        for (auto& row : stored)
+            row.second = ConvertRelative(row.second, base->rotation, Version::Rigid, Version::Legacy);
+    // A concurrent membership must abort the complete insert instead of changing
+    // another group's root through ON DUPLICATE KEY UPDATE.
+    AppendRelativeUpsertChunks(tx, root, stored, false);
+    _nearWrites.insert(root);
+    for (auto const& row : rows)
+        _nearWrites.insert(row.first);
+    _metadataWrites.AddCallback(WorldDatabase.AsyncCommitTransaction(tx)).AfterComplete(
+        [this, root, rows = std::move(rows), reply = std::move(reply)](bool saved)
+    {
+        // Runs in Update with _mutex held. Publish all confirmed members together.
+        _nearWrites.erase(root);
+        for (auto const& row : rows)
+            _nearWrites.erase(row.first);
+        GroupRecord* group = FindGroup(root);
+        if (!saved || !group || !sObjectMgr->GetGameObjectData(root)
+            || std::any_of(rows.begin(), rows.end(), [&](auto const& row)
+                { return !sObjectMgr->GetGameObjectData(row.first) || _memberToRoot.contains(row.first) || _groups.contains(row.first); }))
+        {
+            if (group)
+                MarkDirty(*group, "Не подтверждено добавление рядом. Проверьте группу и выполните .gobject group reload.");
+            return reply(false, 0);
+        }
+        for (auto const& [memberGuid, relative] : rows)
+        {
+            group->Members.push_back(memberGuid);
+            group->Relatives[memberGuid] = relative;
+            _memberToRoot[memberGuid] = root;
+        }
+        std::sort(group->Members.begin(), group->Members.end());
+        reply(true, uint32(rows.size()));
+    });
+    return true;
 }
 
 bool GobGroupMgr::Capture(ObjectGuid::LowType anyGuid, bool silent, std::string& error)
 {
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(anyGuid, resolved, error))
+    if (!RequireGroupUnlocked(anyGuid, resolved, error, GroupAccess::Pose))
     {
         if (silent)
             error.clear();
@@ -1794,6 +2092,11 @@ bool GobGroupMgr::EnqueueTransform(ObjectGuid::LowType rootGuid, Position const&
     QuaternionData const& newRootRotation, uint32 targetMapId, bool updateMap,
     bool requireRelativeConsistency, std::string& error)
 {
+    if (_maintenancePending)
+    {
+        error = "Дождитесь завершения обслуживания групп.";
+        return false;
+    }
     GroupRecord* group = FindGroup(rootGuid);
     if (!group)
     {
@@ -1861,9 +2164,33 @@ bool GobGroupMgr::EnqueueTransform(ObjectGuid::LowType rootGuid, Position const&
 
 bool GobGroupMgr::StartJobDb(GroupJob& job)
 {
+    using namespace GobGroupTransform;
     WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
+    trans->RequireSession();
     GobGroupTransform::AppendTransformUpdateChunks(trans, job.Plan, job.UpdateMap);
-    if (!job.PendingRelatives.empty())
+    auto const& base = job.Plan.Rows.front();
+    if (CurrentVersion() == Version::Rigid && (base.NewRotation != base.OldRotation || !job.PendingRelatives.empty()))
+    {
+        // The legacy relative quaternion depends on the new root rotation.
+        // Keep it in the same commit as the world poses for a reversible switch.
+        // Preserve the local offsets instead of deriving them from rounded world coordinates.
+        auto legacy = job.PendingRelatives;
+        if (legacy.empty())
+        {
+            GroupRecord const* group = FindGroup(job.RootGuid);
+            if (!group)
+            {
+                job.Error = "Group disappeared before saving the transform";
+                return false;
+            }
+            for (auto id : group->Members)
+                legacy.emplace_back(id, group->Relatives.at(id));
+        }
+        for (auto& row : legacy)
+            row.second = ConvertRelative(row.second, base.NewRotation, Version::Rigid, Version::Legacy);
+        AppendRelativeUpsertChunks(trans, job.RootGuid, legacy);
+    }
+    else if (!job.PendingRelatives.empty())
         GobGroupTransform::AppendRelativeUpsertChunks(trans, job.RootGuid, job.PendingRelatives);
     for (size_t offset = 0; offset < job.PendingSizes.size(); offset += GOBGROUP_SQL_CHUNK_SIZE)
     {
@@ -1886,6 +2213,7 @@ bool GobGroupMgr::StartJobDb(GroupJob& job)
             "ON DUPLICATE KEY UPDATE size = VALUES(size)",
             sizeCase.str(), inList.str()).c_str());
     }
+    job.SqlChunks = uint32(trans->GetSize());
     job.Phase = JobPhase::DbPending;
     job.DbStartMs = getMSTime();
 
@@ -2116,6 +2444,8 @@ void GobGroupMgr::CompleteJob(ObjectGuid::LowType rootGuid, bool success, std::s
 void GobGroupMgr::Update(uint32 /*diff*/)
 {
     std::scoped_lock lock(_mutex);
+    _metadataWrites.ProcessReadyCallbacks();
+    _maintenanceReads.ProcessReadyCallbacks();
     for (auto& [rootGuid, jobPtr] : _jobs)
     {
         if (!jobPtr || jobPtr->Phase != JobPhase::Calculated)
@@ -2152,11 +2482,20 @@ void GobGroupMgr::OnSingleObjectTransformSaved(ObjectGuid::LowType spawnId)
 
 bool GobGroupMgr::CanEditGameObject(ObjectGuid::LowType spawnId, std::string& error) const
 {
+    if (RpsCollection::GoLock::Busy(spawnId))
+    {
+        error = Trinity::StringFormat("Объект {} открыт в редакторе участка.", spawnId);
+        return false;
+    }
+
     std::scoped_lock lock(_mutex);
 
     ResolvedGroup resolved;
     if (!TryResolveGroupUnlocked(spawnId, resolved))
         return true;
+
+    if (!RequireGroupUnlocked(spawnId, resolved, error, GroupAccess::Pose))
+        return false;
 
     if (IsBusyUnlocked(resolved.RootGuid))
     {
@@ -2178,7 +2517,7 @@ void GobGroupMgr::OnGameObjectDeleted(ObjectGuid::LowType spawnId)
         WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
         trans->PAppend("DELETE FROM gameobject_group WHERE root_guid = {}", spawnId);
         trans->PAppend("DELETE FROM gameobject_group_root WHERE root_guid = {}", spawnId);
-        WorldDatabase.CommitTransaction(trans);
+        CommitMetadata(trans, group->Members);
 
         UnindexGroup(*group);
         _jobs.erase(spawnId);
@@ -2199,7 +2538,9 @@ void GobGroupMgr::OnGameObjectDeleted(ObjectGuid::LowType spawnId)
         return;
 
     ObjectGuid::LowType const rootGuid = memberIt->second;
-    WorldDatabase.PExecute("DELETE FROM gameobject_group WHERE member_guid = {}", spawnId);
+    auto tx = WorldDatabase.BeginTransaction();
+    tx->PAppend("DELETE FROM gameobject_group WHERE member_guid = {}", spawnId);
+    CommitMetadata(tx);
 
     if (GroupRecord* group = FindGroup(rootGuid))
     {
@@ -2213,7 +2554,7 @@ bool GobGroupMgr::Sync(ObjectGuid::LowType groupGuid, std::string& error)
 {
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(groupGuid, resolved, error))
+    if (!RequireGroupUnlocked(groupGuid, resolved, error, GroupAccess::Pose))
         return false;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -2234,15 +2575,9 @@ bool GobGroupMgr::Sync(ObjectGuid::LowType groupGuid, std::string& error)
     QuaternionData const newRootRot = rotations[rootGuid];
 
     // Sync keeps root in place and rewrites members from saved relatives.
-    bool const wasDirty = group->Dirty;
-    std::string const previousDirtyReason = group->DirtyReason;
-    ClearDirty(*group);
     if (!EnqueueTransform(rootGuid, rootPos, newRootRot, mapId, false, false, error))
-    {
-        group->Dirty = wasDirty;
-        group->DirtyReason = previousDirtyReason;
         return false;
-    }
+    _jobs.at(rootGuid)->ClearDirtyOnSuccess = true;
     return true;
 }
 
@@ -2250,7 +2585,7 @@ bool GobGroupMgr::Move(ObjectGuid::LowType groupGuid, Position const& newRootPos
 {
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(groupGuid, resolved, error))
+    if (!RequireGroupUnlocked(groupGuid, resolved, error, GroupAccess::Pose))
         return false;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -2289,7 +2624,7 @@ bool GobGroupMgr::Turn(ObjectGuid::LowType groupGuid, float newOrientation, std:
 {
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(groupGuid, resolved, error))
+    if (!RequireGroupUnlocked(groupGuid, resolved, error, GroupAccess::Pose))
         return false;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -2333,7 +2668,7 @@ bool GobGroupMgr::Nudge(ObjectGuid::LowType groupGuid, float dx, float dy, float
 
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(groupGuid, resolved, error))
+    if (!RequireGroupUnlocked(groupGuid, resolved, error, GroupAccess::Pose))
         return false;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -2376,7 +2711,7 @@ bool GobGroupMgr::RotateDelta(ObjectGuid::LowType groupGuid, float dYawRad, floa
 
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(groupGuid, resolved, error))
+    if (!RequireGroupUnlocked(groupGuid, resolved, error, GroupAccess::Pose))
         return false;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -2404,9 +2739,8 @@ bool GobGroupMgr::RotateDelta(ObjectGuid::LowType groupGuid, float dYawRad, floa
     }
 
     // Local composition: new = base * delta (delta applied in root local frame).
-    // ApplyRelativeRotation(rel, root) = rel * root.
     QuaternionData const delta = QuaternionData::fromEulerAnglesZYX(dYawRad, dPitchRad, dRollRad);
-    QuaternionData const composed = GobGroupTransform::ApplyRelativeRotation(baseRotation, delta);
+    QuaternionData const composed = GobGroupTransform::ComposeLocalDelta(baseRotation, delta);
 
     float yaw = 0.f, pitch = 0.f, roll = 0.f;
     composed.toEulerAnglesZYX(yaw, pitch, roll);
@@ -2425,7 +2759,7 @@ bool GobGroupMgr::ScaleUniform(ObjectGuid::LowType groupGuid, float factor, std:
 
     std::scoped_lock lock(_mutex);
     ResolvedGroup resolved;
-    if (!RequireGroupUnlocked(groupGuid, resolved, error))
+    if (!RequireGroupUnlocked(groupGuid, resolved, error, GroupAccess::Pose))
         return false;
 
     ObjectGuid::LowType const rootGuid = resolved.RootGuid;
@@ -2439,6 +2773,15 @@ bool GobGroupMgr::ScaleUniform(ObjectGuid::LowType groupGuid, float factor, std:
     if (IsBusyUnlocked(rootGuid))
     {
         error = "Group is busy with a transform job";
+        return false;
+    }
+
+    // Scale replaces the offsets before EnqueueTransform can compare them.
+    // Never use stale offsets to overwrite a linked group's current poses.
+    bool const linked = RpsCollection::Spawn::Bound(rootGuid);
+    if (linked && (group->Dirty || !CheckRelativeConsistency(*group, error)))
+    {
+        error = "Проверьте положение объектов через .gobject group check перед изменением размера.";
         return false;
     }
 
@@ -2502,6 +2845,11 @@ bool GobGroupMgr::ScaleUniform(ObjectGuid::LowType groupGuid, float factor, std:
         if (!std::isfinite(newSize) || newSize <= 0.f)
         {
             error = Trinity::StringFormat("Non-finite scale for {}", spawnId);
+            return false;
+        }
+        if (linked && (newSize < 0.1f || newSize > 3.f))
+        {
+            error = Trinity::StringFormat("После изменения размер GO {} выйдет за пределы декора от 0,1 до 3.", spawnId);
             return false;
         }
         sizes.emplace_back(spawnId, newSize);

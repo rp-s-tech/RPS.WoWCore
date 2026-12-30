@@ -11,14 +11,20 @@
 
 #include "noble_next_gobgroup_mgr.h"
 #include "noble_next_gobgroup_protocol.h"
+#include "../GobBlueprint/noble_next_gobblueprint_mgr.h"
 
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "ChatCommandTags.h"
+#include "GameObjectSettingsMgr.h"
 #include "Language.h"
+#include "ObjectAccessor.h"
+#include "Log.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "RoleplayPhaseMgr.h"
 #include "WorldSession.h"
@@ -36,6 +42,7 @@ namespace RoleplayCore::NobleNext
     using namespace Trinity::ChatCommands;
 
     using GameObjectSpawnId = Variant<Hyperlink<gameobject>, ObjectGuid::LowType>;
+    using SpawnMutation = RoleplayCommandPhaseGuard::Mutation;
 
     class GobGroupCommands : public CommandScript
     {
@@ -112,15 +119,46 @@ namespace RoleplayCore::NobleNext
             return !requested || bypass;
         }
 
+        // The phase guard already authorized the selected object's owner and
+        // context. Only an identical scope may reuse that authorization. Avoid
+        // writing one audit row per member on every drag of the group.
+        static bool SameCollectionScope(Player const& player, uint64 guid)
+        {
+            if (!RpsCollection::Spawn::Bound(guid))
+                return true;
+            std::vector<uint64> members;
+            if (!sGobGroupMgr.TryGetGroupSpawnIds(guid, members) || members.size() < 2)
+                return false;
+            GameObjectAuthor const principal = sGameObjectSettingsMgr.GetAuthor(guid);
+            if (!principal.PlayerGuid || !principal.BnetAccountId)
+                return false;
+            auto const type = RoleplayPhaseSpawnType::GameObject;
+            auto const context = sRoleplayPhaseMgr.GetSpawnContext(type, guid, player.GetMapId());
+            for (uint64 member : members)
+            {
+                auto const* data = sObjectMgr->GetGameObjectData(member);
+                if (!data || data->mapId != player.GetMapId() || !RpsCollection::Spawn::Bound(member)
+                    || RpsCollection::GoLock::Busy(member))
+                    return false;
+                GameObjectAuthor const author = sGameObjectSettingsMgr.GetAuthor(member);
+                auto const scope = sRoleplayPhaseMgr.GetSpawnContext(type, member, data->mapId);
+                if (author.PlayerGuid != principal.PlayerGuid || author.BnetAccountId != principal.BnetAccountId
+                    || scope.PhaseId != context.PhaseId || scope.LayerMask != context.LayerMask)
+                    return false;
+            }
+            return true;
+        }
+
         static bool ResolveGroupRoot(ChatHandler* handler, Player* player, ObjectGuid::LowType anyGuid, ObjectGuid::LowType& outRoot,
-            std::string_view verb, bool allPhasesBypass = false, bool forMutation = false, std::string_view auditAction = {})
+            std::string_view verb, bool allPhasesBypass = false, bool forMutation = false, std::string_view auditAction = {},
+            SpawnMutation mutation = SpawnMutation::General)
         {
             auto checkSpawn = [&](ObjectGuid::LowType spawnId) -> bool
             {
                 if (forMutation)
                 {
                     if (!RoleplayCommandPhaseGuard::AllowsViewerSpawnMutation(player, handler,
-                        RoleplayPhaseSpawnType::GameObject, spawnId, allPhasesBypass, auditAction))
+                        RoleplayPhaseSpawnType::GameObject, spawnId, allPhasesBypass, auditAction, false, mutation))
                         return false;
                 }
                 else
@@ -152,6 +190,9 @@ namespace RoleplayCore::NobleNext
 
             if (outRoot != anyGuid && !checkSpawn(outRoot))
                 return false;
+
+            if (mutation == SpawnMutation::Pose && !SameCollectionScope(*player, outRoot))
+                return Fail(handler, verb, "Проверьте доступность всей группы, карту, владельца, фазу и слои.");
 
             return true;
         }
@@ -269,7 +310,7 @@ namespace RoleplayCore::NobleNext
             handler->SendSysMessage("  .gobject group rotate <group-guid> <dYawDeg> [dPitchDeg] [dRollDeg]");
             handler->SendSysMessage("  .gobject group scale <group-guid> <factor>");
             handler->SendSysMessage("  .gobject group relocate <group-guid> <map> <x> <y> <z> <o> confirm");
-            handler->SendSysMessage("  .gobject group reload | .gobject group cleanup confirm");
+            handler->SendSysMessage("  .gobject group reload | .gobject group cleanup [confirm]");
             return Ok(handler, "help");
         }
 
@@ -380,19 +421,20 @@ namespace RoleplayCore::NobleNext
             if (!RequirePlayer(handler, player, "scan"))
                 return false;
 
-            if (!ValidateRadius(handler, player, "scan", radius))
-                return false;
-
             ObjectGuid::LowType root = 0;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "scan"))
+            if (!ValidateRadius(handler, player, "scan", radius)
+                || !ResolveGroupRoot(handler, player, *groupGuid, root, "scan"))
+            {
+                sGobGroupMgr.DiscardNearScan(player->GetSession()->GetAccountId());
                 return false;
+            }
 
-            std::vector<ObjectGuid::LowType> candidates;
+            uint32 count = 0;
             std::string report;
-            uint32 count = sGobGroupMgr.ScanNear(player, root, radius, candidates, report);
+            if (!sGobGroupMgr.ScanNear(player, *groupGuid, radius, count, report))
+                return Fail(handler, "scan", report);
             SendReport(handler, report);
-            handler->SendSysMessage(fmt::format(".gobject group scan: кандидатов {}.", count).c_str());
-            return Ok(handler, "scan", fmt::format("{}", count));
+            return Ok(handler, "scan", fmt::format("{}:{}:{}", count, *groupGuid, radius));
         }
 
         static bool HandleAddNear(ChatHandler* handler, GameObjectSpawnId groupGuid, float radius, EXACT_SEQUENCE("confirm"),
@@ -402,23 +444,33 @@ namespace RoleplayCore::NobleNext
             if (!RequirePlayer(handler, player, "addnear"))
                 return false;
 
-            if (!ValidateRadius(handler, player, "addnear", radius))
-                return false;
-
             ObjectGuid::LowType root = 0;
             bool bypass = false;
-            if (!ResolveRequestedBypass(player, handler, allPhases.has_value(), "gobgroup_addnear", bypass))
+            if (!ValidateRadius(handler, player, "addnear", radius)
+                || !ResolveRequestedBypass(player, handler, allPhases.has_value(), "gobgroup_addnear", bypass)
+                || !ResolveGroupRoot(handler, player, *groupGuid, root, "addnear", bypass, true, "gobgroup_addnear"))
+            {
+                sGobGroupMgr.DiscardNearScan(player->GetSession()->GetAccountId());
                 return false;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "addnear", bypass, true, "gobgroup_addnear"))
-                return false;
+            }
 
             std::string report;
-            if (!sGobGroupMgr.AddNear(player, root, radius, true, report))
+            auto reply = [guid = player->GetGUID(), login = player->GetInGameTime(), root](bool ok, uint32 count)
+            {
+                Player* current = ObjectAccessor::FindConnectedPlayer(guid);
+                if (!current || !current->GetSession() || current->GetInGameTime() != login)
+                    return;
+                std::string message = ok ? fmt::format("В группу {} добавлено {} GO.", root, count)
+                    : "Запись не подтверждена. Проверьте группу через .gobject group reload перед повтором.";
+                ChatHandler(current->GetSession()).SendSysMessage(message);
+                GobGroupProtocol::SendResult(current, "addnear", ok ? "ok" : "error", ok ? std::to_string(root) : message);
+            };
+            if (!sGobGroupMgr.AddNear(player, *groupGuid, radius, bypass, report, std::move(reply)))
                 return Fail(handler, "addnear", report);
 
             ActivateGroup(player, root);
-            SendReport(handler, report);
-            return Ok(handler, "addnear", fmt::format("{}", root));
+            handler->SendSysMessage("Состав группы отправлен на сохранение.");
+            return Queued(handler, "addnear", root, fmt::format("{}", root));
         }
 
         static bool HandleRemove(ChatHandler* handler, GameObjectSpawnId groupGuid, GameObjectSpawnId memberGuid,
@@ -618,13 +670,13 @@ namespace RoleplayCore::NobleNext
             ObjectGuid::LowType anyGuid = *guid;
             bool const allowed = silent
                 ? RoleplayCommandPhaseGuard::AllowsAuthorizedGobMoverMutation(player,
-                    RoleplayPhaseSpawnType::GameObject, anyGuid, "gobgroup_capture")
+                    RoleplayPhaseSpawnType::GameObject, anyGuid, "gobgroup_capture", SpawnMutation::Pose)
                 : RoleplayCommandPhaseGuard::AllowsViewerSpawnMutation(player, handler,
-                    RoleplayPhaseSpawnType::GameObject, anyGuid, false, "gobgroup_capture");
-            if (!allowed)
+                    RoleplayPhaseSpawnType::GameObject, anyGuid, false, "gobgroup_capture", false, SpawnMutation::Pose);
+            if (!allowed || !SameCollectionScope(*player, anyGuid))
             {
                 std::string const error = fmt::format(
-                    "GO {} capture requires current logical RP phase and editor/manager/owner role.", anyGuid);
+                    "GO {}. Проверьте доступность группы и права на изменение в текущей фазе.", anyGuid);
                 if (silent)
                 {
                     GobGroupProtocol::SendResult(player, "capture", "error", error);
@@ -659,7 +711,7 @@ namespace RoleplayCore::NobleNext
                 return false;
 
             ObjectGuid::LowType root = 0;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "recalc", false, true, "gobgroup_recalc"))
+            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "recalc", false, true, "gobgroup_recalc", SpawnMutation::Pose))
                 return false;
 
             std::string error;
@@ -678,7 +730,7 @@ namespace RoleplayCore::NobleNext
                 return false;
 
             ObjectGuid::LowType root = 0;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "sync", false, true, "gobgroup_sync"))
+            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "sync", false, true, "gobgroup_sync", SpawnMutation::Pose))
                 return false;
 
             std::string error;
@@ -701,7 +753,7 @@ namespace RoleplayCore::NobleNext
             bool bypass = false;
             if (!ResolveRequestedBypass(player, handler, allPhases.has_value(), "gobgroup_move", bypass))
                 return false;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "move", bypass, true, "gobgroup_move"))
+            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "move", bypass, true, "gobgroup_move", SpawnMutation::Pose))
                 return false;
 
             Position pos = player->GetPosition();
@@ -728,7 +780,7 @@ namespace RoleplayCore::NobleNext
             bool bypass = false;
             if (!ResolveRequestedBypass(player, handler, allPhases.has_value(), "gobgroup_turn", bypass))
                 return false;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "turn", bypass, true, "gobgroup_turn"))
+            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "turn", bypass, true, "gobgroup_turn", SpawnMutation::Pose))
                 return false;
 
             float o = orientation.value_or(player->GetOrientation());
@@ -821,7 +873,7 @@ namespace RoleplayCore::NobleNext
             bool bypass = false;
             if (!ResolveRequestedBypass(player, handler, allPhases.has_value(), "gobgroup_nudge", bypass))
                 return false;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "nudge", bypass, true, "gobgroup_nudge"))
+            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "nudge", bypass, true, "gobgroup_nudge", SpawnMutation::Pose))
                 return false;
 
             float dx = 0.f, dy = 0.f, dz = 0.f;
@@ -849,7 +901,7 @@ namespace RoleplayCore::NobleNext
             bool bypass = false;
             if (!ResolveRequestedBypass(player, handler, allPhases.has_value(), "gobgroup_rotate", bypass))
                 return false;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "rotate", bypass, true, "gobgroup_rotate"))
+            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "rotate", bypass, true, "gobgroup_rotate", SpawnMutation::Pose))
                 return false;
 
             float const dYaw = float(dYawDeg * float(M_PI) / 180.f);
@@ -876,7 +928,7 @@ namespace RoleplayCore::NobleNext
             bool bypass = false;
             if (!ResolveRequestedBypass(player, handler, allPhases.has_value(), "gobgroup_scale", bypass))
                 return false;
-            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "scale", bypass, true, "gobgroup_scale"))
+            if (!ResolveGroupRoot(handler, player, *groupGuid, root, "scale", bypass, true, "gobgroup_scale", SpawnMutation::Pose))
                 return false;
 
             std::string error;
@@ -914,32 +966,62 @@ namespace RoleplayCore::NobleNext
             return Queued(handler, "relocate", root, fmt::format("{}:{}", root, mapId));
         }
 
-        static bool HandleReload(ChatHandler* handler)
+        static bool Maintain(ChatHandler* handler, GobGroupMgr::Maintenance action)
         {
+            std::string_view const verb = action == GobGroupMgr::Maintenance::Reload ? "reload" : "cleanup";
             Player* player = nullptr;
-            if (!RequirePlayer(handler, player, "reload"))
+            if (!RequirePlayer(handler, player, verb))
                 return false;
+            if (sGobBlueprintMgr.HasPendingSpawn())
+                return Fail(handler, verb, "Дождитесь завершения постановки шаблонов.");
 
+            auto reply = [guid = player->GetGUID(), login = player->GetInGameTime(), account = player->GetSession()->GetAccountId(),
+                verb, action](std::string const& error, uint64 roots, uint64 members)
+            {
+                bool const success = error.empty();
+                std::string detail = error;
+                if (success)
+                {
+                    if (action == GobGroupMgr::Maintenance::Preview)
+                        detail = fmt::format("preview:{}:{}", roots, members);
+                    else
+                        detail = action == GobGroupMgr::Maintenance::Reload ? "reloaded" : "confirmed";
+                }
+                TC_LOG_INFO("scripts.noblenext.gobgroup", "Group {} by {} success={} result={}",
+                    verb, guid.ToString(), success, detail);
+                Player* current = ObjectAccessor::FindConnectedPlayer(guid);
+                if (!current || !current->GetSession() || current->GetInGameTime() != login
+                    || current->GetSession()->GetAccountId() != account)
+                    return;
+                ChatHandler chat(current->GetSession());
+                if (!success)
+                    chat.SendSysMessage(detail);
+                else if (action == GobGroupMgr::Maintenance::Preview)
+                {
+                    chat.SendSysMessage(fmt::format("Без физических объектов осталось корней: {}, связей: {}.", roots, members));
+                    if (roots || members)
+                        chat.SendSysMessage("Для очистки проверенных связей в течение 60 секунд введите .gobject group cleanup confirm.");
+                }
+                else
+                    chat.SendSysMessage(action == GobGroupMgr::Maintenance::Reload
+                        ? "Кэш групп перезагружен." : "Очистка связей завершена. Кэш групп перезагружен.");
+                GobGroupProtocol::SendResult(current, verb, success ? "ok" : "error", detail);
+            };
             std::string error;
-            if (!sGobGroupMgr.Reload(error))
-                return Fail(handler, "reload", error);
-
-            handler->SendSysMessage(".gobject group reload: cache перезагружен.");
-            return Ok(handler, "reload");
+            if (!sGobGroupMgr.Maintain(*player, action, std::move(reply), error))
+                return Fail(handler, verb, error);
+            GobGroupProtocol::SendResult(player, verb, "queued", {});
+            return true;
         }
 
-        static bool HandleCleanup(ChatHandler* handler, EXACT_SEQUENCE("confirm"))
+        static bool HandleReload(ChatHandler* handler)
         {
-            Player* player = nullptr;
-            if (!RequirePlayer(handler, player, "cleanup"))
-                return false;
+            return Maintain(handler, GobGroupMgr::Maintenance::Reload);
+        }
 
-            std::string report;
-            if (!sGobGroupMgr.CleanupOrphans(true, report))
-                return Fail(handler, "cleanup", report);
-
-            SendReport(handler, report);
-            return Ok(handler, "cleanup");
+        static bool HandleCleanup(ChatHandler* handler, Optional<EXACT_SEQUENCE("confirm")> confirm)
+        {
+            return Maintain(handler, confirm ? GobGroupMgr::Maintenance::Cleanup : GobGroupMgr::Maintenance::Preview);
         }
     };
 }

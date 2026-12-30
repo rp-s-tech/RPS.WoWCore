@@ -1,10 +1,13 @@
 #include "RoleplayCommandPhaseGuard.h"
 
 #include "Chat.h"
+#include "GameObjectSettingsMgr.h"
 #include "Object.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "WorldSession.h"
 
 #include <fmt/format.h>
@@ -40,6 +43,9 @@ std::string FormatPhaseTag(uint64 phaseId)
 
 std::string FormatContextTag(RoleplayLayer::Context context)
 {
+    if (!context.LayerMask)
+        return "[Дом без RP-фаз и слоёв]";
+
     // ObjectSearch.lua parses the complete phase tag, including its closing bracket.
     return fmt::format("{} [RP Layers: {}]", FormatPhaseTag(context.PhaseId), RoleplayLayer::Format(context.LayerMask));
 }
@@ -51,7 +57,7 @@ std::string FormatSpawnTag(RoleplayPhaseSpawnType type, uint64 spawnId, uint32 m
 
 uint64 GetViewerPhaseId(Player const* viewer)
 {
-    if (!viewer)
+    if (!viewer || viewer->GetActivePropertyId())
         return 0;
 
     return sRoleplayPhaseMgr.GetPlayerPhaseId(viewer->GetGUID().GetCounter(), viewer->GetMapId());
@@ -130,10 +136,20 @@ bool DenyCrossPhase(ChatHandler* handler, SpawnContext const& ctx, std::string_v
 }
 
 bool AllowsViewerSpawnMutation(Player* viewer, ChatHandler* handler, RoleplayPhaseSpawnType type,
-    uint64 spawnId, bool allPhasesBypass, std::string_view auditAction, bool requireCurrentMap)
+    uint64 spawnId, bool allPhasesBypass, std::string_view auditAction, bool requireCurrentMap, Mutation mutation)
 {
     if (!viewer || !viewer->GetSession())
         return false;
+
+    if (viewer->GetActivePropertyId())
+    {
+        if (handler)
+        {
+            handler->SendSysMessage("В доме нельзя изменять постоянные спавны мира.");
+            handler->SetSentErrorMessage(true);
+        }
+        return false;
+    }
 
     // Deletion accepts a persistent GUID even if the grid is unloaded. --all-phases
     // grants a phase override only, never a remote map or an unknown spawn.
@@ -191,6 +207,45 @@ bool AllowsViewerSpawnMutation(Player* viewer, ChatHandler* handler, RoleplayPha
         return false;
     }
 
+    if (type == RoleplayPhaseSpawnType::GameObject)
+    {
+        // A phase override never authorizes a concurrent edit or disposal of
+        // the item represented by a real collection spawn.
+        if (RpsCollection::GoLock::Busy(spawnId))
+        {
+            if (handler)
+            {
+                handler->SendSysMessage("Идёт правка или преобразование GO. Дождитесь завершения операции.");
+                handler->SetSentErrorMessage(true);
+            }
+            return false;
+        }
+        if (RpsCollection::Spawn::Bound(spawnId))
+        {
+            WorldSession const* session = viewer->GetSession();
+            GameObjectAuthor const author = sGameObjectSettingsMgr.GetAuthor(spawnId);
+            bool const owner = author.PlayerGuid == characterGuid && author.BnetAccountId
+                && author.BnetAccountId == session->GetBattlenetAccountId();
+            // A selected target can outlive GM mode or a demotion. Inspection (.gm world) grants no write access.
+            auto const* permissions = session->GetRBACData();
+            bool const staff = viewer->IsGameMaster() && session->GetSecurity() >= SEC_GAMEMASTER
+                && permissions && permissions->GetSecurityLevel() >= SEC_GAMEMASTER
+                && permissions->HasPermission(rbac::RBAC_PERM_COMMAND_GM);
+            if (mutation != Mutation::Pose || (!owner && !staff))
+            {
+                if (handler)
+                {
+                    if (mutation == Mutation::Pose)
+                        handler->SendSysMessage("Для изменения чужого GO нужен уровень ГМ от 2 и включённый режим .gm on.");
+                    else
+                        handler->PSendSysMessage("GO связан с декором. Владелец может вернуть его командой .gdecor fromgo %llu.", spawnId);
+                    handler->SetSentErrorMessage(true);
+                }
+                return false;
+            }
+        }
+    }
+
     sRoleplayPhaseMgr.WriteAudit(viewer->GetGUID().GetCounter(), viewer->GetSession()->GetAccountId(),
         auditAction, ctx.SpawnPhaseId,
         fmt::format(R"({{"spawn_id":{},"viewer_phase":{},"target_phase":{},"bypass":"{}"}})",
@@ -201,6 +256,8 @@ bool AllowsViewerSpawnMutation(Player* viewer, ChatHandler* handler, RoleplayPha
 bool AuthorizeGobMoverTarget(Player* viewer, RoleplayPhaseSpawnType type, uint64 spawnId, bool allPhasesBypass)
 {
     if (!viewer || !viewer->GetSession() || !spawnId)
+        return false;
+    if (type == RoleplayPhaseSpawnType::GameObject && RpsCollection::GoLock::Busy(spawnId))
         return false;
 
     SpawnContext const ctx = Resolve(viewer, type, spawnId);
@@ -232,14 +289,16 @@ void RevokeGobMoverAuthorization(Player const* viewer)
 }
 
 bool AllowsAuthorizedGobMoverMutation(Player* viewer, RoleplayPhaseSpawnType type, uint64 spawnId,
-    std::string_view auditAction)
+    std::string_view auditAction, Mutation mutation)
 {
     if (!viewer || !viewer->GetSession() || !spawnId)
+        return false;
+    if (type == RoleplayPhaseSpawnType::GameObject && RpsCollection::GoLock::Busy(spawnId))
         return false;
 
     SpawnContext const ctx = Resolve(viewer, type, spawnId);
     if (!ctx.CrossPhase)
-        return AllowsViewerSpawnMutation(viewer, nullptr, type, spawnId, false, auditAction);
+        return AllowsViewerSpawnMutation(viewer, nullptr, type, spawnId, false, auditAction, false, mutation);
 
     bool authorized = false;
     {
@@ -259,6 +318,6 @@ bool AllowsAuthorizedGobMoverMutation(Player* viewer, RoleplayPhaseSpawnType typ
         }
     }
 
-    return authorized && AllowsViewerSpawnMutation(viewer, nullptr, type, spawnId, true, auditAction);
+    return authorized && AllowsViewerSpawnMutation(viewer, nullptr, type, spawnId, true, auditAction, false, mutation);
 }
 }

@@ -430,6 +430,11 @@ void Roleplay::CreatureDelete(Creature* creature)
 
 Creature* Roleplay::CreatePersistentCreature(Player* chr, uint32 id, std::string& error)
 {
+    if (chr->GetActivePropertyId())
+    {
+        error = "В доме нельзя создавать постоянных НИП.";
+        return nullptr;
+    }
     error = "Не удалось создать постоянного НИП.";
     auto const creator = sRoleplayPhaseMgr.GetPlayerContext(chr->GetGUID().GetCounter(), chr->GetMapId());
     uint64 const activePhaseId = creator.PhaseId;

@@ -1299,10 +1299,15 @@ void HousingMap::SendNeighborhoodMapEntryAuras(Player* player)
 
 void HousingMap::SendPlotEnterSpellPackets(Player* player, uint8 plotIndex)
 {
+    SendPlotEnterSpellPackets(player, GetPlotAreaTrigger(plotIndex), { 55, 56, 9 }, true);
+}
+
+void HousingMap::SendPlotEnterSpellPackets(Player* player, AreaTrigger* plotAt, std::array<uint16, 3> const& slots, bool replaceLast)
+{
     // Plot AT overlap spells (not map-entry), invoked from at_housing_plot's OnUnitEnter.
     // Manual packets are required - these DNT spell IDs don't exist in DB2.
 
-    // 1. Spell 1239847 — plot enter tracking aura (slot 55, NOT slot 50 which is the tutorial aura)
+    // 1. Spell 1239847 — plot enter tracking aura (retail slot 55)
     {
         ObjectGuid castId = ObjectGuid::Create<HighGuid::Cast>(
             SPELL_CAST_SOURCE_NORMAL, player->GetMapId(), SPELL_HOUSING_PLOT_ENTER,
@@ -1313,7 +1318,7 @@ void HousingMap::SendPlotEnterSpellPackets(Player* player, uint8 plotIndex)
         auraUpdate.UnitGUID = player->GetGUID();
 
         WorldPackets::Spells::AuraInfo auraInfo;
-        auraInfo.Slot = 55;
+        auraInfo.Slot = slots[0];
         auraInfo.AuraData.emplace();
         auraInfo.AuraData->CastID = castId;
         auraInfo.AuraData->SpellID = SPELL_HOUSING_PLOT_ENTER;
@@ -1350,7 +1355,7 @@ void HousingMap::SendPlotEnterSpellPackets(Player* player, uint8 plotIndex)
     }
 
     // 2. Set HasPlayers on the plot AreaTrigger, between the first and second spell sets.
-    if (AreaTrigger* plotAt = GetPlotAreaTrigger(plotIndex))
+    if (plotAt)
         plotAt->SetAreaTriggerFlag(AreaTriggerFieldFlags::HasPlayers);
 
     // 3. Spell 469226 — plot presence aura (slot 56)
@@ -1364,7 +1369,7 @@ void HousingMap::SendPlotEnterSpellPackets(Player* player, uint8 plotIndex)
         auraUpdate.UnitGUID = player->GetGUID();
 
         WorldPackets::Spells::AuraInfo auraInfo;
-        auraInfo.Slot = 56;
+        auraInfo.Slot = slots[1];
         auraInfo.AuraData.emplace();
         auraInfo.AuraData->CastID = castId2;
         auraInfo.AuraData->SpellID = SPELL_HOUSING_PLOT_PRESENCE;
@@ -1404,14 +1409,16 @@ void HousingMap::SendPlotEnterSpellPackets(Player* player, uint8 plotIndex)
     // 4. Spell 1266699 — slot 9 replacement (preceded by slot 9 removal)
     // CastFlags: START=15, GO=781, GoEx=16, GoEx2=4
     {
-        // Remove existing slot 9 aura
-        WorldPackets::Spells::AuraUpdate auraRemove;
-        auraRemove.UpdateAll = false;
-        auraRemove.UnitGUID = player->GetGUID();
-        WorldPackets::Spells::AuraInfo removeInfo;
-        removeInfo.Slot = 9;
-        auraRemove.Auras.push_back(std::move(removeInfo));
-        player->SendDirectMessage(auraRemove.Write());
+        if (replaceLast)
+        {
+            WorldPackets::Spells::AuraUpdate auraRemove;
+            auraRemove.UpdateAll = false;
+            auraRemove.UnitGUID = player->GetGUID();
+            WorldPackets::Spells::AuraInfo removeInfo;
+            removeInfo.Slot = slots[2];
+            auraRemove.Auras.push_back(std::move(removeInfo));
+            player->SendDirectMessage(auraRemove.Write());
+        }
 
         ObjectGuid castId3 = ObjectGuid::Create<HighGuid::Cast>(
             SPELL_CAST_SOURCE_NORMAL, player->GetMapId(), SPELL_HOUSING_PLOT_ENTER_2,
@@ -1422,7 +1429,7 @@ void HousingMap::SendPlotEnterSpellPackets(Player* player, uint8 plotIndex)
         auraUpdate.UpdateAll = false;
         auraUpdate.UnitGUID = player->GetGUID();
         WorldPackets::Spells::AuraInfo auraInfo;
-        auraInfo.Slot = 9;
+        auraInfo.Slot = slots[2];
         auraInfo.AuraData.emplace();
         auraInfo.AuraData->CastID = castId3;
         auraInfo.AuraData->SpellID = SPELL_HOUSING_PLOT_ENTER_2;

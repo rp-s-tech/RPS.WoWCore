@@ -1469,6 +1469,12 @@ namespace
         }
 
         std::string const& operation = (*fields)[0];
+        if (player->GetActivePropertyId() && operation != "CONTEXT")
+        {
+            SendResult(player, requestId, "error", "RP phases are disabled inside a house");
+            return true;
+        }
+
         if (operation == "CONTEXT")
             HandleContext(player, requestId, *fields);
         else if (operation == "INFO")
@@ -1557,9 +1563,12 @@ bool SendContext(Player* player, std::string_view requestId)
     if (!player || !player->GetSession())
         return false;
 
-    uint64 const phaseId = sRoleplayPhaseMgr.GetPlayerPhaseId(player->GetGUID().GetCounter(), player->GetMapId());
+    uint64 const propertyId = player->GetActivePropertyId();
+    uint64 const phaseId = propertyId ? 0 : sRoleplayPhaseMgr.GetPlayerPhaseId(player->GetGUID().GetCounter(), player->GetMapId());
     std::string payload = "phase=" + std::to_string(phaseId)
         + "|character=" + std::to_string(player->GetGUID().GetCounter());
+    if (propertyId)
+        payload += "|property=" + std::to_string(propertyId);
     if (phaseId)
     {
         RoleplayPhaseInfo phase;

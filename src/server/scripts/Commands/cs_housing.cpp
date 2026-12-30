@@ -127,6 +127,13 @@ private:
             return false;
         }
 
+        if (housing->GetPropertyId())
+        {
+            handler->SendSysMessage("This command cannot delete a personal property.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
         housing->Delete();
         handler->PSendSysMessage("House of %s deleted.", owner->GetName());
         return true;

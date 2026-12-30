@@ -33,8 +33,10 @@ EndScriptData */
 #include "GameEventMgr.h"
 #include "GameObject.h"
 #include "GameObjectAI.h"
+#include "GameObjectCollectionMgr.h"
 #include "GameObjectNoteText.h"
 #include "GameObjectSettingsMgr.h"
+#include "GameObjectSettingsAdapter.h"
 #include "GameTime.h"
 #include "Language.h"
 #include "Log.h"
@@ -46,10 +48,18 @@ EndScriptData */
 #include "Player.h"
 #include "PoolMgr.h"
 #include "RBAC.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionMode.h"
+#include "RoleplayCollectionPairs.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "RoleplayPhaseMgr.h"
+#include "RoleplayPropertyWmo.h"
+#include "RoleplayWorldDecorStore.h"
 #include "WorldSession.h"
 #include "noble_next_gobgroup_hook.h"
+#include <algorithm>
+#include <cmath>
 #include <fmt/format.h>
 #include <sstream>
 
@@ -57,6 +67,7 @@ using namespace Trinity::ChatCommands;
 
 using GameObjectSpawnId = Variant<Hyperlink<gameobject>, ObjectGuid::LowType>;
 using GameObjectEntry = Variant<Hyperlink<gameobject_entry>, uint32>;
+using SpawnMutation = RoleplayCommandPhaseGuard::Mutation;
 
 // definitions are over in cs_npc.cpp
 bool HandleNpcSpawnGroup(ChatHandler* handler, std::vector<Variant<uint32, EXACT_SEQUENCE("force"), EXACT_SEQUENCE("ignorerespawn")>> const& opts);
@@ -118,8 +129,72 @@ class gobject_commandscript : public CommandScript
         return "none";
     }
 
+    static void PrintDecorAction(ChatHandler* handler, uint64 guid, uint64 placement)
+    {
+        Player const& player = *handler->GetPlayer();
+        auto const* permissions = handler->GetSession()->GetRBACData();
+        if (!permissions || permissions->GetSecurityLevel() < SEC_GAMEMASTER
+            || handler->GetSession()->GetSecurity() < SEC_GAMEMASTER
+            || !permissions->HasPermission(rbac::RBAC_PERM_COMMAND_GOBJECT_DELETE)
+            || !RpsCollection::Spawn::Enabled() || !RpsCollection::CanConvert(player)
+            || (player.IsGameMaster() ? !RpsCollection::CanEditPermanentGo(player) : !placement))
+            return;
+
+        auto eligible = [&](uint64 id)
+        {
+            auto const author = sGameObjectSettingsMgr.GetAuthor(id);
+            if (!author.BnetAccountId || author.PlayerGuid != player.GetGUID().GetCounter()
+                || author.BnetAccountId != handler->GetSession()->GetBattlenetAccountId() || RpsCollection::GoLock::Busy(id))
+                return false;
+            auto const* data = sObjectMgr->GetGameObjectData(id);
+            auto const* info = data ? sObjectMgr->GetGameObjectTemplate(data->id) : nullptr;
+            if (!info || data->mapId != player.GetMapId() || !RpsCollection::World::InertModelFile(*info))
+                return false;
+            uint64 const linked = RpsCollection::Spawn::PlacementId(id);
+            if (!linked)
+                return !placement;
+            auto const* row = RpsWorldDecor::Store::Lookup(linked);
+            return placement && row && row->SpawnGuid == id && RpsWorldDecor::Store::CanUsePlacement(player, *row);
+        };
+        std::vector<uint64> members;
+        if (NobleNext_GetGameObjectGroup(guid, members))
+        {
+            if (members.size() < 2 || !RpsCollection::Spawn::GroupsEnabled()
+                || !permissions->HasPermission(rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_DELETE)
+                || !std::ranges::all_of(members, eligible))
+                return;
+            handler->PSendSysMessage("Группа GO %llu, объектов %u. .gdecor fromgo %llu group |Haddon:NobleNext:gdecor:fromgogroup:%llu|h[Группу в декор]|h",
+                members.front(), uint32(members.size()), guid, guid);
+        }
+        else if (RpsCollection::GoLock::Standalone(guid) && eligible(guid))
+            handler->PSendSysMessage("Проверить и заменить GO декором — .gdecor fromgo %llu |Haddon:NobleNext:gdecor:fromgo:%llu|h[В декор]|h", guid, guid);
+    }
+
+    static void PrintGameObjectEditHints(ChatHandler* handler, uint64 guid, bool checkDeletion)
+    {
+        uint64 const placement = RpsCollection::Spawn::PlacementId(guid);
+        if (placement)
+        {
+            handler->PSendSysMessage("Связан с декором ID %llu. Удалить через .gobject delete нельзя.", placement);
+            handler->SendSysMessage("Для .gobject move, turn и set scale (0.1–3) нужны права на команду и на правку в общем мире или RP-фазе.\n"
+                "Для чужого GO, даже на том же аккаунте, дополнительно нужны уровень ГМ от 2, право .gm и режим .gm on.");
+        }
+        else if (checkDeletion)
+        {
+            std::string error;
+            if (!NobleNext_CanGameObjectBeEdited(guid, error))
+                handler->PSendSysMessage("Удаление ограничено: %s", error.c_str());
+            else if (sGameObjectCollectionMgr.IsProtectedSpawn(guid))
+                handler->SendSysMessage("Этот объект нельзя удалить до сверки склада коллекции.");
+            else
+                handler->SendSysMessage("Для .gobject delete нужны права на команду и на правку в общем мире или RP-фазе объекта. "
+                    "Декорации карты/WMO этой командой не удаляются.");
+        }
+        PrintDecorAction(handler, guid, placement);
+    }
+
     static void PrintGameObjectSpawnDetail(ChatHandler* handler, ObjectGuid::LowType guidLow,
-        uint32 entry, float x, float y, float z, float o, uint32 mapId, uint32 phaseId, uint32 phaseGroup)
+        uint32 entry, float x, float y, float z, float o, uint32 mapId, uint32 phaseId, uint32 phaseGroup, bool checkDeletion = false)
     {
         GameObjectTemplate const* objectInfo = sObjectMgr->GetGameObjectTemplate(entry);
         if (!objectInfo)
@@ -132,6 +207,7 @@ class gobject_commandscript : public CommandScript
             std::to_string(guidLow).c_str(), entry, x, y, z, mapId, o, phaseId, phaseGroup);
         handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatSpawnTag(RoleplayPhaseSpawnType::GameObject, guidLow, mapId));
         handler->PSendSysMessage("Owner account: %s", ResolveOwnerAccountLabel(guidLow).c_str());
+        PrintGameObjectEditHints(handler, guidLow, checkDeletion);
         if (Optional<GameObjectTeleport> const teleport = sGameObjectSettingsMgr.GetTeleport(guidLow))
             handler->PSendSysMessage("Поведение: телепорт (карта %u, X: %.2f Y: %.2f Z: %.2f)",
                 teleport->MapId, teleport->X, teleport->Y, teleport->Z);
@@ -152,12 +228,19 @@ class gobject_commandscript : public CommandScript
     }
 
     static bool CheckGameObjectMutation(ChatHandler* handler, ObjectGuid::LowType spawnId, std::string_view auditAction,
-        Optional<EXACT_SEQUENCE("--all-phases")> allPhases = {})
+        Optional<EXACT_SEQUENCE("--all-phases")> allPhases = {}, SpawnMutation mutation = SpawnMutation::General)
     {
         Player* player = handler->GetSession() ? handler->GetSession()->GetPlayer() : nullptr;
         if (!player)
         {
             handler->SendSysMessage("Команда доступна только в игре.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        if (player->GetActivePropertyId() || MapManager::GetMapPropertyId(player->FindMap()))
+        {
+            handler->SendSysMessage("В доме нельзя изменять спавны мира. Чтобы убрать WMO помещения, используйте .rps home unwmo.");
             handler->SetSentErrorMessage(true);
             return false;
         }
@@ -168,7 +251,7 @@ class gobject_commandscript : public CommandScript
         if (requestedBypass && !bypass)
             return false;
         if (!RoleplayCommandPhaseGuard::AllowsViewerSpawnMutation(player, handler, RoleplayPhaseSpawnType::GameObject,
-            spawnId, bypass, auditAction, true))
+            spawnId, bypass, auditAction, true, mutation))
             return false;
 
         std::string error;
@@ -208,12 +291,7 @@ class gobject_commandscript : public CommandScript
 
         PrintGameObjectSpawnDetail(handler, guidLow, data->id,
             data->spawnPoint.GetPositionX(), data->spawnPoint.GetPositionY(), data->spawnPoint.GetPositionZ(),
-            data->spawnPoint.GetOrientation(), data->mapId, data->phaseId, data->phaseGroup);
-        std::string deleteError;
-        if (!NobleNext_CanGameObjectBeEdited(guidLow, deleteError))
-            handler->PSendSysMessage("Удаление ограничено: {}", deleteError);
-        else
-            handler->SendSysMessage("Это серверный GO. Удаление возможно при наличии прав в его RP-фазе. Декорации карты/WMO этой командой не удаляются.");
+            data->spawnPoint.GetOrientation(), data->mapId, data->phaseId, data->phaseGroup, true);
         return true;
     }
 
@@ -283,6 +361,15 @@ public:
             handler->SendSysMessage("Команда доступна только в игре.");
             handler->SetSentErrorMessage(true);
             return false;
+        }
+
+        if (player->GetActivePropertyId() || MapManager::GetMapPropertyId(player->FindMap()))
+        {
+            if (!objectId || spawnTimeSecs)
+                handler->SendSysMessage("Для помещения используйте .gobject add <entry WMO> без времени возрождения.");
+            else
+                RpsProperty::Wmo::Add(*player, *objectId);
+            return true;
         }
 
         auto const creator = sRoleplayPhaseMgr.GetPlayerContext(player->GetGUID().GetCounter(), player->GetMapId());
@@ -363,6 +450,8 @@ public:
         player->SetLastTargetedGO2(spawnId);
 
         handler->PSendSysMessage(LANG_GAMEOBJECT_ADD, *objectId, objectInfo->name.c_str(), std::to_string(spawnId).c_str(), player->GetPositionX(), player->GetPositionY(), player->GetPositionZ());
+        if (objectInfo->IsWorldSettingsWmo)
+            GameObjectSettingsAdapter::HandlePassiveWmoUse(player, object);
         return true;
     }
 
@@ -634,6 +723,14 @@ public:
         if (!CheckGameObjectMutation(handler, *spawnId, "gobject_delete", allPhases))
             return false;
 
+        // RPS: refuse before detaching the owner, even with --all-phases.
+        if (sGameObjectCollectionMgr.IsProtectedSpawn(*spawnId))
+        {
+            handler->SendSysMessage("Этот объект нельзя удалить до сверки склада коллекции.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
         if (GameObject* object = handler->GetObjectFromPlayerMapByDbGuid(spawnId))
         {
             Player const* const player = handler->GetSession()->GetPlayer();
@@ -672,7 +769,9 @@ public:
         if (!guidLow)
             return false;
 
-        if (!CheckGameObjectMutation(handler, *guidLow, "gobject_turn", allPhases))
+        if (!CheckGameObjectMutation(handler, *guidLow, "gobject_turn", allPhases, SpawnMutation::Pose))
+            return false;
+        if (!std::isfinite(oz.value_or(0.f)) || !std::isfinite(oy.value_or(0.f)) || !std::isfinite(ox.value_or(0.f)))
             return false;
 
         GameObject* object = handler->GetObjectFromPlayerMapByDbGuid(guidLow);
@@ -718,7 +817,7 @@ public:
         if (!guidLow)
             return false;
 
-        if (!CheckGameObjectMutation(handler, *guidLow, "gobject_move", allPhases))
+        if (!CheckGameObjectMutation(handler, *guidLow, "gobject_move", allPhases, SpawnMutation::Pose))
             return false;
 
         GameObject* object = handler->GetObjectFromPlayerMapByDbGuid(guidLow);
@@ -1113,13 +1212,23 @@ public:
         if (!guidLow)
             return false;
 
-        if (!CheckGameObjectMutation(handler, *guidLow, "gobject_set_scale", allPhases))
+        if (!CheckGameObjectMutation(handler, *guidLow, "gobject_set_scale", allPhases, SpawnMutation::Pose))
             return false;
 
         GameObject* object = handler->GetObjectFromPlayerMapByDbGuid(guidLow);
         if (!object)
         {
             handler->PSendSysMessage(LANG_COMMAND_OBJNOTFOUND, std::to_string(*guidLow).c_str());
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        if (!std::isfinite(scale))
+            return false;
+        float const effective = scale <= 0.f ? object->GetGOInfo()->size : scale;
+        if (RpsCollection::Spawn::Bound(*guidLow) && !(effective >= 0.1f && effective <= 3.f))
+        {
+            handler->SendSysMessage("Для возврата GO в декор масштаб должен быть от 0.1 до 3.");
             handler->SetSentErrorMessage(true);
             return false;
         }

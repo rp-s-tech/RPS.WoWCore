@@ -27,6 +27,7 @@
 #include "Group.h"
 #include "HouseInteriorMap.h"
 #include "Housing.h"
+#include "HousingDefines.h"
 #include "HousingMap.h"
 #include "HousingMgr.h"
 #include "InstanceLockMgr.h"
@@ -36,6 +37,7 @@
 #include "NeighborhoodMgr.h"
 #include "OutdoorPvPMgr.h"
 #include "Player.h"
+#include "RoleplayProperty.h"
 #include "ScenarioMgr.h"
 #include "ScriptMgr.h"
 #include "World.h"
@@ -323,6 +325,10 @@ Map* MapManager::CreateMap(uint32 mapId, Player* player, Optional<uint32> lfgDun
     if (!player)
         return nullptr;
 
+    // The WMO template is a common map in DB2. Never create its shared instance for a property visit.
+    if (mapId == PropertyWmoMapId && RpsProperty::WmoEnabled())
+        return nullptr;
+
     MapEntry const* entry = sMapStore.LookupEntry(mapId);
     if (!entry)
         return nullptr;
@@ -420,8 +426,13 @@ Map* MapManager::CreateMap(uint32 mapId, Player* player, Optional<uint32> lfgDun
         map = FindMap_i(mapId, newInstanceId);
         if (map)
         {
+            // Legacy owner-counter lookups cannot select a property, even if the two ids happen to match.
+            HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(map);
+            if (interiorMap && interiorMap->GetPropertyId())
+                return nullptr;
+
             // Only the owner updates the source info on reuse; the exit handler reads it for every leaver.
-            if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(map); interiorMap && !isVisit)
+            if (interiorMap && !isVisit)
             {
                 if (Housing* housing = player->GetHousingByOwner(effectiveOwner))
                 {
@@ -591,9 +602,12 @@ void MapManager::Update(uint32 diff)
     MapMapType::iterator iter = i_maps.begin();
     while (iter != i_maps.end())
     {
-        if (iter->second->CanUnload(uint32(i_timer.GetCurrent())))
+        Map* candidate = iter->second.get();
+        if (candidate->CanUnload(uint32(i_timer.GetCurrent())) &&
+            !(candidate->GetInstanceId() >= FirstPropertyInstanceId &&
+              RpsProperty::HasIncomingTransfer(GetMapPropertyId(candidate), candidate->GetId(), candidate->GetInstanceId())))
         {
-            if (DestroyMap(iter->second.get()))
+            if (DestroyMap(candidate))
                 iter = i_maps.erase(iter);
             else
                 ++iter;

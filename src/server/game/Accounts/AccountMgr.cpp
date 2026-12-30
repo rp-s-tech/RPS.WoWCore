@@ -19,6 +19,7 @@
 #include "Config.h"
 #include "DatabaseEnv.h"
 #include "CryptoHash.h"
+#include "HousingMgr.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
@@ -97,33 +98,29 @@ AccountOpResult AccountMgr::DeleteAccount(uint32 accountId)
     if (!result)
         return AccountOpResult::AOR_NAME_NOT_EXIST;
 
-    // Obtain accounts characters
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARS_BY_ACCOUNT_ID);
-
-    stmt->setUInt32(0, accountId);
-
-    result = CharacterDatabase.Query(stmt);
-
-    if (result)
+    std::vector<ObjectGuid> characters;
+    if (!sHousingMgr.CheckAccountDeletion(accountId, characters))
     {
-        do
+        TC_LOG_ERROR("housing", "Account {} deletion refused: housing ownership or outstanding writes could not be cleared", accountId);
+        return AccountOpResult::AOR_DB_INTERNAL_ERROR;
+    }
+    for (ObjectGuid const& guid : characters)
+    {
+        if (Player* p = ObjectAccessor::FindConnectedPlayer(guid))
         {
-            ObjectGuid guid = ObjectGuid::Create<HighGuid::Player>((*result)[0].GetUInt64());
-
-            // Kick if player is online
-            if (Player* p = ObjectAccessor::FindConnectedPlayer(guid))
-            {
-                WorldSession* s = p->GetSession();
-                s->KickPlayer("AccountMgr::DeleteAccount Deleting the account"); // mark session to remove at next session list update
-                s->LogoutPlayer(false); // logout player without waiting next session list update
-            }
-
-            Player::DeleteFromDB(guid, accountId, false);       // no need to update realm characters
-        } while (result->NextRow());
+            WorldSession* s = p->GetSession();
+            s->KickPlayer("AccountMgr::DeleteAccount Deleting the account");
+            s->LogoutPlayer(false);
+        }
+        if (!Player::DeleteFromDB(guid, accountId, false))
+        {
+            TC_LOG_ERROR("entities.player", "Account {} retained: could not delete {}", accountId, guid.ToString());
+            return AccountOpResult::AOR_DB_INTERNAL_ERROR;
+        }
     }
 
     // table realm specific but common for all characters of account for realm
-    stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_TUTORIALS);
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_TUTORIALS);
     stmt->setUInt32(0, accountId);
     CharacterDatabase.Execute(stmt);
 

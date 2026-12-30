@@ -88,6 +88,8 @@ class Garrison;
 class Group;
 class Guild;
 class Housing;
+struct RpsPropertyState;
+namespace RpsProperty { struct Visit; }
 class Item;
 class LootRoll;
 class LootStore;
@@ -1343,6 +1345,11 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         bool IsGameMasterAcceptingWhispers() const { return IsGameMaster() && isAcceptWhispers(); }
         bool CanBeGameMaster() const;
         void SetGameMaster(bool on);
+        bool IsGMWorldEnabled() const { return _gmWorldEnabled; }
+        bool SetGMWorldEnabled(bool on);
+        bool CanInspectWorldObjects() const;
+        uint8 GetWorldSelectionMask() const { return _worldSelectionMask; }
+        void SetWorldSelectionMask(uint8 mask) { _worldSelectionMask = mask & 3; }
         bool isGMChat() const { return (m_ExtraFlags & PLAYER_EXTRA_GM_CHAT) != 0; }
         void SetGMChat(bool on) { if (on) m_ExtraFlags |= PLAYER_EXTRA_GM_CHAT; else m_ExtraFlags &= ~PLAYER_EXTRA_GM_CHAT; }
         bool isTaxiCheater() const { return (m_ExtraFlags & PLAYER_EXTRA_TAXICHEAT) != 0; }
@@ -1957,7 +1964,9 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
             Trinity::IteratorPair<UF::ChrCustomizationChoice const*> customizations);
         static void SavePositionInDB(WorldLocation const& loc, uint16 zoneId, ObjectGuid guid, CharacterDatabaseTransaction trans);
 
-        static void DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRealmChars = true, bool deleteFinally = false);
+        // True when the deletion was accepted for asynchronous commit.
+        static bool DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRealmChars = true, bool deleteFinally = false,
+            std::function<void(bool)> done = {});
         static void DeleteOldCharacters();
         static void DeleteOldCharacters(uint32 keepDays);
 
@@ -1973,6 +1982,7 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void setWeaponChangeTimer(uint32 time) {m_weaponChangeTimer = time;}
 
         uint64 GetMoney() const { return m_activePlayerData->Coinage; }
+        bool CanReceiveMoney(uint64 amount) const;
         bool ModifyMoney(int64 amount, bool sendError = true);
         bool HasEnoughMoney(uint64 amount) const { return (GetMoney() >= amount); }
         bool HasEnoughMoney(int64 amount) const{ return (amount < 0) || HasEnoughMoney(uint64(amount)); }
@@ -3087,8 +3097,27 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         ObjectGuid GetHouseVisitTarget() const { return _houseVisitTargetOwner; }
         void ClearHouseVisitTarget() { _houseVisitTargetOwner = ObjectGuid::Empty; }
 
-        void CreateHousing(ObjectGuid neighborhoodGuid, uint8 plotIndex);
-        void DeleteHousing(ObjectGuid neighborhoodGuid);
+        bool CreateHousing(ObjectGuid neighborhoodGuid, uint8 plotIndex, CharacterDatabaseTransaction trans);
+        void DeleteHousing(ObjectGuid neighborhoodGuid, bool alreadyDeleted = false);
+        bool BeginPlotPayment(ObjectGuid owner, uint64 amount, bool refund, uint8 paidPlot);
+        void FinishPlotPayment(bool committed);
+        bool IsPlotPaymentPending() const { return !_pendingPlotOwner.IsEmpty(); }
+        bool IsPayingForPlot(ObjectGuid owner) const { return _pendingPlotOwner == owner; }
+        void AppendPlotPayment(CharacterDatabaseTransaction const& trans);
+        // Optional RPS interiors. Never add them to the account neighborhood list.
+        uint64 GetActivePropertyId() const;
+        Housing* GetHousingByPropertyId(uint64 propertyId) const;
+        Housing const* GetGuestPropertyScene(uint64 propertyId) const;
+        bool IsPropertyGuest() const;
+        bool IsPropertyPreview() const;
+        bool HasValidPropertyVisit() const;
+        RpsProperty::Visit const* GetPropertyVisit() const;
+        void VisitProperty(RpsProperty::Visit const& visit);
+        bool IsPropertyProfileReserved(uint32 profileId) const;
+        void CreateProperty(uint32 profileId, uint32 mapId);
+        void EnterProperty(uint64 propertyId);
+        bool LeaveProperty();
+
         Housing* GetHousing() const;
         Housing* GetHousingForNeighborhood(ObjectGuid neighborhoodGuid) const;
         // Houses belong to the account: _housings also holds the other characters' houses.
@@ -3406,6 +3435,11 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         void _LoadPlayerData(PreparedQueryResult elementsResult, PreparedQueryResult flagsResult);
         void _LoadHouseRooms();
         void _LoadAccountHousings();
+        void _UpdatePropertyMap(Map* map);
+        void _SaveProperties(CharacterDatabaseTransaction const& trans);
+        WorldLocation const* _PropertyReturn() const;
+        bool _RecheckPropertyVisit();
+        void _VisitLoadedProperty(uint64 propertyId);
         void SetHouseRoomBit(uint32 houseRoomId);
         void _LoadHouseTypes();
         void SetHouseTypeBit(uint32 houseExteriorWmoDataId);
@@ -3505,6 +3539,9 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
         bool m_itemUpdateQueueBlocked;
 
         uint32 m_ExtraFlags;
+        // Session-only opt-in for inspection. Never serialize it with the character's extra flags.
+        bool _gmWorldEnabled = false;
+        uint8 _worldSelectionMask = 3; // Session-local. Bit 0 selects M2, bit 1 selects WMO.
         float _permanentScale = 1.0f;
         uint32 _permanentMorph = 0;
         std::array<RpsAppearance::Slot, RpsAppearance::SpellIds.size()> _appearanceSlots{};
@@ -3709,6 +3746,14 @@ class TC_GAME_API Player final : public Unit, public GridObject<Player>
 
         std::unique_ptr<Garrison> _garrison;
         std::vector<std::unique_ptr<Housing>> _housings;
+        ObjectGuid _pendingPlotOwner;
+        uint64 _lastQueuedMoney = 0;
+        uint64 _reservedPlotMoney = 0;
+        uint64 _pendingWalletAfterCommit = 0;
+        bool _pendingPlotRefund = false;
+        uint8 _pendingPaidPlot = 0;
+        void AppendPendingPlotSave(CharacterDatabaseTransaction const& trans);
+        std::shared_ptr<RpsPropertyState> _propertyState;
 
         bool _advancedCombatLoggingEnabled;
 

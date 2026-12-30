@@ -142,6 +142,9 @@ namespace GameObjectSettingsPolicy
     {
         switch (state)
         {
+            case ClickState::Filtered:
+                return (dynamicFlags | GO_DYNFLAG_LO_INTERACT_COND | GO_DYNFLAG_LO_NO_INTERACT)
+                    & ~uint32(GO_DYNFLAG_LO_ACTIVATE | GO_DYNFLAG_LO_HIGHLIGHT | GO_DYNFLAG_LO_SPARKLE);
             case ClickState::Inert:
                 // The client takes the gameobject for one whose interact condition is not met.
                 return (dynamicFlags | GO_DYNFLAG_LO_INTERACT_COND) & ~uint32(GO_DYNFLAG_LO_ACTIVATE | GO_DYNFLAG_LO_HIGHLIGHT);

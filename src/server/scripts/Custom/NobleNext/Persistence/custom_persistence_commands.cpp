@@ -16,6 +16,8 @@
 #include "Player.h"
 #include "RBAC.h"
 #include "RolePlay.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "WaypointManager.h"
 #include "WorldSession.h"
@@ -85,11 +87,20 @@ private:
         if (!RoleplayCommandPhaseGuard::AllowsViewerSpawnMutation(player, handler, type, spawnId,
             false, "persist_native_phase"))
             return false;
+        if (type == RoleplayPhaseSpawnType::GameObject && RpsCollection::Spawn::Bound(spawnId))
+            return Fail(handler, "Нельзя менять штатную фазу GO, пока он связан с коллекцией декора.");
         if (phaseId > std::numeric_limits<uint16>::max() || (phaseId && !sPhaseStore.LookupEntry(phaseId))
             || (phaseGroup && !sDB2Manager.GetPhasesForGroup(phaseGroup)))
             return Fail(handler, "Штатная фаза или группа фаз не найдена.");
         if (!PhaseWrites.emplace(type, spawnId).second)
             return Fail(handler, "Дождитесь подтверждения предыдущего сохранения этого спавна.");
+        // Keep the native phase stable from the eligibility check until the
+        // verified write is published. An import also reserves this spawn.
+        if (type == RoleplayPhaseSpawnType::GameObject && !RpsCollection::GoLock::Acquire(spawnId))
+        {
+            PhaseWrites.erase({ type, spawnId });
+            return Fail(handler, "Объект редактируется. Дождитесь окончания операции.");
+        }
 
         char const* table = type == RoleplayPhaseSpawnType::Creature ? "creature" : "gameobject";
         uint32 const mapId = player->GetMapId();
@@ -106,6 +117,8 @@ private:
             if (!success)
             {
                 PhaseWrites.erase({ type, spawnId });
+                if (type == RoleplayPhaseSpawnType::GameObject)
+                    RpsCollection::GoLock::Release(spawnId);
                 Reply(authorGuid, "Фаза не сохранена: ошибка записи в БД.");
                 return;
             }
@@ -116,6 +129,8 @@ private:
                 .WithCallback([authorGuid, objectGuid, mapId, instanceId, type, spawnId, phaseId, phaseGroup](QueryResult result)
             {
                 PhaseWrites.erase({ type, spawnId });
+                if (type == RoleplayPhaseSpawnType::GameObject)
+                    RpsCollection::GoLock::Release(spawnId);
                 if (!result || (*result)[0].GetUInt32() != phaseId || (*result)[1].GetUInt32() != phaseGroup)
                 {
                     Reply(authorGuid, "Запись фазы не подтверждена. Перечитайте спавн перед повтором.");

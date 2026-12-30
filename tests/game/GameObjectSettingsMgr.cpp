@@ -1342,6 +1342,39 @@ TEST_CASE("Behaviour that could not be deleted at startup does not pass to a new
     REQUIRE(storage.TeleportWrites + storage.NoteWrites == writes);
 }
 
+TEST_CASE("A passive WMO offers its author a menu without granting behavior rights", "[GameObjectSettings][collection]")
+{
+    FakeStorage storage;
+    GameObjectSettingsMgr mgr(storage);
+    mgr.SetAllowedTypes(GameObjectSettingsPolicy::ParseAllowedTypes("5,10"));
+    mgr.SetCollectionTypes(GameObjectSettingsPolicy::ParseAllowedTypes("5,7,10,19"));
+    mgr.RecordAuthor(100, { 7, 42 });
+    auto const author = Actor(42, 7);
+    GameObjectSettings::SpawnFacts const wmo{ 100, true, 9153373, GAMEOBJECT_TYPE_PHASEABLE_MO };
+
+    REQUIRE(mgr.DecideUse(author, wmo) == UseDecision::DefaultAction);
+    REQUIRE_FALSE(mgr.OpenPassiveWmoMenu(author, 0));
+    REQUIRE_FALSE(mgr.OpenPassiveWmoMenu(author, 101));
+    REQUIRE_FALSE(mgr.OpenPassiveWmoMenu(Actor(42, 7, false), 100));
+    REQUIRE_FALSE(mgr.OpenPassiveWmoMenu(Actor(43, 7), 100));
+    REQUIRE_FALSE(mgr.OpenPassiveWmoMenu(Actor(42, 8), 100));
+    REQUIRE(mgr.DrainUiEvents().empty());
+    REQUIRE(mgr.OpenPassiveWmoMenu(author, 100));
+    REQUIRE(mgr.OpenPassiveWmoMenu(author, 100)); // both use packets in one tick
+    REQUIRE(mgr.GetSelectedSpawn(author) == 100);
+    auto const events = mgr.DrainUiEvents();
+    REQUIRE(events.size() == 1);
+    REQUIRE(events[0].Kind == GameObjectSettingsMgr::UiEventKind::Menu);
+    REQUIRE(events[0].SpawnId == 100);
+    REQUIRE(mgr.SetTeleport(author, wmo, Place(0, 10.5f)) == ActionResult::TypeNotAllowed);
+    REQUIRE(mgr.SetNote(author, wmo, "", "text") == ActionResult::TypeNotAllowed);
+    REQUIRE(mgr.Clear(author, wmo) == ActionResult::TypeNotAllowed);
+    REQUIRE_FALSE(mgr.CanSetBehavior(wmo.Type));
+    REQUIRE(mgr.SetTeleportAsStaff(author, wmo, Place(0, 10.5f)) == ActionResult::Ok);
+    REQUIRE_FALSE(mgr.OpenPassiveWmoMenu(author, 100));
+    REQUIRE(mgr.DecideUse(author, wmo) == UseDecision::Teleport);
+}
+
 TEST_CASE("In the settings mode the menu opens for an own chair, but a teleport or a note on it is refused", "[GameObjectSettings][collection]")
 {
     FakeStorage storage;

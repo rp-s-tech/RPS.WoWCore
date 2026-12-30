@@ -898,6 +898,7 @@ struct GameObjectTemplate
     // Roleplay: the template has no action of its own (GameObjectSettingsPolicy::IsEmptyTemplate), set when
     // templates are loaded. World settings decide per viewer whether such a gameobject can be clicked.
     bool IsEmptyForWorldSettings = false;
+    bool IsWorldSettingsWmo = false;
 
     // helpers
     bool IsDespawnAtAction() const
@@ -1437,7 +1438,8 @@ struct GameObjectTemplate
         }
     }
 
-    // Roleplay: clients are told an empty Generic is a Goober, the client never offers a click on a Generic.
+    // Only empty Generic models can use the Goober interaction path.
+    // Phaseable WMO requires its native type in both create and query packets.
     uint32 GetTypeForClient() const
     {
         return IsEmptyForWorldSettings && type == GAMEOBJECT_TYPE_GENERIC ? uint32(GAMEOBJECT_TYPE_GOOBER) : type;

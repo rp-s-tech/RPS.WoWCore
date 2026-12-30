@@ -64,6 +64,7 @@
 #include "GameEventMgr.h"
 #include "GameEventSender.h"
 #include "GameObjectAI.h"
+#include "GameObjectSettingsAdapter.h"
 #include "Garrison.h"
 #include "GarrisonMgr.h"
 #include "GitRevision.h"
@@ -123,7 +124,12 @@
 #include "PerksProgramMgr.h"
 #include "PetitionMgr.h"
 #include "PhasingHandler.h"
+#include "RoleplayCollectionMode.h"
+#include "RoleplayDecorDyeRecovery.h"
 #include "RoleplayTerrainPresetService.h"
+#include "RoleplayProperty.h"
+#include "RoleplayWorldView.h"
+#include "RoleplayWorldPlotMirror.h"
 #include "PlayerChoice.h"
 #include "QuaternionData.h"
 #include "QueryCallback.h"
@@ -133,6 +139,7 @@
 #include "QuestMgr.h"
 #include "QuestObjectiveCriteriaMgr.h"
 #include "QuestPackets.h"
+#include "RBAC.h"
 #include "RealmList.h"
 #include "ReputationMgr.h"
 #include "RestMgr.h"
@@ -1266,6 +1273,18 @@ bool Player::TeleportTo(TeleportLocation const& teleportLocation, TeleportToOpti
     if (GetTeleportState() != TeleportState::NotTeleporting)
         return false;
 
+    uint32 const destination = teleportLocation.Location.GetMapId();
+    if (RpsProperty::Enabled() && (destination == HOUSE_INTERIOR_MAP_ID || destination == MapManager::PropertyWmoMapId))
+    {
+        if (teleportLocation.InstanceId && *teleportLocation.InstanceId >= MapManager::FirstPropertyInstanceId
+            && !MapManager::CanEnterPropertyMap(sMapMgr->FindMap(destination, *teleportLocation.InstanceId), this))
+            return false;
+        if (destination == MapManager::PropertyWmoMapId && RpsProperty::WmoEnabled()
+            && (!teleportLocation.InstanceId || *teleportLocation.InstanceId < MapManager::FirstPropertyInstanceId)
+            && !(GetMapId() == destination && GetActivePropertyId() && !teleportLocation.InstanceId))
+            return false;
+    }
+
     // preparing unsummon pet if lost (we must get pet before teleportation or will not find it later)
     Pet* pet = GetPet();
 
@@ -1315,7 +1334,10 @@ bool Player::TeleportTo(TeleportLocation const& teleportLocation, TeleportToOpti
     if (duel && GetMapId() != teleportLocation.Location.GetMapId() && GetMap()->GetGameObject(m_playerData->DuelArbiter))
         DuelComplete(DUEL_FLED);
 
-    if (GetMapId() == teleportLocation.Location.GetMapId() && (!teleportLocation.InstanceId || GetInstanceId() == teleportLocation.InstanceId))
+    // A denied RPS visit may return to the same map after its player was
+    // removed by the first transfer. Only a far port adds the player back.
+    if ((IsInWorld() || !GetActivePropertyId()) && GetMapId() == teleportLocation.Location.GetMapId()
+        && (!teleportLocation.InstanceId || GetInstanceId() == teleportLocation.InstanceId))
     {
         SetTeleportState(TeleportState::Initiated);
         //if teleport spell is cast in Unit::Update() func
@@ -1378,6 +1400,13 @@ bool Player::TeleportTo(TeleportLocation const& teleportLocation, TeleportToOpti
             SendTransferAborted(teleportLocation.Location.GetMapId(), abortParams.Reason, abortParams.Arg, abortParams.MapDifficultyXConditionId);
             return false;
         }
+
+        // A garrison refers to the original Draenor as its cosmetic parent.
+        // A client using the district copy needs the regular map entry packets
+        // (including WorldServerInfo) when crossing that boundary.
+        if ((options & TELE_TO_SEAMLESS) && GetMapId() != destination
+            && (RpsWorldDecor::View::Ready(*this) || RpsWorldDecor::View::WireMap(*GetSession(), destination) != destination))
+            options &= ~TELE_TO_SEAMLESS;
 
         // Seamless teleport can happen only if cosmetic maps match
         if (!oldmap ||
@@ -1446,7 +1475,7 @@ bool Player::TeleportTo(TeleportLocation const& teleportLocation, TeleportToOpti
         {
             // send transfer packets
             WorldPackets::Movement::TransferPending transferPending;
-            transferPending.MapID = teleportLocation.Location.GetMapId();
+            transferPending.MapID = RpsWorldDecor::View::WireMap(*GetSession(), destination);
             transferPending.OldMapPosition = teleportLocation.Location.GetPosition();
             if (teleportSpellId)
                 transferPending.TransferSpellID = teleportSpellId;
@@ -1457,7 +1486,7 @@ bool Player::TeleportTo(TeleportLocation const& teleportLocation, TeleportToOpti
                 {
                     shipTransferPending.ID = transportSpawn->TransportGameObjectId;
                     if (dynamic_cast<Transport*>(GetTransport()))
-                        shipTransferPending.OriginMapID = GetMapId();
+                        shipTransferPending.OriginMapID = RpsWorldDecor::View::WireMap(*GetSession(), GetMapId());
                     else
                         shipTransferPending.OriginMapID = -1;
                 }
@@ -2053,6 +2082,10 @@ bool Player::IsInAreaTrigger(AreaTriggerEntry const* areaTrigger) const
 
 void Player::SetGameMaster(bool on)
 {
+    if (!RpsCollection::PrepareGameMasterChange(*this, on))
+        return;
+
+    bool const changed = IsGameMaster() != on;
     if (on)
     {
         m_ExtraFlags |= PLAYER_EXTRA_GM_ON;
@@ -2094,6 +2127,47 @@ void Player::SetGameMaster(bool on)
     }
 
     UpdateObjectVisibility();
+    if (changed && IsInWorld() && !IsBeingTeleported() && RpsCollection::IsWorldThread())
+        GameObjectSettingsAdapter::RefreshSelection(this);
+}
+
+// May also run on MAP while building viewer-dependent flags. Fail closed if
+// the cache is invalidated: WorldSession::HasPermission can load it from SQL.
+static bool HasWorldInspectionPermission(Player const& player)
+{
+    WorldSession const* session = player.GetSession();
+    if (!RpsCollection::Enabled() || !session || session->GetPlayer() != &player || session->PlayerLogout()
+        || session->GetSecurity() < SEC_GAMEMASTER)
+        return false;
+
+    rbac::RBACData const* permissions = session->GetRBACData();
+    if (!permissions || permissions->GetSecurityLevel() < SEC_GAMEMASTER
+        || !permissions->HasPermission(rbac::RBAC_PERM_COMMAND_GM)
+        || !permissions->HasPermission(rbac::RBAC_PERM_COMMAND_WORLDSETTINGS)
+        || !permissions->HasPermission(rbac::RBAC_PERM_COMMAND_WORLDDECOR_BUILD))
+        return false;
+
+    auto const* permission = sAccountMgr->GetRBACPermission(rbac::RBAC_PERM_COMMAND_WORLDDECOR_BUILD);
+    return permission && permission->GetName() == "Command: worlddecor build";
+}
+
+bool Player::CanInspectWorldObjects() const
+{
+    return (IsGameMaster() || IsGMWorldEnabled()) && HasWorldInspectionPermission(*this);
+}
+
+bool Player::SetGMWorldEnabled(bool on)
+{
+    if (!RpsCollection::IsWorldThread() || !IsInWorld() || IsBeingTeleported()
+        || (on && !HasWorldInspectionPermission(*this)))
+        return false;
+
+    if (_gmWorldEnabled != on)
+    {
+        _gmWorldEnabled = on;
+        GameObjectSettingsAdapter::RefreshSelection(this);
+    }
+    return true;
 }
 
 bool Player::CanBeGameMaster() const
@@ -2147,6 +2221,10 @@ void Player::SetGMVisible(bool on)
     }
     else
     {
+        // Going invisible implicitly enables GM. Reject before changing whispers or visibility.
+        if (!RpsCollection::PrepareGameMasterChange(*this, true))
+            return;
+
         m_ExtraFlags |= PLAYER_EXTRA_GM_INVISIBLE;          //add flag
 
         SetAcceptWhispers(false);
@@ -3675,7 +3753,11 @@ void Player::BuildCreateUpdateBlockForPlayer(UpdateData* data, Player* target) c
         if (!target->HaveAtClient(&GetSession()->GetBattlenetAccount()))
             GetSession()->GetBattlenetAccount().BuildCreateUpdateBlockForPlayer(data, target);
         if (!target->HaveAtClient(&GetSession()->GetHousingPlayerHouseEntity()) && GetSession()->CanSeeHousingPlayerHouseEntity())
+        {
             GetSession()->GetHousingPlayerHouseEntity().BuildCreateUpdateBlockForPlayer(data, target);
+            if (RpsProperty::Enabled())
+                target->m_clientGUIDs.insert(GetSession()->GetHousingPlayerHouseEntity().GetGUID());
+        }
         Map const* map = FindMap();
         if (map && map->GetEntry()->IsNeighborhood() && !target->HaveAtClient(&GetSession()->GetHousingNeighborhoodMirrorEntity()))
             GetSession()->GetHousingNeighborhoodMirrorEntity().BuildCreateUpdateBlockForPlayer(data, target);
@@ -3929,7 +4011,8 @@ bool Player::HasActiveSpell(uint32 spell) const
  * @param updateRealmChars when this flag is set, the amount of characters on that realm will be updated in the realmlist
  * @param deleteFinally    if this flag is set, the config option will be ignored and the character will be permanently removed from the database
  */
-void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRealmChars, bool deleteFinally)
+bool Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRealmChars, bool deleteFinally,
+    std::function<void(bool)> done)
 {
     // Avoid realm-update for non-existing account
     if (accountId == 0)
@@ -3937,9 +4020,6 @@ void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRe
 
     // Convert guid to low GUID for CharacterNameData, but also other methods on success
     ObjectGuid::LowType guid = playerguid.GetCounter();
-    // The house dies with the character on every removal path (final purge after the undelete
-    // window, account unlink); the delete request already handled it, this is idempotent.
-    sHousingMgr.DeleteHouseForOwner(playerguid);
     uint32 charDeleteMethod = sWorld->getIntConfig(CONFIG_CHARDELETE_METHOD);
     CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(playerguid);
     std::string name;
@@ -3966,6 +4046,21 @@ void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRe
             charDeleteMethod = CHAR_DELETE_REMOVE;
     }
 
+    // Keep the house, roster and native stock in the same Characters commit
+    // as deletion or unlink. No independent async save may race that commit.
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    HousingMgr::OwnerChange change;
+    if ((charDeleteMethod == CHAR_DELETE_REMOVE || charDeleteMethod == CHAR_DELETE_UNLINK)
+        && !sHousingMgr.DeleteHouseForOwner(playerguid, accountId, bool(done), trans, change))
+    {
+        TC_LOG_ERROR("housing", "Cannot retire the house of {}. Character deletion cancelled.", playerguid.ToString());
+        return false;
+    }
+
+    // The selection-screen hook must not run when housing rejected deletion.
+    if (done)
+        sScriptMgr->OnPlayerDelete(playerguid, accountId);
+
     LoginDatabaseTransaction loginTransaction = LoginDatabase.BeginTransaction();
     LoginDatabasePreparedStatement* loginStmt = nullptr;
 
@@ -3976,7 +4071,6 @@ void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRe
     loginStmt->setUInt64(1, guid);
     loginTransaction->Append(loginStmt);
 
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
     if (ObjectGuid::LowType guildId = sCharacterCache->GetCharacterGuildIdByGuid(playerguid))
         if (Guild* guild = sGuildMgr->GetGuildById(guildId))
             guild->DeleteMember(trans, playerguid, false, false);
@@ -4432,7 +4526,6 @@ void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRe
             stmt->setUInt64(0, guid);
             trans->Append(stmt);
 
-            sCharacterCache->DeleteCharacterCacheEntry(playerguid, name);
             break;
         }
         // The character gets unlinked from the account, the name gets freed up and appears as deleted ingame
@@ -4441,7 +4534,6 @@ void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRe
             stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_DELETE_INFO);
             stmt->setUInt64(0, guid);
             trans->Append(stmt);
-            sCharacterCache->UpdateCharacterInfoDeleted(playerguid, true, "");
             break;
         }
         default:
@@ -4450,14 +4542,33 @@ void Player::DeleteFromDB(ObjectGuid playerguid, uint32 accountId, bool updateRe
 
             if (trans->GetSize() > 0)
                 CharacterDatabase.CommitTransaction(trans);
-            return;
+            return false;
     }
 
-    LoginDatabase.CommitTransaction(loginTransaction);
-    CharacterDatabase.CommitTransaction(trans);
-
-    if (updateRealmChars)
-        sWorld->UpdateRealmCharCount(accountId);
+    change.Unlink = charDeleteMethod == CHAR_DELETE_UNLINK;
+    auto publish = [loginTransaction, playerguid, accountId, name, unlink = change.Unlink, updateRealmChars, done = std::move(done)](bool applied)
+    {
+        if (applied)
+        {
+            if (unlink)
+                sCharacterCache->UpdateCharacterInfoDeleted(playerguid, true, "");
+            else
+                sCharacterCache->DeleteCharacterCacheEntry(playerguid, name);
+            LoginDatabase.CommitTransaction(loginTransaction);
+            if (updateRealmChars)
+                sWorld->UpdateRealmCharCount(accountId);
+        }
+        if (done)
+            done(applied);
+    };
+    if (!change.Owner.IsEmpty())
+        sHousingMgr.CommitOwnerChange(change, trans, std::move(publish));
+    else
+    {
+        CharacterDatabase.CommitTransaction(trans);
+        publish(true);
+    }
+    return true;
 }
 
 /**
@@ -4495,7 +4606,8 @@ void Player::DeleteOldCharacters(uint32 keepDays)
          do
          {
             Field* fields = result->Fetch();
-            Player::DeleteFromDB(ObjectGuid::Create<HighGuid::Player>(fields[0].GetUInt64()), fields[1].GetUInt32(), true, true);
+            if (!Player::DeleteFromDB(ObjectGuid::Create<HighGuid::Player>(fields[0].GetUInt64()), fields[1].GetUInt32(), true, true))
+                TC_LOG_ERROR("entities.player", "Deferred purge of character {} due to housing ownership or pending writes", fields[0].GetUInt64());
          }
          while (result->NextRow());
     }
@@ -9799,7 +9911,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId) const
     TC_LOG_DEBUG("network", "Player::SendInitWorldStates: Sending SMSG_INIT_WORLD_STATES for Map: {}, Zone: {}", mapId, zoneId);
 
     WorldPackets::WorldState::InitWorldStates packet;
-    packet.MapID = mapId;
+    packet.MapID = RpsWorldDecor::View::WireMap(*GetSession(), mapId);
     packet.AreaID = zoneId;
     packet.SubareaID = areaId;
 
@@ -19404,6 +19516,7 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
     m_questObjectiveCriteriaMgr->LoadFromDB(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_QUEST_STATUS_OBJECTIVES_CRITERIA), holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_QUEST_STATUS_OBJECTIVES_CRITERIA_PROGRESS));
 
     SetMoney(std::min(fields.money, MAX_MONEY_AMOUNT));
+    _lastQueuedMoney = GetMoney();
 
     std::vector<UF::ChrCustomizationChoice> customizations;
     if (PreparedQueryResult customizationsResult = holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_CUSTOMIZATIONS))
@@ -19506,6 +19619,12 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
     SetLegacyRaidDifficultyID(CheckLoadedLegacyRaidDifficultyID(fields.legacyRaidDifficulty));
 
     auto RelocateToHomebind = [this, &mapId, &instanceId]() { mapId = m_homebind.GetMapId(); instanceId = 0; WorldRelocate(m_homebind); };
+
+    // A runtime property instance is never a durable login destination.
+    if ((mapId == MapManager::PropertyWmoMapId && RpsProperty::WmoEnabled()) ||
+        ((mapId == HOUSE_INTERIOR_MAP_ID || mapId == MapManager::PropertyWmoMapId)
+         && instanceId >= MapManager::FirstPropertyInstanceId && RpsProperty::Enabled()))
+        RelocateToHomebind();
 
     _LoadGroup(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_GROUP));
 
@@ -22268,7 +22387,9 @@ void Player::SaveToDB(LoginDatabaseTransaction loginTransaction, CharacterDataba
         stmt->setUInt32(index++, m_playerData->PlayerFlags);
         stmt->setUInt32(index++, m_playerData->PlayerFlagsEx);
 
-        if (!IsBeingTeleported())
+        // Log out at the outside entrance, even if the client disconnected in the editor.
+        WorldLocation const* outside = _PropertyReturn();
+        if (!IsBeingTeleported() && !outside)
         {
             stmt->setUInt16(index++, (uint16)GetMapId());
             stmt->setUInt32(index++, (uint32)GetInstanceId());
@@ -22282,15 +22403,16 @@ void Player::SaveToDB(LoginDatabaseTransaction loginTransaction, CharacterDataba
         }
         else
         {
-            stmt->setUInt16(index++, (uint16)GetTeleportDest().Location.GetMapId());
+            WorldLocation const& destination = outside ? *outside : GetTeleportDest().Location;
+            stmt->setUInt16(index++, (uint16)destination.GetMapId());
             stmt->setUInt32(index++, (uint32)0);
             stmt->setUInt8(index++, uint8(GetDungeonDifficultyID()));
             stmt->setUInt8(index++, uint8(GetRaidDifficultyID()));
             stmt->setUInt8(index++, uint8(GetLegacyRaidDifficultyID()));
-            stmt->setFloat(index++, finiteAlways(GetTeleportDest().Location.GetPositionX()));
-            stmt->setFloat(index++, finiteAlways(GetTeleportDest().Location.GetPositionY()));
-            stmt->setFloat(index++, finiteAlways(GetTeleportDest().Location.GetPositionZ()));
-            stmt->setFloat(index++, finiteAlways(GetTeleportDest().Location.GetOrientation()));
+            stmt->setFloat(index++, finiteAlways(destination.GetPositionX()));
+            stmt->setFloat(index++, finiteAlways(destination.GetPositionY()));
+            stmt->setFloat(index++, finiteAlways(destination.GetPositionZ()));
+            stmt->setFloat(index++, finiteAlways(destination.GetOrientation()));
         }
 
         stmt->setFloat(index++, finiteAlways(GetTransOffsetX()));
@@ -22324,7 +22446,7 @@ void Player::SaveToDB(LoginDatabaseTransaction loginTransaction, CharacterDataba
             stmt->setUInt32(index++, 0); // summonedPetNumber
         stmt->setInt64(index++, (GetSummonedBattlePetGUID().IsEmpty() ? m_temporaryUnsummonedBattlePet : GetSummonedBattlePetGUID()).GetCounter()); // lastSummonedBattlePet
         stmt->setUInt16(index++, (uint16)m_atLoginFlags);
-        stmt->setUInt16(index++, GetZoneId());
+        stmt->setUInt16(index++, outside ? sTerrainMgr.GetZoneId(PhasingHandler::GetEmptyPhaseShift(), *outside) : GetZoneId());
         stmt->setInt64(index++, m_deathExpireTime);
 
         ss.str("");
@@ -22444,9 +22566,12 @@ void Player::SaveToDB(LoginDatabaseTransaction loginTransaction, CharacterDataba
     _SaveAccountBankCoinage(loginTransaction);
     if (_garrison)
         _garrison->SaveToDB(trans);
+    AppendPendingPlotSave(trans);
     for (auto const& h : _housings)
-        if (h)
+        if (h && h->GetOwnerGuid() != _pendingPlotOwner)
             h->SaveToDB(trans);
+
+    _SaveProperties(trans);
 
     // check if stats should only be saved on logout
     // save stats can be out of transaction
@@ -22491,6 +22616,7 @@ void Player::SaveInventoryAndGoldToDB(CharacterDatabaseTransaction trans)
     stmt->setUInt64(0, GetMoney());
     stmt->setUInt64(1, GetGUID().GetCounter());
     trans->Append(stmt);
+    AppendPendingPlotSave(trans);
 }
 
 template<typename iterator>
@@ -22764,6 +22890,7 @@ void Player::_SaveAuras(CharacterDatabaseTransaction trans)
 
 void Player::_SaveInventory(CharacterDatabaseTransaction trans)
 {
+    RpsWorldDecor::Dyes::Recovery::RecordSave(*this, trans);
     CharacterDatabasePreparedStatement* stmt;
     // force items in buyback slots to new state
     // and remove those that aren't already
@@ -26913,6 +27040,12 @@ void Player::InitPrimaryProfessions()
     SetFreePrimaryProfessions(sWorld->getIntConfig(CONFIG_MAX_PRIMARY_TRADE_SKILL));
 }
 
+bool Player::CanReceiveMoney(uint64 amount) const
+{
+    uint64 const limit = MAX_MONEY_AMOUNT - _reservedPlotMoney;
+    return amount <= limit && GetMoney() <= limit - amount;
+}
+
 bool Player::ModifyMoney(int64 amount, bool sendError /*= true*/)
 {
     if (!amount)
@@ -26924,7 +27057,7 @@ bool Player::ModifyMoney(int64 amount, bool sendError /*= true*/)
         SetMoney(GetMoney() > uint64(-amount) ? GetMoney() + amount : 0);
     else
     {
-        if (GetMoney() <= MAX_MONEY_AMOUNT - static_cast<uint64>(amount))
+        if (CanReceiveMoney(static_cast<uint64>(amount)))
             SetMoney(GetMoney() + amount);
         else
         {
@@ -26941,6 +27074,13 @@ bool Player::ModifyMoney(int64 amount, bool sendError /*= true*/)
 
 void Player::SetMoney(uint64 value)
 {
+    // Direct coinage setters must preserve the same headroom as ModifyMoney.
+    if (_reservedPlotMoney && value > MAX_MONEY_AMOUNT - _reservedPlotMoney)
+    {
+        SendEquipError(EQUIP_ERR_TOO_MUCH_GOLD, nullptr, nullptr);
+        return;
+    }
+
     bool loading = GetSession()->PlayerLoading();
 
     if (!loading)
@@ -27104,10 +27244,17 @@ void Player::SendInitialPacketsBeforeAddToMap()
     // House fields are filled inside a house interior only; a neighborhood map carries just that map's neighborhood.
     if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(GetMap()))
     {
-        if (Housing* housing = GetHousingByOwner(interiorMap->GetOwnerGuid()))
+        // The same character can own multiple interiors. The first map packet must
+        // name exactly the house whose mirror and room entities follow it.
+        uint64 propertyId = interiorMap->GetPropertyId();
+        Housing const* housing = propertyId ? (IsPropertyGuest() ? GetGuestPropertyScene(propertyId) : GetHousingByPropertyId(propertyId))
+                                            : GetHousingByOwner(interiorMap->GetOwnerGuid());
+        if (housing)
         {
             worldServerInfo.HouseGUID = housing->GetHouseGuid();
-            worldServerInfo.HouseOwnerAccountGUID = GetSession()->GetBattlenetAccountGUID();
+            worldServerInfo.HouseOwnerAccountGUID = housing->GetPropertySnapshotAccount()
+                ? ObjectGuid::Create<HighGuid::BNetAccount>(housing->GetPropertySnapshotAccount())
+                : GetSession()->GetBattlenetAccountGUID();
             worldServerInfo.HouseCosmeticOwnerGUID = housing->GetOwnerGuid();
             worldServerInfo.NeighborhoodGUID = housing->GetNeighborhoodGuid();
         }
@@ -27117,6 +27264,8 @@ void Player::SendInitialPacketsBeforeAddToMap()
         if (Neighborhood* neighborhood = housingMap->GetNeighborhood())
             worldServerInfo.NeighborhoodGUID = neighborhood->GetGuid();
     }
+    else if (RpsWorldDecor::View::Ready(*this))
+        worldServerInfo.NeighborhoodGUID = RpsWorldDecor::Plot::NeighborhoodGuid(*this);
     SendDirectMessage(worldServerInfo.Write());
 
     // Spell modifiers
@@ -27172,7 +27321,9 @@ void Player::SendInitialPacketsAfterAddToMap()
 {
     // Mark the session entities created by Map::AddPlayerToMap before UpdateVisibilityForPlayer, or they are created twice.
     m_clientGUIDs.insert(GetSession()->GetBattlenetAccount().GetGUID());
-    m_clientGUIDs.insert(GetSession()->GetHousingPlayerHouseEntity().GetGUID());
+    // Loading-screen notifications can repeat without a self CREATE. Keep the actual Housing/3 visibility.
+    if (!RpsProperty::Enabled())
+        m_clientGUIDs.insert(GetSession()->GetHousingPlayerHouseEntity().GetGUID());
     if (GetMap()->GetEntry()->IsNeighborhood())
         m_clientGUIDs.insert(GetSession()->GetHousingNeighborhoodMirrorEntity().GetGUID());
 
@@ -27268,6 +27419,9 @@ void Player::SendInitialPacketsAfterAddToMap()
 
     PhasingHandler::OnMapChange(this);
     sRoleplayTerrainPresetService.OnMapChange(this);
+
+    if (RpsWorldDecor::View::Ready(*this))
+        RpsWorldDecor::Plot::SendMirror(*this);
 
     if (_garrison)
         _garrison->SendRemoteInfo();
@@ -31308,6 +31462,7 @@ void Player::SetMap(Map* map)
 {
     Unit::SetMap(map);
     m_mapRef.link(map, this);
+    _UpdatePropertyMap(map);
 }
 
 void Player::_LoadGlyphs(PreparedQueryResult result)
@@ -33058,15 +33213,97 @@ void Player::DeleteGarrison()
     }
 }
 
-void Player::CreateHousing(ObjectGuid neighborhoodGuid, uint8 plotIndex)
+// Hold a debit immediately. A refund or a failed debit must still fit if the player
+// earns money while the character transaction is running.
+bool Player::BeginPlotPayment(ObjectGuid owner, uint64 amount, bool refund, uint8 paidPlot)
+{
+    if (IsPlotPaymentPending() || owner.IsEmpty() || amount > MAX_MONEY_AMOUNT || paidPlot >= MAX_NEIGHBORHOOD_PLOTS)
+        return false;
+
+    uint64 const before = GetMoney();
+    if (refund ? !CanReceiveMoney(amount) : before < amount)
+    {
+        if (refund)
+            SendEquipError(EQUIP_ERR_TOO_MUCH_GOLD, nullptr, nullptr);
+        return false;
+    }
+
+    // Run the same script hook as ModifyMoney, but never accept an adjusted price.
+    int64 const expected = refund ? static_cast<int64>(amount) : -static_cast<int64>(amount);
+    int64 change = expected;
+    if (change)
+        sScriptMgr->OnPlayerMoneyChanged(this, change);
+    if (change != expected || GetMoney() != before || IsPlotPaymentPending())
+        return false;
+
+    _pendingPlotOwner = owner;
+    _pendingPlotRefund = refund;
+    _pendingPaidPlot = paidPlot;
+    _reservedPlotMoney = amount;
+    if (!refund && amount)
+        SetMoney(before - amount);
+    return true;
+}
+
+void Player::FinishPlotPayment(bool committed)
+{
+    uint64 const credit = committed == _pendingPlotRefund ? _reservedPlotMoney : 0;
+    if (committed && _reservedPlotMoney)
+        _lastQueuedMoney = _pendingWalletAfterCommit;
+    _pendingWalletAfterCommit = 0;
+    _pendingPlotOwner.Clear();
+    _pendingPaidPlot = 0;
+    _reservedPlotMoney = 0;
+    _pendingPlotRefund = false;
+    if (credit)
+        SetMoney(GetMoney() + credit);
+}
+
+void Player::AppendPlotPayment(CharacterDatabaseTransaction const& trans)
+{
+    if (!_reservedPlotMoney)
+    {
+        // Even a free plot needs the same reconciliation fence as a paid one.
+        trans->PAppend("DO (SELECT guid FROM characters WHERE guid={} FOR UPDATE)", GetGUID().GetCounter());
+        return;
+    }
+    // The player can have unsaved gold. Accept the previous native snapshot
+    // or the actual pre-payment balance, never overwrite a newer third value.
+    // The scalar subquery deliberately returns two rows on mismatch, aborting
+    // the whole transaction even on servers without a dedicated guard table.
+    uint64 const before = GetMoney() + (_pendingPlotRefund ? 0 : _reservedPlotMoney);
+    _pendingWalletAfterCommit = GetMoney() + (_pendingPlotRefund ? _reservedPlotMoney : 0);
+    trans->PAppend("DO (SELECT guard.n FROM (SELECT 1 n UNION ALL SELECT 2) guard WHERE NOT EXISTS "
+        "(SELECT guid FROM characters WHERE guid={} AND money IN ({},{}) FOR UPDATE))",
+        GetGUID().GetCounter(), _lastQueuedMoney, before);
+    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_CHAR_MONEY);
+    stmt->setUInt64(0, _pendingWalletAfterCommit);
+    stmt->setUInt64(1, GetGUID().GetCounter());
+    trans->Append(stmt);
+}
+
+// A logout or inventory save can run on either side of the plot commit. The
+// preceding absolute wallet write holds neither a pending refund nor a held
+// debit. Restore that amount only if the matching scene is absent at execution.
+void Player::AppendPendingPlotSave(CharacterDatabaseTransaction const& trans)
+{
+    if (!_reservedPlotMoney)
+    {
+        _lastQueuedMoney = GetMoney();
+        return;
+    }
+    _pendingWalletAfterCommit = GetMoney() + (_pendingPlotRefund ? _reservedPlotMoney : 0);
+    trans->PAppend("UPDATE characters SET money=money+{} WHERE guid={} AND NOT EXISTS "
+        "(SELECT 1 FROM character_housing WHERE guid={} AND plotIndex={})", _reservedPlotMoney, GetGUID().GetCounter(),
+        _pendingPlotOwner.GetCounter(), uint32(_pendingPaidPlot));
+}
+
+bool Player::CreateHousing(ObjectGuid neighborhoodGuid, uint8 plotIndex, CharacterDatabaseTransaction trans)
 {
     std::unique_ptr<Housing> housing(new Housing(this));
     if (housing->Create(neighborhoodGuid, plotIndex) == HOUSING_RESULT_SUCCESS)
     {
-        // Immediately persist to DB so housing survives server restarts
-        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
         housing->SaveToDB(trans);
-        CharacterDatabase.CommitTransaction(trans);
 
         // Update PlayerHouseInfoComponentData::Houses UpdateField so dashboard works mid-session
         UF::PlayerMirrorHouse& mirrorHouse = AddDynamicUpdateFieldValue(
@@ -33083,10 +33320,12 @@ void Player::CreateHousing(ObjectGuid neighborhoodGuid, uint8 plotIndex)
             housing->GetHouseGuid().ToString(), housing->GetNeighborhoodGuid().ToString(), mirrorHouse.PlotID, mirrorHouse.Level, mirrorHouse.MapID);
 
         _housings.push_back(std::move(housing));
+        return true;
     }
+    return false;
 }
 
-void Player::DeleteHousing(ObjectGuid neighborhoodGuid)
+void Player::DeleteHousing(ObjectGuid neighborhoodGuid, bool alreadyDeleted)
 {
     auto it = std::find_if(_housings.begin(), _housings.end(),
         [&neighborhoodGuid](std::unique_ptr<Housing> const& h) { return h && h->GetNeighborhoodGuid() == neighborhoodGuid; });
@@ -33109,7 +33348,7 @@ void Player::DeleteHousing(ObjectGuid neighborhoodGuid)
             }
         }
 
-        (*it)->Delete();
+        (*it)->Delete(alreadyDeleted);
         _housings.erase(it);
     }
 }
@@ -33181,6 +33420,9 @@ void Player::UpdateHousingTutorialCVars()
 
 Housing* Player::GetHousing() const
 {
+    if (uint64 id = GetActivePropertyId())
+        return GetHousingByPropertyId(id);
+
     if (_housings.empty())
         return nullptr;
 

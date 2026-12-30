@@ -17,6 +17,8 @@
 #include "Player.h"
 #include "QueryResult.h"
 #include "RBAC.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayDatabase.h"
 #include "RoleplayPlayerTransitionEffects.h"
 #include "SharedDefines.h"
@@ -30,6 +32,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 using namespace std::string_view_literals;
@@ -72,7 +75,7 @@ void RefreshLayer(LayerKey key, bool lostLayers)
     if (key.Kind == LayerKind::Player)
     {
         Player* player = ObjectAccessor::FindPlayerByLowGUID(key.Id);
-        if (player && sRoleplayPhaseMgr.GetPlayerPhaseId(key.Id, player->GetMapId()) == key.Phase)
+        if (player && !player->GetActivePropertyId() && sRoleplayPhaseMgr.GetPlayerPhaseId(key.Id, player->GetMapId()) == key.Phase)
         {
             if (lostLayers)
                 RoleplayPlayerTransitionEffects::Cleanup(player);
@@ -91,6 +94,9 @@ void RefreshLayer(LayerKey key, bool lostLayers)
     std::vector<std::pair<Map*, ObjectGuid>> targets;
     sMapMgr->DoForAllMapsWithMapId(data->mapId, [&](Map* map)
     {
+        if (MapManager::GetMapPropertyId(map))
+            return;
+
         auto collect = [&](auto const& store)
         {
             auto [it, end] = store.equal_range(key.Id);
@@ -817,11 +823,74 @@ void RoleplayPhaseMgr::ProcessLayerChanges()
     LayerCommits.ProcessReadyCallbacks();
 }
 
+bool RoleplayPhaseMgr::HasPendingGameObjectLayer(uint64 spawnId) const
+{
+    std::lock_guard lock(_mutationMutex);
+    return std::ranges::any_of(PendingLayers, [spawnId](auto const& entry)
+    {
+        return entry.first.Kind == LayerKind::GameObject && entry.first.Id == spawnId;
+    });
+}
+
+bool RoleplayPhaseMgr::ApplyCommittedGameObject(uint64 spawnId, uint32 mapId, LayerContext const* context)
+{
+    return ApplyCommittedGameObjects({ &spawnId, 1 }, mapId, context);
+}
+
+bool RoleplayPhaseMgr::ApplyCommittedGameObjects(std::span<uint64 const> spawnIds, uint32 mapId, LayerContext const* context)
+{
+    if (spawnIds.empty())
+        return false;
+    std::unordered_set<uint64> ids;
+    ids.reserve(spawnIds.size());
+    for (uint64 id : spawnIds)
+        if (!RpsCollection::GoLock::Busy(id) || !ids.insert(id).second)
+            return false;
+
+    std::lock_guard lock(_mutationMutex);
+    auto current = GetSnapshot();
+    if (!current || (context && (!context->LayerMask || (context->LayerMask > 1 && !current->LayersEnabled)
+        || (context->PhaseId && (!IsUsablePhase(*current, context->PhaseId)
+            || !MapScopeAllows(*current, context->PhaseId, mapId))))))
+        return false;
+
+    auto matches = [&ids](auto const& entry)
+    {
+        return entry.first.Kind == LayerKind::GameObject && ids.contains(entry.first.Id);
+    };
+    if (std::ranges::any_of(PendingLayers, matches))
+        return false;
+    // Common world, default layer: typically no snapshot mutation is needed.
+    if ((!context || (!context->PhaseId && context->LayerMask == 1))
+        && std::ranges::none_of(spawnIds, [&](uint64 id)
+            { return current->PhaseBySpawn.contains({ RoleplayPhaseSpawnType::GameObject, id }); })
+        && std::ranges::none_of(current->Layers, matches))
+        return true;
+
+    // Readers see one complete group even when several layers are replaced.
+    auto next = std::make_shared<Snapshot>(*current);
+    std::erase_if(next->Layers, matches);
+    for (uint64 id : spawnIds)
+    {
+        Snapshot::SpawnKey const key{ RoleplayPhaseSpawnType::GameObject, id };
+        if (context && context->PhaseId)
+            next->PhaseBySpawn[key] = { context->PhaseId, mapId };
+        else
+            next->PhaseBySpawn.erase(key);
+        if (context && context->LayerMask > 1)
+            next->Layers[{ context->PhaseId, LayerKind::GameObject, id }] = context->LayerMask;
+    }
+    std::atomic_store(&_snapshot, std::move(next));
+    return true;
+}
+
 RoleplayLayer::Result RoleplayPhaseMgr::QueueLayerChange(Player* actor, LayerKind kind, uint64 id, LayerContext expected, uint32 mask)
 {
     using RoleplayLayer::Result;
-    if (!actor || !actor->GetSession() || !id || !mask)
+    if (!actor || !actor->GetSession() || actor->GetActivePropertyId() || !id || !mask)
         return Result::Unavailable;
+    if (kind == LayerKind::GameObject && (RpsCollection::GoLock::Busy(id) || RpsCollection::Spawn::Bound(id)))
+        return Result::Busy;
 
     LayerKey const key{ expected.PhaseId, kind, id };
     ObjectGuid const actorGuid = actor->GetGUID();
@@ -948,6 +1017,9 @@ bool RoleplayPhaseMgr::StoreSpawnContexts(RoleplayPhaseSpawnType type, std::vect
     mappings.reserve(spawnIds.size());
     for (uint64 spawnId : spawnIds)
     {
+        if (type == RoleplayPhaseSpawnType::GameObject
+            && (RpsCollection::GoLock::Busy(spawnId) || RpsCollection::Spawn::Bound(spawnId)))
+            return false;
         SpawnData const* data = sObjectMgr->GetSpawnData(
             type == RoleplayPhaseSpawnType::Creature ? SPAWN_TYPE_CREATURE : SPAWN_TYPE_GAMEOBJECT, spawnId);
         if (!spawnId || !data || !sMapStore.LookupEntry(data->mapId))
@@ -1043,6 +1115,9 @@ bool RoleplayPhaseMgr::StoreSpawnContexts(RoleplayPhaseSpawnType type, std::vect
 bool RoleplayPhaseMgr::ClearPersistentSpawns(RoleplayPhaseSpawnType type, std::vector<uint64> const& spawnIds, bool deleting)
 {
     if (spawnIds.empty())
+        return false;
+    if (type == RoleplayPhaseSpawnType::GameObject && std::ranges::any_of(spawnIds, [](uint64 id)
+        { return RpsCollection::Spawn::Bound(id) || RpsCollection::GoLock::Busy(id); }))
         return false;
 
     std::vector<uint64> uniqueSpawnIds = spawnIds;
@@ -1582,7 +1657,7 @@ bool RoleplayPhaseMgr::TransitionCharacter(uint64 characterGuid, uint64 phaseId,
 
 bool RoleplayPhaseMgr::TransitionPlayer(Player* player, uint64 targetPhaseId, Optional<uint32> validationMapId)
 {
-    if (!player || !player->GetSession())
+    if (!player || !player->GetSession() || player->GetActivePropertyId())
         return false;
 
     uint64 const characterGuid = player->GetGUID().GetCounter();
@@ -1990,7 +2065,8 @@ void RoleplayPhaseMgr::ApplyContextReconciliations(std::vector<ContextReconcilia
             WriteTransitionAudit(item.CharacterGuid, 0, item.AuditAction, item.PreviousPhaseId,
                 R"({"source":"snapshot_reconcile"})");
 
-        if (Player* player = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(item.CharacterGuid)))
+        if (Player* player = ObjectAccessor::FindConnectedPlayer(ObjectGuid::Create<HighGuid::Player>(item.CharacterGuid));
+            player && !player->GetActivePropertyId())
             RoleplayPlayerTransitionEffects::Apply(player, item.PreviousPhaseId, item.CurrentPhaseId, _transitionHandler);
     }
 }

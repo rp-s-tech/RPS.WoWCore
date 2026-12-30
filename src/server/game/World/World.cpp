@@ -68,6 +68,9 @@
 #include "GuildRenameMgr.h"
 #include "HousingBlueprintMgr.h"
 #include "HousingMgr.h"
+#include "RoleplayProperty.h"
+#include "RoleplayPropertyWmo.h"
+#include "RoleplayWorldDecor.h"
 #include "InitiativeManager.h"
 #include "IPLocation.h"
 #include "InstanceLockMgr.h"
@@ -1295,7 +1298,8 @@ bool World::SetInitialWorldSettings()
     LoadDBAllowedSecurityLevel();
 
     ///- Init highest guids before any table loading to prevent using not initialized guids in some code.
-    sObjectMgr->SetHighestGuids();
+    if (!sObjectMgr->SetHighestGuids())
+        return false;
 
     ///- Check the existence of the map files for all races' startup areas.
     if (!TerrainMgr::ExistMapAndVMap(0, -6240.32f, 331.033f)
@@ -2016,7 +2020,10 @@ bool World::SetInitialWorldSettings()
     sGarrisonMgr.Initialize();
 
     TC_LOG_INFO("server.loading", "Loading housing info...");
+    RpsProperty::Initialize();
     sHousingMgr.Initialize();
+    RpsProperty::Wmo::PublishClientData();
+    RpsWorldDecor::Initialize();
 
     TC_LOG_INFO("server.loading", "Loading neighborhood info...");
     sNeighborhoodMgr.Initialize();
@@ -2513,6 +2520,7 @@ void World::Update(uint32 diff)
         TC_METRIC_TIMER("world_update_time", TC_METRIC_TAG("type", "Process query callbacks"));
         // execute callbacks from sql queries that were queued recently
         ProcessAsyncCallbacks();
+        RpsWorldDecor::Update(diff);
     }
 
     ///- Erase corpses once every 20 minutes
@@ -3630,6 +3638,8 @@ void World::LoadPersistentWorldVariables()
 
 void World::ProcessAsyncCallbacks()
 {
+    if (RpsProperty::Enabled())
+        RpsProperty::Update();
     RpsReputation::Update();
     sRoleplayPhaseMgr.ProcessLayerChanges();
     _queryProcessor.ProcessReadyCallbacks();

@@ -14,6 +14,7 @@
 #include "PhasingHandler.h"
 #include "RBAC.h"
 #include "RolePlay.h"
+#include "RoleplayCollectionProjection.h"
 #include "RoleplayCommandPhaseGuard.h"
 #include "RoleplayPhaseMgr.h"
 #include "RoleplayVisibilityContext.h"
@@ -82,6 +83,9 @@ bool Authorize(ChatHandler* h, WorldObject* object, RoleplayLayer::Context& crea
     Player* player = h->GetPlayer();
     if (!object || object->GetMap() != player->GetMap() || player->GetExactDist(object) > 30.0f)
         return Error(h, "Выберите временный объект не дальше 30 метров.");
+    // RPS: baking saves a separate clone and would bypass the source's SaveToDB guard.
+    if (GameObject* go = object->ToGameObject(); go && RpsCollection::Projection::IsManaged(*go))
+        return Error(h, "Объект коллекции нельзя сделать постоянным спавном.");
     if (!player->GetMap()->IsWorldMap() || player->GetInstanceId() || object->GetTransport())
         return Error(h, "Фиксация доступна на общих картах вне транспорта.");
     creator = RoleplayVisibilityContext::ResolveContext(*player);
@@ -286,7 +290,7 @@ bool HandleGoBakeList(ChatHandler* h)
     std::vector<GameObject*> objects;
     h->GetPlayer()->GetGameObjectListWithOptionsInGrid(objects, 30.0f, {});
     for (GameObject* object : objects)
-        if (!object->GetSpawnId() && h->GetPlayer()->CanSeeInPhaseContexts(object))
+        if (!object->GetSpawnId() && !RpsCollection::Projection::IsManaged(*object) && h->GetPlayer()->CanSeeInPhaseContexts(object))
             h->PSendSysMessage("Временный объект: ID %llu, entry %u, расстояние %.1f", object->GetGUID().GetCounter(), object->GetEntry(), h->GetPlayer()->GetExactDist(object));
     return true;
 }

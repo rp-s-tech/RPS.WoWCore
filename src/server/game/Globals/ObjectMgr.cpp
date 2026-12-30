@@ -33,6 +33,7 @@
 #include "DisableMgr.h"
 #include "GameObject.h"
 #include "GameObjectAIFactory.h"
+#include "GameObjectCollectionStorage.h"
 #include "GameObjectSettingsPolicy.h"
 #include "GameTables.h"
 #include "GameTime.h"
@@ -57,6 +58,8 @@
 #include "PhasingHandler.h"
 #include "Player.h"
 #include "RolePlay.h"
+#include "RoleplayCollectionMode.h"
+#include "RoleplayCollectionModelPolicy.h"
 #include "PlayerChoice.h"
 #include "QueryPackets.h"
 #include "QueryResultStructured.h"
@@ -2520,12 +2523,15 @@ void ObjectMgr::LoadGameObjects()
 {
     uint32 oldMSTime = getMSTime();
 
-    //                                                0                1   2    3           4           5           6
-    QueryResult result = WorldDatabase.Query("SELECT gameobject.guid, id, map, position_x, position_y, position_z, orientation, "
-    //   7          8          9          10         11             12            13     14                 15          16
-        "rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state, spawnDifficulties, eventEntry, poolSpawnId, "
-    //   17             18       19          20              21          22         23      24
-        "phaseUseFlags, phaseid, phasegroup, terrainSwapMap, ScriptName, StringId, COALESCE(gameobject_extra_data.size, -1), COALESCE(gameobject_extra_data.visibility, 150)  "
+    // Widen before text serialization so the original FLOAT pose and scale round-trip.
+    // Permanent GO edits compare them with the stored values before writing.
+    QueryResult result = WorldDatabase.Query("SELECT gameobject.guid, id, map, "
+        "CAST(position_x AS DOUBLE) AS posX, CAST(position_y AS DOUBLE) AS posY, CAST(position_z AS DOUBLE) AS posZ, "
+        "CAST(orientation AS DOUBLE) AS orientation, CAST(rotation0 AS DOUBLE) AS rotX, CAST(rotation1 AS DOUBLE) AS rotY, "
+        "CAST(rotation2 AS DOUBLE) AS rotZ, CAST(rotation3 AS DOUBLE) AS rotW, "
+        "spawntimesecs, animprogress, state, spawnDifficulties, eventEntry, poolSpawnId, "
+        "phaseUseFlags, phaseid, phasegroup, terrainSwapMap, ScriptName, StringId, "
+        "CAST(COALESCE(gameobject_extra_data.size, -1) AS DOUBLE) AS spawnSize, COALESCE(gameobject_extra_data.visibility, 150) "
         "FROM gameobject LEFT OUTER JOIN game_event_gameobject ON gameobject.guid = game_event_gameobject.guid "
         "LEFT OUTER JOIN pool_members ON pool_members.type = 1 AND gameobject.guid = pool_members.spawnId "
         "LEFT OUTER JOIN gameobject_extra_data ON gameobject.guid = gameobject_extra_data.guid");
@@ -2583,11 +2589,12 @@ void ObjectMgr::LoadGameObjects()
         data.spawnId        = guid;
         data.id             = entry;
         data.mapId          = fields[2].GetUInt16();
-        data.spawnPoint.Relocate(fields[3].GetFloat(), fields[4].GetFloat(), fields[5].GetFloat(), fields[6].GetFloat());
-        data.rotation.x     = fields[7].GetFloat();
-        data.rotation.y     = fields[8].GetFloat();
-        data.rotation.z     = fields[9].GetFloat();
-        data.rotation.w     = fields[10].GetFloat();
+        data.spawnPoint.Relocate(float(fields[3].GetDouble()), float(fields[4].GetDouble()),
+            float(fields[5].GetDouble()), float(fields[6].GetDouble()));
+        data.rotation.x     = float(fields[7].GetDouble());
+        data.rotation.y     = float(fields[8].GetDouble());
+        data.rotation.z     = float(fields[9].GetDouble());
+        data.rotation.w     = float(fields[10].GetDouble());
         data.spawntimesecs  = fields[11].GetInt32();
         data.spawnGroupData = IsTransportMap(data.mapId) ? GetLegacySpawnGroup() : GetDefaultSpawnGroup(); // transport spawns default to compatibility group
 
@@ -2756,7 +2763,7 @@ void ObjectMgr::LoadGameObjects()
             WorldDatabase.Execute(stmt);
         }
 
-        data.size = fields[23].GetFloat();
+        data.size = float(fields[23].GetDouble());
         data.visibility = fields[24].GetFloat();
 
         if (gameEvent == 0)                      // if not this is to be managed by GameEvent System
@@ -7561,7 +7568,7 @@ AreaTriggerTeleport const* ObjectMgr::GetMapEntranceTrigger(uint32 Map) const
     return nullptr;
 }
 
-void ObjectMgr::SetHighestGuids()
+bool ObjectMgr::SetHighestGuids()
 {
     QueryResult result = CharacterDatabase.Query("SELECT MAX(guid) FROM characters");
     if (result)
@@ -7611,8 +7618,29 @@ void ObjectMgr::SetHighestGuids()
         _creatureSpawnId = (*result)[0].GetUInt64() + 1;
 
     result = WorldDatabase.Query("SELECT MAX(guid) FROM gameobject");
-    if (result)
+    if (RpsCollection::Enabled())
+    {
+        // A missing world row can still have a collection mark pending reconciliation.
+        // Keep its ID reserved before any startup code can allocate a permanent spawn.
+        auto const marked = GameObjectCollectionDatabaseStorage::HighestMarkedSpawnId();
+        if (!result || !marked)
+        {
+            TC_LOG_FATAL("server.loading", "Cannot verify the highest permanent gameobject IDs in World and Roleplay.");
+            return false;
+        }
+
+        uint64 const highest = std::max((*result)[0].GetUInt64(), *marked);
+        if (highest >= GameObjectSpawnIdOverflow - 1)
+        {
+            TC_LOG_FATAL("server.loading", "No permanent gameobject ID available after reserved ID {}.", highest);
+            return false;
+        }
+        _gameObjectSpawnId = highest + 1;
+    }
+    else if (result)
         _gameObjectSpawnId = (*result)[0].GetUInt64() + 1;
+
+    return true;
 }
 
 ObjectGuidGenerator& ObjectMgr::GetGuidSequenceGenerator(HighGuid high)
@@ -7672,7 +7700,7 @@ uint64 ObjectMgr::GenerateCreatureSpawnId()
 
 uint64 ObjectMgr::GenerateGameObjectSpawnId()
 {
-    if (_gameObjectSpawnId >= uint64(0xFFFFFFFFFFFFFFFELL))
+    if (_gameObjectSpawnId >= GameObjectSpawnIdOverflow)
     {
         TC_LOG_ERROR("misc", "GameObject spawn id overflow!! Can't continue, shutting down server. Search on forum for TCE00007 for more info. ");
         World::StopNow(ERROR_EXIT_CODE);
@@ -8019,7 +8047,10 @@ void ObjectMgr::LoadGameObjectTemplate()
 
     // Roleplay: world settings own the click of templates that do nothing by themselves
     for (auto& [entry, got] : _gameObjectTemplateStore)
+    {
         got.IsEmptyForWorldSettings = GameObjectSettingsPolicy::IsEmptyTemplate(got.type, got.raw.data, got.ScriptId != 0 || !got.AIName.empty());
+        got.IsWorldSettingsWmo = RpsCollection::IsPassiveWmo(got) && RpsCollection::PermanentGoEnabled();
+    }
 
     TC_LOG_INFO("server.loading", ">> Loaded {} game object templates in {} ms", _gameObjectTemplateStore.size(), GetMSTimeDiffToNow(oldMSTime));
 }
@@ -8051,6 +8082,9 @@ void ObjectMgr::LoadGameObjectTemplateAddons()
             continue;
         }
 
+        // A custom WMO with additional behaviour retains its native client type.
+        if (got->IsWorldSettingsWmo)
+            _gameObjectTemplateStore.at(entry).IsWorldSettingsWmo = false;
         GameObjectTemplateAddon& gameObjectAddon = _gameObjectTemplateAddonStore[entry];
         gameObjectAddon.Faction       = uint32(fields[1].GetUInt16());
         gameObjectAddon.Flags         = fields[2].GetUInt32();

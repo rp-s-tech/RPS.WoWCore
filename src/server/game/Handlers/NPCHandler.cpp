@@ -35,6 +35,7 @@
 #include "PetPackets.h"
 #include "Player.h"
 #include "ReputationMgr.h"
+#include "RoleplayPropertyGossip.h"
 #include "SpellInfo.h"
 #include "Trainer.h"
 #include "ScriptMgr.h"
@@ -176,7 +177,7 @@ void WorldSession::HandleGossipHelloOpcode(WorldPackets::NPC::Hello& packet)
         if (Creature* creature = _player->GetMap()->GetCreature(packet.Unit))
             creature->SendMirrorSound(_player, 0);
 #endif
-    Creature* unit = GetPlayer()->GetNPCIfCanInteractWith(packet.Unit, UNIT_NPC_FLAG_GOSSIP, UNIT_NPC_FLAG_2_NONE);
+    Creature* unit = RpsProperty::Market::GossipNpc(*GetPlayer(), packet.Unit);
     if (!unit)
     {
         TC_LOG_DEBUG("network", "WORLD: HandleGossipHelloOpcode - {} not found or you can not interact with him.", packet.Unit.ToString());
@@ -201,6 +202,8 @@ void WorldSession::HandleGossipHelloOpcode(WorldPackets::NPC::Hello& packet)
     }
 
     _player->PlayerTalkClass->ClearMenus();
+    if (RpsProperty::Market::ShowVirtualGreeting(*_player, *unit))
+        return;
 	
 #ifdef ELUNA
     if (Eluna* e = GetPlayer()->GetEluna())
@@ -212,6 +215,7 @@ void WorldSession::HandleGossipHelloOpcode(WorldPackets::NPC::Hello& packet)
     {
 //        _player->TalkedToCreature(unit->GetEntry(), unit->GetGUID());
         _player->PrepareGossipMenu(unit, _player->GetGossipMenuForSource(unit), true);
+        RpsProperty::Market::AppendEntrance(*_player, *unit);
         _player->SendPreparedGossip(unit);
     }
 }
@@ -231,7 +235,7 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::NPC::GossipSelec
     GameObject* go = nullptr;
     if (packet.GossipUnit.IsCreatureOrVehicle())
     {
-        unit = GetPlayer()->GetNPCIfCanInteractWith(packet.GossipUnit, UNIT_NPC_FLAG_GOSSIP, UNIT_NPC_FLAG_2_NONE);
+        unit = RpsProperty::Market::GossipNpc(*GetPlayer(), packet.GossipUnit);
         if (!unit)
         {
             TC_LOG_DEBUG("network", "WORLD: HandleGossipSelectOptionOpcode - {} not found or you can't interact with him.", packet.GossipUnit.ToString());
@@ -286,6 +290,9 @@ void WorldSession::HandleGossipSelectOptionOpcode(WorldPackets::NPC::GossipSelec
         _player->PlayerTalkClass->SendCloseGossip();
         return;
     }
+
+    if (RpsProperty::Market::SelectGossip(*_player, packet.GossipUnit, uint32(packet.GossipID), *gossipMenuItem, !packet.PromotionCode.empty()))
+        return;
 
     if (!packet.PromotionCode.empty())
     {

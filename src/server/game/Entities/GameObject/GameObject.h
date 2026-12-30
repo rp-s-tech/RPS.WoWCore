@@ -39,6 +39,11 @@ struct TransportAnimation;
 enum SpellTargetCheckTypes : uint8;
 enum TriggerCastFlags : uint32;
 
+namespace RpsCollection::Projection
+{
+struct Factory;
+}
+
 namespace Vignettes
 {
 struct VignetteData;
@@ -203,6 +208,9 @@ class TC_GAME_API GameObject : public WorldObject, public GridObject<GameObject>
         void CleanupsBeforeDelete(bool finalCleanup = true) override;
 
     private:
+        // RPS: the projection must be marked before Create can dispatch scripts.
+        friend struct RpsCollection::Projection::Factory;
+
         bool Create(uint32 entry, Map* map, InitialPhaseShift const& phaseShift, Position const& pos, QuaternionData const& rotation, uint32 animProgress, GOState goState, uint32 artKit, bool dynamic, ObjectGuid::LowType spawnid, float size = -1.0f, float visibility = SIZE_OF_GRIDS);
     public:
         static GameObject* CreateGameObject(uint32 entry, Map* map, Position const& pos, QuaternionData const& rotation, InitialPhaseShift const& phaseShift, uint32 animProgress, GOState goState, uint32 artKit = 0, float size = -1.0f);

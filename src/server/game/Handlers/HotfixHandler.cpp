@@ -21,12 +21,16 @@
 #include "Log.h"
 #include "MapUtils.h"
 #include "World.h"
+#include "RoleplayWorldPlotMap.h"
 
 void WorldSession::HandleDBQueryBulk(WorldPackets::Hotfix::DBQueryBulk& dbQuery)
 {
-    DB2StorageBase const* store = sDB2Manager.GetStorage(dbQuery.TableHash);
+    DB2StorageBase const* baseStore = sDB2Manager.GetStorage(dbQuery.TableHash);
     for (WorldPackets::Hotfix::DBQueryBulk::DBQueryRecord const& record : dbQuery.Queries)
     {
+        DB2StorageBase const* store = RpsWorldDecor::Plot::ClientStorage(dbQuery.TableHash, record.RecordID);
+        if (!store)
+            store = baseStore;
         WorldPackets::Hotfix::DBReply dbReply;
         dbReply.TableHash = dbQuery.TableHash;
         dbReply.RecordID = record.RecordID;
@@ -91,6 +95,8 @@ void WorldSession::HandleHotfixRequest(WorldPackets::Hotfix::HotfixRequest& hotf
                 if (hotfixRecord.HotfixStatus == DB2Manager::HotfixRecord::Status::Valid)
                 {
                     DB2StorageBase const* storage = sDB2Manager.GetStorage(hotfixRecord.TableHash);
+                    if (auto* alias = RpsWorldDecor::Plot::ClientStorage(hotfixRecord.TableHash, uint32(hotfixRecord.RecordID)))
+                        storage = alias;
                     if (storage && storage->HasRecord(uint32(hotfixRecord.RecordID)))
                     {
                         std::size_t pos = hotfixQueryResponse.HotfixContent.size();

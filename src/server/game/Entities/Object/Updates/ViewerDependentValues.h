@@ -27,6 +27,7 @@
 #include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "RoleplayPropertyMarket.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "TemporarySummon.h"
@@ -488,7 +489,9 @@ public:
     static value_type GetValue(UF::UnitData const* unitData, Player const* receiver, Unit const* unit)
     {
         value_type npcFlag = unitData->NpcFlags;
-        if (npcFlag)
+        Creature const* npc = unit->ToCreature();
+        bool const propertyEntrance = npc && npc->GetSpawnId() && RpsProperty::Market::IsEntrance(2, npc->GetSpawnId());
+        if (npcFlag || propertyEntrance)
         {
             if ((!unit->IsInteractionAllowedInCombat() && unit->IsInCombat())
                || (!unit->IsInteractionAllowedWhileHostile() && unit->IsHostileTo(receiver)))
@@ -497,6 +500,10 @@ public:
             {
                 if (!receiver->CanSeeGossipOn(creature))
                     npcFlag &= ~(UNIT_NPC_FLAG_GOSSIP | UNIT_NPC_FLAG_QUESTGIVER);
+
+                // A custom spawn can be a guide even when its shared template has no gossip.
+                if (propertyEntrance)
+                    npcFlag |= UNIT_NPC_FLAG_GOSSIP;
 
                 if (!receiver->CanSeeSpellClickOn(creature))
                     npcFlag &= ~UNIT_NPC_FLAG_SPELLCLICK;

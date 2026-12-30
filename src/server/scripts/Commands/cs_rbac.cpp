@@ -27,9 +27,11 @@ EndScriptData */
 #include "Chat.h"
 #include "ChatCommand.h"
 #include "Config.h"
+#include "GameObjectSettingsAdapter.h"
 #include "Language.h"
 #include "Player.h"
 #include "RealmList.h"
+#include "RoleplayCollectionMode.h"
 #include "World.h"
 #include "WorldSession.h"
 
@@ -90,6 +92,27 @@ public:
         return { rbac, true };
     }
 
+    using PermissionChange = rbac::RBACCommandResult (rbac::RBACData::*)(uint32, int32);
+
+    static Optional<rbac::RBACCommandResult> ChangePermission(AccountIdentifier& account, PermissionChange change, uint32 permId, int32 realmId)
+    {
+        RBACCommandData data = GetRBACData(account);
+        if (!data.rbac)
+            return std::nullopt; // Live cache invalidated by a reload. Do not query auth here.
+
+        // A linked role can change inspection too. Refresh only the affected viewer,
+        // even when world settings are active without a running decor plot.
+        WorldSession* session = account.GetConnectedSession();
+        Player* player = session && RpsCollection::Enabled() && RpsCollection::IsWorldThread() ? session->GetPlayer() : nullptr;
+        bool const watching = player && player->IsInWorld() && !player->IsBeingTeleported() && !session->PlayerLogout()
+            && GameObjectSettingsAdapter::IsModeActive(player);
+        bool const couldInspect = watching && player->CanInspectWorldObjects();
+        rbac::RBACCommandResult result = (data.rbac->*change)(permId, realmId);
+        if (result == rbac::RBAC_OK && watching && couldInspect != player->CanInspectWorldObjects())
+            GameObjectSettingsAdapter::RefreshSelection(player);
+        return result;
+    }
+
     static bool HandleRBACPermGrantCommand(ChatHandler* handler, Optional<AccountIdentifier> account, uint32 permId, Optional<int32> realmId)
     {
         if (!account)
@@ -103,12 +126,12 @@ public:
         if (!realmId)
             realmId = -1;
 
-        RBACCommandData data = GetRBACData(*account);
-
-        rbac::RBACCommandResult result = data.rbac->GrantPermission(permId, *realmId);
+        auto result = ChangePermission(*account, &rbac::RBACData::GrantPermission, permId, *realmId);
+        if (!result)
+            return false;
         rbac::RBACPermission const* permission = sAccountMgr->GetRBACPermission(permId);
 
-        switch (result)
+        switch (*result)
         {
             case rbac::RBAC_CANT_ADD_ALREADY_ADDED:
                 handler->PSendSysMessage(LANG_RBAC_PERM_GRANTED_IN_LIST, permId, permission->GetName(),
@@ -145,12 +168,12 @@ public:
         if (!realmId)
             realmId = -1;
 
-        RBACCommandData data = GetRBACData(*account);
-
-        rbac::RBACCommandResult result = data.rbac->DenyPermission(permId, *realmId);
+        auto result = ChangePermission(*account, &rbac::RBACData::DenyPermission, permId, *realmId);
+        if (!result)
+            return false;
         rbac::RBACPermission const* permission = sAccountMgr->GetRBACPermission(permId);
 
-        switch (result)
+        switch (*result)
         {
             case rbac::RBAC_CANT_ADD_ALREADY_ADDED:
                 handler->PSendSysMessage(LANG_RBAC_PERM_DENIED_IN_LIST, permId, permission->GetName(),
@@ -187,12 +210,12 @@ public:
         if (!realmId)
             realmId = -1;
 
-        RBACCommandData data = GetRBACData(*account);
-
-        rbac::RBACCommandResult result = data.rbac->RevokePermission(permId, *realmId);
+        auto result = ChangePermission(*account, &rbac::RBACData::RevokePermission, permId, *realmId);
+        if (!result)
+            return false;
         rbac::RBACPermission const* permission = sAccountMgr->GetRBACPermission(permId);
 
-        switch (result)
+        switch (*result)
         {
             case rbac::RBAC_CANT_REVOKE_NOT_IN_LIST:
                 handler->PSendSysMessage(LANG_RBAC_PERM_REVOKED_NOT_IN_LIST, permId, permission->GetName(),

@@ -29,6 +29,7 @@
 #include "G3DPosition.hpp"
 #include "GameEventSender.h"
 #include "GameObjectAI.h"
+#include "GameObjectAIFactory.h"
 #include "GameObjectCollectionMgr.h"
 #include "GameObjectModel.h"
 #include "GameObjectPackets.h"
@@ -54,7 +55,11 @@
 #include "PhasingHandler.h"
 #include "PoolMgr.h"
 #include "QueryPackets.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionProjection.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayPhaseMgr.h"
+#include "RoleplayPropertyMarket.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
 #include "Transport.h"
@@ -69,6 +74,14 @@
 #include <G3D/CoordinateFrame.h>
 #include <G3D/Quat.h>
 #include <sstream>
+
+#ifdef ELUNA
+// RPS: entry scripts must not run on the collection's visual copy.
+static Eluna* GetGameObjectEluna(GameObject const& object)
+{
+    return RpsCollection::Projection::IsManaged(object) ? nullptr : object.GetEluna();
+}
+#endif
 
 GameObjectTemplate::GameObjectTemplate() = default;
 GameObjectTemplate::GameObjectTemplate(GameObjectTemplate&& other) noexcept = default;
@@ -118,6 +131,13 @@ WorldPacket GameObjectTemplate::BuildQueryData(LocaleConstant loc) const
     stats.QuestItems = sObjectMgr->GetGameObjectQuestItemList(entry);
 
     memcpy(stats.Data.data(), raw.data, MAX_GAMEOBJECT_DATA * sizeof(int32));
+    // Empty Generic templates already use the client's Goober layout. Only
+    // advertise the click radius here. Physical uses retain the server data.
+    if (IsEmptyForWorldSettings && type == GAMEOBJECT_TYPE_GENERIC)
+    {
+        constexpr size_t GooberRadius = 33; // InteractRadiusOverride, hundredths of a yard
+        stats.Data[GooberRadius] = GameObjectSettingsAdapter::MenuRange * 100;
+    }
     stats.ContentTuningId = ContentTuningId;
     stats.RequiredLevel = RequiredLevel;
 
@@ -900,7 +920,10 @@ bool GameObject::AIM_Initialize()
 {
     AIM_Destroy();
 
-    m_AI = FactorySelector::SelectGameObjectAI(this);
+    if (RpsCollection::Projection::IsManaged(*this))
+        m_AI = ASSERT_NOTNULL(sGameObjectAIRegistry->GetRegistryItem("NullGameObjectAI"))->Create(this);
+    else
+        m_AI = FactorySelector::SelectGameObjectAI(this);
 
     if (!m_AI)
         return false;
@@ -969,7 +992,7 @@ void GameObject::AddToWorld()
         WorldObject::AddToWorld();
 
 #ifdef ELUNA
-        if (Eluna* e = GetEluna())
+        if (Eluna* e = GetGameObjectEluna(*this))
         {
             // one of these should really be deprecated, they serve the exact same purpose
             e->OnAddToWorld(this);
@@ -985,7 +1008,7 @@ void GameObject::RemoveFromWorld()
     if (IsInWorld())
     {
 #ifdef ELUNA
-        if (Eluna* e = GetEluna())
+        if (Eluna* e = GetGameObjectEluna(*this))
             e->OnRemoveFromWorld(this);
 #endif
 
@@ -1031,7 +1054,9 @@ bool GameObject::Create(uint32 entry, Map* map, InitialPhaseShift const& phaseSh
     PhasingHandler::InitPhaseShift(this, phaseShift);
     UpdatePositionData();
 
-    SetZoneScript();
+    // RPS: a zone must not replace the entry or adopt a collection projection.
+    if (!RpsCollection::Projection::IsManaged(*this))
+        SetZoneScript();
     if (m_zoneScript)
     {
         entry = m_zoneScript->GetGameObjectEntry(m_spawnId, entry);
@@ -1332,14 +1357,17 @@ GameObject* GameObject::CreateGameObjectFromDB(ObjectGuid::LowType spawnId, Map*
 void GameObject::Update(uint32 diff)
 {
 #ifdef ELUNA
-    if (Eluna* e = GetEluna())
-        e->UpdateAI(this, diff);
+    if (!RpsCollection::Projection::IsManaged(*this))
+    {
+        if (Eluna* e = GetEluna())
+            e->UpdateAI(this, diff);
 
-    if (elunaMapEvents) // can be null on maps without eluna
-        elunaMapEvents->Update(diff);
+        if (elunaMapEvents) // can be null on maps without eluna
+            elunaMapEvents->Update(diff);
 
-    if (elunaWorldEvents)
-        elunaWorldEvents->Update(diff);
+        if (elunaWorldEvents)
+            elunaWorldEvents->Update(diff);
+    }
 #endif
 
     WorldObject::Update(diff);
@@ -1877,6 +1905,10 @@ void GameObject::DespawnForPlayer(Player* seer, Seconds respawnTime)
 
 void GameObject::Delete()
 {
+    // RPS: the projection owner uses Map::RemoveFromMap. Grid unload also bypasses Delete.
+    if (RpsCollection::Projection::IsManaged(*this) || RpsCollection::GoLock::Busy(m_spawnId))
+        return;
+
     SetLootState(GO_NOT_READY);
     RemoveFromOwner();
 
@@ -1956,6 +1988,9 @@ Loot* GameObject::GetFishLootJunk(Player* lootOwner)
 
 void GameObject::SaveToDB()
 {
+    if (RpsCollection::Projection::IsManaged(*this) || RpsCollection::GoLock::Busy(m_spawnId))
+        return;
+
     // this should only be used when the gameobject has already been loaded
     // preferably after adding to map, because mapid may not be valid otherwise
     GameObjectData const* data = sObjectMgr->GetGameObjectData(m_spawnId);
@@ -1975,12 +2010,45 @@ void GameObject::SaveToDB()
 
 void GameObject::SaveToDB(uint32 mapid, std::vector<Difficulty> const& spawnDifficulties)
 {
+    // RPS: the editor persists permanent poses separately. A projection never acquires a spawn ID.
+    if (RpsCollection::Projection::IsManaged(*this) || RpsCollection::GoLock::Busy(m_spawnId))
+        return;
+
+    // A world spawn would appear in every copy of this interior.
+    if (MapManager::GetMapPropertyId(FindMap()))
+        return;
+
     GameObjectTemplate const* goI = GetGOInfo();
     if (!goI)
         return;
 
     if (!m_spawnId)
         m_spawnId = sObjectMgr->GenerateGameObjectSpawnId();
+
+    if (RpsCollection::Spawn::Bound(m_spawnId))
+    {
+        // The bridge owns spawn creation, removal and identity. Ordinary GO
+        // commands may persist only the pose. A delayed UPDATE cannot recreate
+        // a spawn that has already been converted back into decor.
+        float const scale = GetObjectScale();
+        if (!m_goData || sObjectMgr->GetGameObjectData(m_spawnId) != m_goData
+            || m_goData->id != GetEntry() || m_goData->mapId != mapid || mapid != GetMapId()
+            || !IsPositionValid() || !m_localRotation.isUnit() || !(scale >= 0.1f && scale <= 3.f))
+            return;
+
+        GameObjectData& bound = sObjectMgr->NewOrExistGameObjectData(m_spawnId);
+        bound.spawnPoint.Relocate(this);
+        bound.rotation = m_localRotation;
+        bound.size = scale;
+        WorldDatabase.PExecute("UPDATE gameobject g JOIN gameobject_extra_data e ON e.guid=g.guid "
+            "SET g.position_x={},g.position_y={},g.position_z={},g.orientation={},"
+            "g.rotation0={},g.rotation1={},g.rotation2={},g.rotation3={},e.size={} "
+            "WHERE g.guid={} AND g.id={} AND g.map={}",
+            GetPositionX(), GetPositionY(), GetPositionZ(), GetOrientation(),
+            m_localRotation.x, m_localRotation.y, m_localRotation.z, m_localRotation.w,
+            scale, m_spawnId, bound.id, bound.mapId);
+        return;
+    }
 
     // update in loaded data (changing data only in this place)
     GameObjectData& data = sObjectMgr->NewOrExistGameObjectData(m_spawnId);
@@ -2155,6 +2223,13 @@ bool GameObject::LoadFromDB(ObjectGuid::LowType spawnId, Map* map, bool addToMap
 
 /*static*/ bool GameObject::DeleteFromDB(ObjectGuid::LowType spawnId)
 {
+    if (RpsCollection::GoLock::Busy(spawnId) || RpsCollection::Spawn::Bound(spawnId))
+        return false;
+
+    // RPS: keep legacy collection spawns intact until stock reconciliation.
+    if (sGameObjectCollectionMgr.IsProtectedSpawn(spawnId))
+        return false;
+
     GameObjectData const* data = sObjectMgr->GetGameObjectData(spawnId);
     if (!data)
         return false;
@@ -2227,6 +2302,7 @@ bool GameObject::LoadFromDB(ObjectGuid::LowType spawnId, Map* map, bool addToMap
     sRoleplayPhaseMgr.ClearPersistentSpawn(RoleplayPhaseSpawnType::GameObject, spawnId);
 
     sGameObjectSettingsMgr.OnSpawnDeleted(spawnId);
+    RpsProperty::Market::OnDeleted(1, spawnId);
     // A gameobject placed from a collection goes back to it, whoever deleted the spawn.
     sGameObjectCollectionMgr.OnSpawnDeleted(spawnId);
 
@@ -2530,6 +2606,9 @@ void GameObject::UseDoorOrButton(uint32 time_to_restore, bool alternative /* = f
 
 void GameObject::ActivateObject(GameObjectActions action, int32 param, WorldObject* spellCaster /*= nullptr*/, uint32 spellId /*= 0*/, int32 effectIndex /*= -1*/)
 {
+    if (RpsCollection::Projection::IsManaged(*this))
+        return;
+
     Unit* unitCaster = spellCaster ? spellCaster->ToUnit() : nullptr;
 
     switch (action)
@@ -2709,6 +2788,9 @@ void GameObject::SwitchDoorOrButton(bool activate, bool alternative /* = false *
 
 void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
 {
+    if (RpsCollection::Projection::IsManaged(*this))
+        return;
+
     // by default spell caster is user
     Unit* spellCaster = user;
     uint32 spellId = 0;
@@ -2719,6 +2801,9 @@ void GameObject::Use(Unit* user, bool ignoreCastInProgress /*= false*/)
 
     if (Player* playerUser = user->ToPlayer())
     {
+        if (playerUser->IsPropertyPreview())
+            return;
+
         if (m_goInfo->GetNoDamageImmune() && playerUser->HasUnitFlag(UNIT_FLAG_IMMUNE))
             return;
 
@@ -4047,7 +4132,7 @@ void GameObject::SetLootState(LootState state, Unit* unit)
         m_lootStateUnitGUID.Clear();
 
 #ifdef ELUNA
-    if (Eluna* e = GetEluna())
+    if (Eluna* e = GetGameObjectEluna(*this))
         e->OnLootStateChanged(this, state);
 #endif
 
@@ -4145,7 +4230,7 @@ void GameObject::SetGoState(GOState state)
     SetUpdateFieldValue(m_values.ModifyValue(&GameObject::m_gameObjectData).ModifyValue(&UF::GameObjectData::State), state);
 
 #ifdef ELUNA
-    if (Eluna* e = GetEluna())
+    if (Eluna* e = GetGameObjectEluna(*this))
         e->OnGameObjectStateChanged(this, state);
 #endif
 
@@ -4947,6 +5032,10 @@ std::string GameObject::GetDebugInfo() const
 
 bool GameObject::IsAtInteractDistance(Player const* player, SpellInfo const* spell) const
 {
+    // RPS: report-use can trigger scripts and criteria without calling Use.
+    if (RpsCollection::Projection::IsManaged(*this))
+        return false;
+
     if (spell || (spell = GetSpellForLock(player)))
     {
         float maxRange = spell->GetMaxRange(spell->IsPositive());

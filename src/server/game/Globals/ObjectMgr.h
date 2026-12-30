@@ -1377,7 +1377,7 @@ class TC_GAME_API ObjectMgr
 
         CreatureBaseStats const* GetCreatureBaseStats(uint8 level, uint8 unitClass);
 
-        void SetHighestGuids();
+        bool SetHighestGuids();
 
         template<HighGuid type>
         ObjectGuidGenerator& GetGenerator()
@@ -1725,6 +1725,7 @@ class TC_GAME_API ObjectMgr
         std::atomic<uint64> _mailId;
         std::atomic<uint32> _hiPetNumber;
         ObjectGuid::LowType _creatureSpawnId;
+        static constexpr ObjectGuid::LowType GameObjectSpawnIdOverflow = 0xFFFFFFFFFFFFFFFEULL;
         ObjectGuid::LowType _gameObjectSpawnId;
 
         // first free low guid for selected guid type

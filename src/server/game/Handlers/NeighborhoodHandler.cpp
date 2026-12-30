@@ -16,6 +16,10 @@
  */
 
 #include "WorldSession.h"
+#include "RoleplayHousingResult.h"
+#include "RoleplayPropertyMarket.h"
+#include "RoleplayWorldDecor.h"
+#include "RoleplayWorldPlotMirror.h"
 #include "Account.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
@@ -39,6 +43,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "QueryPackets.h"
+#include "SharedDefines.h"
 #include "UpdateData.h"
 #include "World.h"
 
@@ -81,14 +86,14 @@ void WorldSession::HandleNeighborhoodCharterOpenConfirmationUI(WorldPackets::Nei
     uint64 charterId = static_cast<uint64>(player->GetGUID().GetCounter());
     NeighborhoodCharter charter(charterId, ObjectGuid::Empty);
     if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_CREATE_CHARTER_NEIGHBORHOOD))
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
     else if (!LoadNeighborhoodCharter(charterId, charter))
-        response.Result = static_cast<uint8>(HOUSING_RESULT_GENERIC_FAILURE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_GENERIC_FAILURE);
     else if (!CharterHasEnoughSignatures(charter))
-        response.Result = static_cast<uint8>(HOUSING_RESULT_MORE_SIGNATURES_NEEDED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_MORE_SIGNATURES_NEEDED);
     else
     {
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
         response.Field1 = charter.GetNeighborhoodMapID();
         response.Field2 = charter.GetFactionFlags();
         response.NeighborhoodName = charter.GetName();
@@ -115,7 +120,7 @@ void WorldSession::SendNeighborhoodCharterOpenUI()
         // Retail: using the charter item opens the panel from scratch — the name/map are chosen in
         // the UI, which then sends CHARTER_CREATE. No row yet means a fresh charter, not an error.
         WorldPackets::Neighborhood::NeighborhoodCharterOpenUIResponse openUI;
-        openUI.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+        openUI.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
         openUI.CharterGuid = player->GetGUID();
         openUI.MapID = 0;
         openUI.SignatureCount = 1; // the creator counts
@@ -133,7 +138,7 @@ void WorldSession::SendNeighborhoodCharterOpenUI()
     if (!charter.LoadFromDB(charterResult, sigResult))
     {
         // A charter row exists but will not load - report the failure instead of a blank panel.
-        openUI.Result = static_cast<uint8>(HOUSING_RESULT_DB_ERROR);
+        openUI.Result = RpsHousing::WireResult(HOUSING_RESULT_DB_ERROR);
         SendPacket(openUI.Write());
 
         TC_LOG_ERROR("housing", "SendNeighborhoodCharterOpenUI: charter {} exists but failed to load for player {}",
@@ -141,7 +146,7 @@ void WorldSession::SendNeighborhoodCharterOpenUI()
         return;
     }
 
-    openUI.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    openUI.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     openUI.CharterGuid = player->GetGUID();
     openUI.MapID = charter.GetNeighborhoodMapID();
     openUI.SignatureCount = charter.GetSignatureCount() + 1; // the creator counts
@@ -161,7 +166,7 @@ void WorldSession::HandleNeighborhoodCharterCreate(WorldPackets::Neighborhood::N
     if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_CREATE_CHARTER_NEIGHBORHOOD))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
         SendPacket(response.Write());
         return;
     }
@@ -170,7 +175,7 @@ void WorldSession::HandleNeighborhoodCharterCreate(WorldPackets::Neighborhood::N
     if (neighborhoodCharterCreate.Name.empty() || neighborhoodCharterCreate.Name.length() > HOUSING_MAX_NAME_LENGTH)
     {
         WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_INVALID_NEIGHBORHOOD_NAME);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_INVALID_NEIGHBORHOOD_NAME);
         SendPacket(response.Write());
 
         return;
@@ -179,7 +184,7 @@ void WorldSession::HandleNeighborhoodCharterCreate(WorldPackets::Neighborhood::N
     if (!ObjectMgr::IsValidCharterName(neighborhoodCharterCreate.Name) || sObjectMgr->IsReservedName(neighborhoodCharterCreate.Name))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_FILTER_REJECTED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_FILTER_REJECTED);
         SendPacket(response.Write());
 
         return;
@@ -202,7 +207,7 @@ void WorldSession::HandleNeighborhoodCharterCreate(WorldPackets::Neighborhood::N
 
     // CharterGuid = creator's player GUID; Unknown = required signature count.
     WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-    response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     response.CharterGuid = player->GetGUID();
     response.MapID = neighborhoodCharterCreate.NeighborhoodMapID;
     response.SignatureCount = charter.GetSignatureCount() + 1; // the creator counts
@@ -235,7 +240,7 @@ void WorldSession::HandleNeighborhoodCharterEdit(WorldPackets::Neighborhood::Nei
     if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_CREATE_CHARTER_NEIGHBORHOOD))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
         SendPacket(response.Write());
         return;
     }
@@ -244,7 +249,7 @@ void WorldSession::HandleNeighborhoodCharterEdit(WorldPackets::Neighborhood::Nei
     if (neighborhoodCharterEdit.Name.empty() || neighborhoodCharterEdit.Name.length() > HOUSING_MAX_NAME_LENGTH)
     {
         WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_INVALID_NEIGHBORHOOD_NAME);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_INVALID_NEIGHBORHOOD_NAME);
         SendPacket(response.Write());
 
         return;
@@ -253,7 +258,7 @@ void WorldSession::HandleNeighborhoodCharterEdit(WorldPackets::Neighborhood::Nei
     if (!ObjectMgr::IsValidCharterName(neighborhoodCharterEdit.Name) || sObjectMgr->IsReservedName(neighborhoodCharterEdit.Name))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_FILTER_REJECTED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_FILTER_REJECTED);
         SendPacket(response.Write());
 
         return;
@@ -313,7 +318,7 @@ void WorldSession::HandleNeighborhoodCharterEdit(WorldPackets::Neighborhood::Nei
     }
 
     WorldPackets::Neighborhood::NeighborhoodCharterUpdateResponse response;
-    response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     response.CharterGuid = charterGuid;
     response.MapID = neighborhoodCharterEdit.NeighborhoodMapID;
     response.SignatureCount = charter.GetSignatureCount() + 1; // the creator counts
@@ -334,7 +339,7 @@ void WorldSession::HandleNeighborhoodCharterFinalize(WorldPackets::Neighborhood:
     auto sendResult = [this](HousingResult result, Neighborhood const* neighborhood = nullptr)
     {
         WorldPackets::Housing::HousingSvcsCreateCharterNeighborhoodResponse response;
-        response.TrailingResult = static_cast<uint8>(result);
+        response.TrailingResult = RpsHousing::WireResult(result);
         if (neighborhood)
         {
             response.Neighborhood.NeighborhoodGUID = neighborhood->GetGuid();
@@ -405,7 +410,7 @@ void WorldSession::HandleNeighborhoodCharterAddSignature(WorldPackets::Neighborh
     if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_CREATE_CHARTER_NEIGHBORHOOD))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterAddSignatureResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
         SendPacket(response.Write());
         return;
     }
@@ -417,7 +422,7 @@ void WorldSession::HandleNeighborhoodCharterAddSignature(WorldPackets::Neighborh
     if (!HasPendingCharterSignatureRequest(charterId))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterAddSignatureResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -431,7 +436,7 @@ void WorldSession::HandleNeighborhoodCharterAddSignature(WorldPackets::Neighborh
     if (!charterResult)
     {
         WorldPackets::Neighborhood::NeighborhoodCharterAddSignatureResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_GENERIC_FAILURE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_GENERIC_FAILURE);
         SendPacket(response.Write());
 
         return;
@@ -445,7 +450,7 @@ void WorldSession::HandleNeighborhoodCharterAddSignature(WorldPackets::Neighborh
     if (!charter.LoadFromDB(charterResult, sigResult))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterAddSignatureResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_DB_ERROR);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_DB_ERROR);
         SendPacket(response.Write());
 
         return;
@@ -455,7 +460,7 @@ void WorldSession::HandleNeighborhoodCharterAddSignature(WorldPackets::Neighborh
     if (!charter.AddSignature(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodCharterAddSignatureResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_DUPLICATE_CHARTER_SIGNATURE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_DUPLICATE_CHARTER_SIGNATURE);
         SendPacket(response.Write());
 
         return;
@@ -465,7 +470,7 @@ void WorldSession::HandleNeighborhoodCharterAddSignature(WorldPackets::Neighborh
     ClearPendingCharterSignatureRequest(charterId);
 
     WorldPackets::Neighborhood::NeighborhoodCharterAddSignatureResponse response;
-    response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     response.CharterGuid = neighborhoodCharterAddSignature.CharterGuid;
     SendPacket(response.Write());
 
@@ -480,7 +485,7 @@ void WorldSession::HandleNeighborhoodCharterSendSignatureRequest(WorldPackets::N
     if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_CREATE_CHARTER_NEIGHBORHOOD))
     {
         WorldPackets::Housing::HousingSvcsNotifyPermissionsFailure response;
-        response.FailureType = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
+        response.FailureType = RpsHousing::WireResult(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
         SendPacket(response.Write());
         return;
     }
@@ -490,7 +495,7 @@ void WorldSession::HandleNeighborhoodCharterSendSignatureRequest(WorldPackets::N
     if (!targetPlayer)
     {
         WorldPackets::Housing::HousingSvcsNotifyPermissionsFailure response;
-        response.FailureType = static_cast<uint8>(HOUSING_RESULT_PLAYER_NOT_FOUND);
+        response.FailureType = RpsHousing::WireResult(HOUSING_RESULT_PLAYER_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -500,7 +505,7 @@ void WorldSession::HandleNeighborhoodCharterSendSignatureRequest(WorldPackets::N
     if (!LoadNeighborhoodCharter(charterId, charter))
     {
         WorldPackets::Housing::HousingSvcsNotifyPermissionsFailure response;
-        response.FailureType = static_cast<uint8>(HOUSING_RESULT_GENERIC_FAILURE);
+        response.FailureType = RpsHousing::WireResult(HOUSING_RESULT_GENERIC_FAILURE);
         SendPacket(response.Write());
         return;
     }
@@ -518,7 +523,7 @@ void WorldSession::HandleNeighborhoodCharterSendSignatureRequest(WorldPackets::N
 
     // Acknowledge to the requester that the signature request was sent
     WorldPackets::Neighborhood::NeighborhoodCharterAddSignatureResponse ackResponse;
-    ackResponse.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    ackResponse.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     SendPacket(ackResponse.Write());
 
 }
@@ -531,11 +536,11 @@ void WorldSession::HandleNeighborhoodUpdateName(WorldPackets::Neighborhood::Neig
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = player->GetActivePropertyId() ? nullptr : player->GetHousing();
     if (!housing)
     {
         WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -546,7 +551,7 @@ void WorldSession::HandleNeighborhoodUpdateName(WorldPackets::Neighborhood::Neig
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -556,7 +561,7 @@ void WorldSession::HandleNeighborhoodUpdateName(WorldPackets::Neighborhood::Neig
     if (!neighborhood->IsOwner(player->GetGUID()) && !neighborhood->IsManager(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -566,7 +571,7 @@ void WorldSession::HandleNeighborhoodUpdateName(WorldPackets::Neighborhood::Neig
     if (neighborhoodUpdateName.NewName.empty() || neighborhoodUpdateName.NewName.length() > HOUSING_MAX_NAME_LENGTH)
     {
         WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_INVALID_NEIGHBORHOOD_NAME);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_INVALID_NEIGHBORHOOD_NAME);
         SendPacket(response.Write());
 
         return;
@@ -575,7 +580,7 @@ void WorldSession::HandleNeighborhoodUpdateName(WorldPackets::Neighborhood::Neig
     if (!ObjectMgr::IsValidCharterName(neighborhoodUpdateName.NewName) || sObjectMgr->IsReservedName(neighborhoodUpdateName.NewName))
     {
         WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_FILTER_REJECTED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_FILTER_REJECTED);
         SendPacket(response.Write());
 
         return;
@@ -606,7 +611,7 @@ void WorldSession::HandleNeighborhoodUpdateName(WorldPackets::Neighborhood::Neig
     sWorld->SendGlobalMessage(invalidateRecord.Write());
 
     WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-    response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     SendPacket(response.Write());
 
     // Send guild rename notification if player is in a guild
@@ -628,11 +633,12 @@ void WorldSession::HandleNeighborhoodSetPublicFlag(WorldPackets::Neighborhood::N
     if (!player)
         return;
 
-    Neighborhood* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(neighborhoodSetPublicFlag.NeighborhoodGuid, player);
+    Neighborhood* neighborhood = player->GetActivePropertyId() ? nullptr
+        : sNeighborhoodMgr.ResolveNeighborhood(neighborhoodSetPublicFlag.NeighborhoodGuid, player);
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -642,7 +648,7 @@ void WorldSession::HandleNeighborhoodSetPublicFlag(WorldPackets::Neighborhood::N
     if (!neighborhood->IsOwner(player->GetGUID()) && !neighborhood->IsManager(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -651,7 +657,7 @@ void WorldSession::HandleNeighborhoodSetPublicFlag(WorldPackets::Neighborhood::N
     neighborhood->SetPublic(neighborhoodSetPublicFlag.IsPublic);
 
     WorldPackets::Neighborhood::NeighborhoodUpdateNameResponse response;
-    response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     SendPacket(response.Write());
 
 }
@@ -662,11 +668,11 @@ void WorldSession::HandleNeighborhoodAddSecondaryOwner(WorldPackets::Neighborhoo
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = player->GetActivePropertyId() ? nullptr : player->GetHousing();
     if (!housing)
     {
         WorldPackets::Neighborhood::NeighborhoodAddSecondaryOwnerResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -677,7 +683,7 @@ void WorldSession::HandleNeighborhoodAddSecondaryOwner(WorldPackets::Neighborhoo
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodAddSecondaryOwnerResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -687,7 +693,7 @@ void WorldSession::HandleNeighborhoodAddSecondaryOwner(WorldPackets::Neighborhoo
     if (!neighborhood->IsOwner(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodAddSecondaryOwnerResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -697,7 +703,7 @@ void WorldSession::HandleNeighborhoodAddSecondaryOwner(WorldPackets::Neighborhoo
 
     WorldPackets::Neighborhood::NeighborhoodAddSecondaryOwnerResponse response;
     response.PlayerGuid = neighborhoodAddSecondaryOwner.PlayerGuid;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 
     // Broadcast roster update and refresh mirror data for all online members
@@ -716,11 +722,11 @@ void WorldSession::HandleNeighborhoodRemoveSecondaryOwner(WorldPackets::Neighbor
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = player->GetActivePropertyId() ? nullptr : player->GetHousing();
     if (!housing)
     {
         WorldPackets::Neighborhood::NeighborhoodRemoveSecondaryOwnerResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -731,7 +737,7 @@ void WorldSession::HandleNeighborhoodRemoveSecondaryOwner(WorldPackets::Neighbor
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodRemoveSecondaryOwnerResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -741,7 +747,7 @@ void WorldSession::HandleNeighborhoodRemoveSecondaryOwner(WorldPackets::Neighbor
     if (!neighborhood->IsOwner(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodRemoveSecondaryOwnerResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -751,7 +757,7 @@ void WorldSession::HandleNeighborhoodRemoveSecondaryOwner(WorldPackets::Neighbor
 
     WorldPackets::Neighborhood::NeighborhoodRemoveSecondaryOwnerResponse response;
     response.PlayerGuid = neighborhoodRemoveSecondaryOwner.PlayerGuid;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 
     // Broadcast roster update and refresh mirror data for all online members
@@ -770,11 +776,11 @@ void WorldSession::HandleNeighborhoodInviteResident(WorldPackets::Neighborhood::
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = player->GetActivePropertyId() ? nullptr : player->GetHousing();
     if (!housing)
     {
         WorldPackets::Neighborhood::NeighborhoodInviteResidentResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -785,7 +791,7 @@ void WorldSession::HandleNeighborhoodInviteResident(WorldPackets::Neighborhood::
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodInviteResidentResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -795,7 +801,7 @@ void WorldSession::HandleNeighborhoodInviteResident(WorldPackets::Neighborhood::
     if (!neighborhood->IsOwner(player->GetGUID()) && !neighborhood->IsManager(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodInviteResidentResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -804,7 +810,7 @@ void WorldSession::HandleNeighborhoodInviteResident(WorldPackets::Neighborhood::
     HousingResult result = neighborhood->InviteResident(player->GetGUID(), neighborhoodInviteResident.PlayerGuid);
 
     WorldPackets::Neighborhood::NeighborhoodInviteResidentResponse response;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     response.InviteeGuid = neighborhoodInviteResident.PlayerGuid;
     SendPacket(response.Write());
 
@@ -827,11 +833,11 @@ void WorldSession::HandleNeighborhoodCancelInvitation(WorldPackets::Neighborhood
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = player->GetActivePropertyId() ? nullptr : player->GetHousing();
     if (!housing)
     {
         WorldPackets::Neighborhood::NeighborhoodCancelInvitationResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -842,7 +848,7 @@ void WorldSession::HandleNeighborhoodCancelInvitation(WorldPackets::Neighborhood
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodCancelInvitationResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -852,7 +858,7 @@ void WorldSession::HandleNeighborhoodCancelInvitation(WorldPackets::Neighborhood
     if (!neighborhood->IsOwner(player->GetGUID()) && !neighborhood->IsManager(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodCancelInvitationResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -861,7 +867,7 @@ void WorldSession::HandleNeighborhoodCancelInvitation(WorldPackets::Neighborhood
     HousingResult result = neighborhood->CancelInvitation(neighborhoodCancelInvitation.InviteeGuid);
 
     WorldPackets::Neighborhood::NeighborhoodCancelInvitationResponse response;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     response.InviteeGuid = neighborhoodCancelInvitation.InviteeGuid;
     SendPacket(response.Write());
 
@@ -877,7 +883,7 @@ void WorldSession::HandleNeighborhoodPlayerDeclineInvite(WorldPackets::Neighborh
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodDeclineInvitationResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -886,7 +892,7 @@ void WorldSession::HandleNeighborhoodPlayerDeclineInvite(WorldPackets::Neighborh
     HousingResult result = neighborhood->DeclineInvitation(player->GetGUID());
 
     WorldPackets::Neighborhood::NeighborhoodDeclineInvitationResponse response;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     response.NeighborhoodGuid = neighborhoodPlayerDeclineInvite.NeighborhoodGuid;
     SendPacket(response.Write());
 
@@ -917,14 +923,14 @@ void WorldSession::HandleNeighborhoodPlayerGetInvite(WorldPackets::Neighborhood:
     WorldPackets::Neighborhood::NeighborhoodPlayerGetInviteResponse response;
     if (foundNeighborhood && foundInvite)
     {
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
         response.Entry.Timestamp = foundInvite->InviteTime;
         response.Entry.PlayerGuid = foundInvite->InviterGuid;
         response.Entry.HouseGuid = foundNeighborhood->GetGuid();
     }
     else
     {
-        response.Result = static_cast<uint8>(HOUSING_RESULT_GENERIC_FAILURE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_GENERIC_FAILURE);
     }
     SendPacket(response.Write());
 
@@ -937,11 +943,11 @@ void WorldSession::HandleNeighborhoodGetInvites(WorldPackets::Neighborhood::Neig
         return;
 
     // Client sends empty packet - derive neighborhood from player's housing context
-    Housing* housing = player->GetHousing();
+    Housing* housing = player->GetActivePropertyId() ? nullptr : player->GetHousing();
     if (!housing)
     {
         WorldPackets::Neighborhood::NeighborhoodGetInvitesResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -951,7 +957,7 @@ void WorldSession::HandleNeighborhoodGetInvites(WorldPackets::Neighborhood::Neig
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodGetInvitesResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -961,7 +967,7 @@ void WorldSession::HandleNeighborhoodGetInvites(WorldPackets::Neighborhood::Neig
     if (!neighborhood->IsOwner(player->GetGUID()) && !neighborhood->IsManager(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodGetInvitesResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -970,7 +976,7 @@ void WorldSession::HandleNeighborhoodGetInvites(WorldPackets::Neighborhood::Neig
     std::vector<Neighborhood::PendingInvite> const& invites = neighborhood->GetPendingInvites();
 
     WorldPackets::Neighborhood::NeighborhoodGetInvitesResponse response;
-    response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+    response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
     response.Invites.reserve(invites.size());
     for (auto const& invite : invites)
     {
@@ -990,10 +996,10 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
     if (!player)
         return;
 
-    if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_BUY_HOUSE))
+    if (player->GetActivePropertyId() || !sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_BUY_HOUSE))
     {
         WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
         SendPacket(response.Write());
         return;
     }
@@ -1003,19 +1009,51 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
     }
 
-    // BuyHouse CMSG has no PlotIndex; use the one cached from OpenCornerstoneUI.
-    uint8 resolvedPlotIndex = static_cast<uint8>(_lastClientPlotIndex);
+    // The cornerstone closes on confirm and does not display the reason for a rejected purchase.
+    auto rejectOccupiedProfile = [this]()
+    {
+        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_INVALID_HOUSE);
+        SendPacket(response.Write());
+        SendNotification("Участок не куплен. На вашей учётной записи Battle.net этот профиль жилья уже занят.");
+    };
+
+    // House GUID includes the neighborhood profile and account. A property already
+    // using this profile cannot share its GUID with a plot, even on a sibling.
+    if (player->IsPropertyProfileReserved(neighborhood->GetNeighborhoodMapID()))
+        return rejectOccupiedProfile();
+
+    // The native scene is keyed by character GUID. Buying a second profile
+    // on that character would replace its first scene during SaveToDB.
+    if (player->IsPlotPaymentPending() || Housing::PaymentPending(player->GetGUID())
+        || player->GetHousingByOwner(player->GetGUID()) || _lastClientPlotIndex >= MAX_NEIGHBORHOOD_PLOTS)
+    {
+        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_INVALID_HOUSE);
+        SendPacket(response.Write());
+        return;
+    }
+
+    uint8 const resolvedPlotIndex = static_cast<uint8>(_lastClientPlotIndex);
+    int32 const selected = sHousingMgr.ResolvePlotIndex(player, neighborhoodBuyHouse.CornerstoneGuid, neighborhood);
+    if (selected >= 0 && selected != resolvedPlotIndex)
+    {
+        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PLOT_NOT_FOUND);
+        SendPacket(response.Write());
+        return;
+    }
 
     // Auto-join neighborhood if not already a member - buying a plot implies joining
     if (!neighborhood->IsMember(player->GetGUID()))
     {
-        // AddResident performs no faction/invite checks, so gate the auto-join here.
+        // Gate the auto-join before submitting the purchase transaction.
         int32 faction = neighborhood->GetFactionRestriction();
         if (faction != NEIGHBORHOOD_FACTION_NONE)
         {
@@ -1024,7 +1062,7 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
                 (faction == NEIGHBORHOOD_FACTION_ALLIANCE && team != ALLIANCE))
             {
                 WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-                response.Result = static_cast<uint8>(HOUSING_RESULT_INCORRECT_FACTION);
+                response.Result = RpsHousing::WireResult(HOUSING_RESULT_INCORRECT_FACTION);
                 SendPacket(response.Write());
 
                 return;
@@ -1038,17 +1076,7 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
             && !neighborhood->IsOwner(player->GetGUID()))
         {
             WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-            response.Result = static_cast<uint8>(HOUSING_RESULT_MISSING_PRIVATE_NEIGHBORHOOD_INVITE);
-            SendPacket(response.Write());
-
-            return;
-        }
-
-        HousingResult joinResult = neighborhood->AddResident(player->GetGUID());
-        if (joinResult != HOUSING_RESULT_SUCCESS)
-        {
-            WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-            response.Result = static_cast<uint8>(joinResult);
+            response.Result = RpsHousing::WireResult(HOUSING_RESULT_MISSING_PRIVATE_NEIGHBORHOOD_INVITE);
             SendPacket(response.Write());
 
             return;
@@ -1057,26 +1085,14 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
 
     // Must not already own a house in this neighborhood
     if (player->GetHousingForNeighborhood(neighborhood->GetGuid()))
-    {
-        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_INVALID_HOUSE);
-        SendPacket(response.Write());
-
-        return;
-    }
+        return rejectOccupiedProfile();
 
     // House GUID is (NeighborhoodMapID, bnet account): a second per map would collide.
     for (Housing const* accountHousing : player->GetAllHousings())
     {
         Neighborhood const* housingNeighborhood = sNeighborhoodMgr.GetNeighborhood(accountHousing->GetNeighborhoodGuid());
         if (housingNeighborhood && housingNeighborhood->GetNeighborhoodMapID() == neighborhood->GetNeighborhoodMapID())
-        {
-            WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-            response.Result = static_cast<uint8>(HOUSING_RESULT_INVALID_HOUSE);
-            SendPacket(response.Write());
-
-            return;
-        }
+            return rejectOccupiedProfile();
     }
 
     // Global per-account house cap across all neighborhoods (0 = no limit).
@@ -1085,7 +1101,7 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
         if (player->GetAllHousings().size() >= maxHouses)
         {
             WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-            response.Result = static_cast<uint8>(HOUSING_RESULT_MORE_HOUSE_SLOTS_NEEDED);
+            response.Result = RpsHousing::WireResult(HOUSING_RESULT_MORE_HOUSE_SLOTS_NEEDED);
             SendPacket(response.Write());
 
             return;
@@ -1105,7 +1121,7 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
     if (!boughtPlot)
     {
         WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PLOT_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PLOT_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -1114,26 +1130,82 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
     if (!player->HasEnoughMoney(purchaseCost))
     {
         WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_CANNOT_AFFORD);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_CANNOT_AFFORD);
         SendPacket(response.Write());
-
+        uint64 const missing = purchaseCost - player->GetMoney();
+        SendNotification("Недостаточно денег для покупки участка. Не хватает %llu зол. %u сер. %u мед.",
+            static_cast<unsigned long long>(missing / GOLD), uint32((missing % GOLD) / SILVER), uint32(missing % SILVER));
         return;
     }
 
-    HousingResult result = neighborhood->PurchasePlot(player->GetGUID(), resolvedPlotIndex);
-    if (result == HOUSING_RESULT_SUCCESS)
+    ObjectGuid const buyerGuid = player->GetGUID();
+    ObjectGuid const neighborhoodGuid = neighborhood->GetGuid();
+    uint32 const joinTime = static_cast<uint32>(GameTime::GetGameTime());
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    HousingResult result = neighborhood->PurchasePlot(buyerGuid, resolvedPlotIndex, trans, joinTime);
+    if (result != HOUSING_RESULT_SUCCESS)
     {
-        // Consume any 5-minute reservation hold the player placed via the House Finder.
-        neighborhood->ClearReservation(player->GetGUID());
-        player->ModifyMoney(-static_cast<int64>(purchaseCost));
-        // Use the server's canonical GUID; the client's may carry a DB2 id.
-        player->CreateHousing(neighborhood->GetGuid(), resolvedPlotIndex);
+        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
+        response.Result = RpsHousing::WireResult(result);
+        SendPacket(response.Write());
+        // The confirmation closes before these rejections and the client may
+        // skip PURCHASE_PLOT_RESULT for the losing buyer. No payment has begun.
+        if (result == HOUSING_RESULT_PLOT_NOT_VACANT || result == HOUSING_RESULT_PLOT_RESERVED)
+            SendNotification("Участок %u уже занят или зарезервирован. Деньги не списаны.", uint32(resolvedPlotIndex));
+        else
+            SendNotification("Купить участок %u не удалось. Деньги не списаны.", uint32(resolvedPlotIndex));
+        return;
+    }
+
+    if (!player->BeginPlotPayment(buyerGuid, purchaseCost, false, resolvedPlotIndex))
+    {
+        neighborhood->FinishPlotPurchase(buyerGuid, resolvedPlotIndex, joinTime, false);
+        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_TRANSACTION_FAILURE);
+        SendPacket(response.Write());
+        return;
+    }
+    player->AppendPlotPayment(trans);
+    if (!player->CreateHousing(neighborhoodGuid, resolvedPlotIndex, trans))
+    {
+        player->FinishPlotPayment(false);
+        neighborhood->FinishPlotPurchase(buyerGuid, resolvedPlotIndex, joinTime, false);
+        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_INVALID_HOUSE);
+        SendPacket(response.Write());
+        return;
+    }
+
+    Housing::CommitPayment(trans, buyerGuid, buyerGuid, neighborhoodGuid, INVALID_PLOT_INDEX, resolvedPlotIndex,
+        [buyerGuid, neighborhoodGuid, resolvedPlotIndex, joinTime](Player* player, bool committed)
+    {
+        Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(neighborhoodGuid);
+        if (neighborhood)
+            neighborhood->FinishPlotPurchase(buyerGuid, resolvedPlotIndex, joinTime, committed);
+        if (!committed)
+        {
+            if (player)
+            {
+                player->DeleteHousing(neighborhoodGuid, true);
+                WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
+                response.Result = RpsHousing::WireResult(HOUSING_RESULT_DB_ERROR);
+                player->GetSession()->SendPacket(response.Write());
+            }
+            return;
+        }
+
+        if (!neighborhood)
+            return;
+        if (!player || !player->GetHousingForNeighborhood(neighborhoodGuid))
+            return;
+
+        WorldSession* session = player->GetSession();
 
         // Update the PlotInfo with the newly created HouseGuid and Battle.net account GUID
-        if (Housing const* housing = player->GetHousing())
+        if (Housing const* housing = player->GetHousingForNeighborhood(neighborhoodGuid))
         {
             neighborhood->UpdatePlotHouseInfo(resolvedPlotIndex,
-                housing->GetHouseGuid(), GetBattlenetAccountGUID());
+                housing->GetHouseGuid(), session->GetBattlenetAccountGUID());
         }
 
         // Grant the kill credit that satisfies quest 91863 objective 17 ("Acquire a house").
@@ -1150,23 +1222,22 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
         // Deliberately no FirstTimeDecorAcquisition packets (see 1b below).
 
         // 1a. Starter decor into the catalog; SourceType DEFERRED keeps the client's redeemable credit alive.
-        Housing* housing = player->GetHousing();
+        Housing* housing = player->GetHousingForNeighborhood(neighborhoodGuid);
         if (housing)
         {
+            // A starter set and the placements which consume it share the same
+            // stock transaction. Legacy houses retain their individual writes.
+            Housing::NativeBatch batch(*housing);
             auto starterDecorWithQty = sHousingMgr.GetStarterDecorWithQuantities(player->GetTeam());
             for (auto const& [decorId, qty] : starterDecorWithQty)
             {
                 for (int32 i = 0; i < qty; ++i)
                     housing->AddToCatalog(decorId, DECOR_SOURCE_DEFERRED);
             }
-            // No auto-placement; the set stays in storage for the player to place.
-        }
-
-        // 1a-2. Auto-place the entry-hall starter subset FROM the stock granted above (consumes
-        // catalog copies; leftovers stay redeemable). Runs here, not in Housing::Create - the
-        // stock only exists after the grant. Tutorial removal quests need something placed.
-        if (housing)
+            // 1a-2. Place the entry-hall subset from the newly granted stock.
+            // Leave all remaining copies redeemable for the player.
             housing->PopulateStarterDecor();
+        }
 
         // 1a-3. Form the interior at purchase: create the interior instance and spawn the whole
         // layout immediately, so the first entry walks into an already-built house. An idle formed
@@ -1182,8 +1253,8 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
         // 1b. No FirstTimeDecorAcquisition - it would double-count the chest UI and dupe the starter set via REDEEM.
         // 2. Build buy response with HouseInfo
         WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
-        if (Housing const* h = player->GetHousing())
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
+        if (Housing const* h = player->GetHousingForNeighborhood(neighborhoodGuid))
         {
             response.House.HouseGUID = h->GetHouseGuid();
             response.House.OwnerGUID = player->GetGUID();
@@ -1192,17 +1263,17 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
             response.House.HouseSettingFlags = h->GetSettingsFlags();
         }
         WorldPacket const* buyRespPkt = response.Write();
-        SendPacket(buyRespPkt);
+        session->SendPacket(buyRespPkt);
 
         // 3. Starter favor via LEVEL_FAVOR (level -1, favor = total).
-        if (Housing* h = player->GetHousing())
+        if (Housing* h = player->GetHousingForNeighborhood(neighborhoodGuid))
             h->AddFavor(HOUSE_PURCHASE_STARTER_FAVOR, HOUSING_FAVOR_SOURCE_NEW_HOUSE_DECOR);
 
         // The buyer now has a house on a plot: the other members' rosters need it.
         neighborhood->BroadcastRoster(player->GetGUID());
 
         // Send guild notification for house addition
-        if (Housing const* housing = player->GetHousing())
+        if (Housing const* housing = player->GetHousingForNeighborhood(neighborhoodGuid))
         {
             if (Guild* guild = sGuildMgr->GetGuildById(player->GetGuildId()))
             {
@@ -1216,12 +1287,12 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
         }
 
         // Mark the plot Cornerstone as owned (GOState 1 = READY)
-        if (HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap()))
+        if (HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap()); housingMap && housingMap->GetNeighborhood() == neighborhood)
         {
             housingMap->SetPlotOwnershipState(resolvedPlotIndex, true);
 
             // Spawn the house using the player's Housing data
-            Housing const* buyHousing = player->GetHousing();
+            Housing const* buyHousing = player->GetHousingForNeighborhood(neighborhoodGuid);
             int32 buyExtCompID = buyHousing ? static_cast<int32>(buyHousing->GetCoreExteriorComponentID()) : 0;
             int32 buyWmoDataID = buyHousing ? static_cast<int32>(buyHousing->GetHouseType()) : 0;
             // Same fixture/root selections as AddPlayerToMap, or the new fixtures only appear after a relog.
@@ -1242,7 +1313,7 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
             housingMap->SendPlotGeometryEntitiesToMap(resolvedPlotIndex);
 
             // Arm the editor/ownership state the plot AreaTrigger would only arm on entry.
-            if (Housing* armedHousing = player->GetHousing())
+            if (Housing* armedHousing = player->GetHousingForNeighborhood(neighborhoodGuid))
             {
                 player->SetCurrentHouse(armedHousing->GetHouseGuid());
 
@@ -1268,61 +1339,57 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
 
             }
         }
-        else
-        {
-            TC_LOG_ERROR("housing", "HandleNeighborhoodBuyHouse: Player map is NOT a HousingMap - cannot spawn house exterior!");
-        }
 
         // Notify client that the basic house was created
-        if (player->GetHousing())
+        if (player->GetHousingForNeighborhood(neighborhoodGuid))
         {
             WorldPackets::Housing::HousingFixtureCreateBasicHouseResponse houseResponse;
-            houseResponse.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
-            SendPacket(houseResponse.Write());
+            houseResponse.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
+            session->SendPacket(houseResponse.Write());
         }
 
         // Refresh NeighborhoodMirrorData (Houses[] changed) on all online members
         neighborhood->RefreshMirrorDataForOnlineMembers();
 
         // The client requests storage at map entry only; push the post-purchase state.
-        if (Housing* h = player->GetHousing())
+        if (Housing* h = player->GetHousingForNeighborhood(neighborhoodGuid))
         {
             h->PopulateCatalogStorageEntries();
             h->SyncUpdateFields();
 
             WorldPackets::Housing::HousingDecorRequestStorageResponse storageResp;
-            storageResp.ResultCode = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
-            SendPacket(storageResp.Write());
+            storageResp.ResultCode = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
+            session->SendPacket(storageResp.Write());
 
             // Send Account + HousingPlayerHouseEntity together so budget data accompanies storage.
             {
-                GetBattlenetAccount().BuildUpdateChangesMask();
-                GetHousingPlayerHouseEntity().BuildUpdateChangesMask();
+                session->GetBattlenetAccount().BuildUpdateChangesMask();
+                session->GetHousingPlayerHouseEntity().BuildUpdateChangesMask();
 
                 UpdateData updateData(player->GetMapId());
                 WorldPacket updatePacket;
 
-                if (player->HaveAtClient(&GetBattlenetAccount()))
-                    GetBattlenetAccount().BuildValuesUpdateBlockForPlayer(&updateData, player);
+                if (player->HaveAtClient(&session->GetBattlenetAccount()))
+                    session->GetBattlenetAccount().BuildValuesUpdateBlockForPlayer(&updateData, player);
                 else
                 {
-                    GetBattlenetAccount().BuildCreateUpdateBlockForPlayer(&updateData, player);
-                    player->m_clientGUIDs.insert(GetBattlenetAccount().GetGUID());
+                    session->GetBattlenetAccount().BuildCreateUpdateBlockForPlayer(&updateData, player);
+                    player->m_clientGUIDs.insert(session->GetBattlenetAccount().GetGUID());
                 }
 
-                if (player->HaveAtClient(&GetHousingPlayerHouseEntity()))
-                    GetHousingPlayerHouseEntity().BuildValuesUpdateBlockForPlayer(&updateData, player);
-                else if (CanSeeHousingPlayerHouseEntity())
+                if (player->HaveAtClient(&session->GetHousingPlayerHouseEntity()))
+                    session->GetHousingPlayerHouseEntity().BuildValuesUpdateBlockForPlayer(&updateData, player);
+                else if (session->CanSeeHousingPlayerHouseEntity())
                 {
-                    GetHousingPlayerHouseEntity().BuildCreateUpdateBlockForPlayer(&updateData, player);
-                    player->m_clientGUIDs.insert(GetHousingPlayerHouseEntity().GetGUID());
+                    session->GetHousingPlayerHouseEntity().BuildCreateUpdateBlockForPlayer(&updateData, player);
+                    player->m_clientGUIDs.insert(session->GetHousingPlayerHouseEntity().GetGUID());
                 }
 
                 updateData.BuildPacket(&updatePacket);
                 player->SendDirectMessage(&updatePacket);
 
-                GetBattlenetAccount().ClearUpdateMask(true);
-                GetHousingPlayerHouseEntity().ClearUpdateMask(true);
+                session->GetBattlenetAccount().ClearUpdateMask(true);
+                session->GetHousingPlayerHouseEntity().ClearUpdateMask(true);
             }
 
         }
@@ -1332,14 +1399,64 @@ void WorldSession::HandleNeighborhoodBuyHouse(WorldPackets::Neighborhood::Neighb
 
         // Check if neighborhoods need expansion after plot purchase
         sNeighborhoodMgr.CheckAndExpandNeighborhoods();
-    }
-    else
-    {
-        WorldPackets::Neighborhood::NeighborhoodBuyHouseResponse response;
-        response.Result = static_cast<uint8>(result);
-        SendPacket(response.Write());
+    });
+}
 
+// Read-only projection for the two native confirmation dialogs. Never accept a price,
+// house or payer from the addon. The native handlers still resolve and charge afresh.
+void RpsProperty::Market::NativePrice(Player& player, Request const& request)
+{
+    auto reject = [&]() { Reply(player, request, {}, "Сумма недоступна. Откройте окно заново."); };
+    auto action = request.Args.find("action");
+    auto plot = request.Args.find("plot");
+    if (!Enabled() || request.Session || request.UnitId || request.Args.size() != 2
+        || action == request.Args.end() || plot == request.Args.end()
+        || player.GetActivePropertyId() || player.IsBeingTeleported() || RpsWorldDecor::Active(player))
+        return reject();
+
+    bool const move = action->second == "move";
+    if ((!move && action->second != "refund")
+        || !sWorld->getBoolConfig(move ? CONFIG_HOUSING_ENABLE_MOVE_HOUSE : CONFIG_HOUSING_ENABLE_DELETE_HOUSE))
+        return reject();
+
+    Housing* house = player.GetHousing();
+    if (!house || house->GetPropertyId() || house->NativeMutationBlocked() || player.IsPlotPaymentPending()
+        || Housing::PaymentPending(house->GetOwnerGuid()) || Housing::PaymentPending(player.GetGUID()))
+        return reject();
+    Neighborhood* district = sNeighborhoodMgr.GetNeighborhood(house->GetNeighborhoodGuid());
+    Neighborhood::PlotInfo const* claim = district ? district->GetPlotInfo(house->GetPlotIndex()) : nullptr;
+    if (!claim || claim->OwnerGuid != house->GetOwnerGuid()
+        || (!claim->HouseGuid.IsEmpty() && claim->HouseGuid != house->GetHouseGuid()))
+        return reject();
+
+    if (move)
+    {
+        HousingMap* map = dynamic_cast<HousingMap*>(player.GetMap());
+        Neighborhood::Member const* member = district->GetMember(player.GetGUID());
+        if (!map || map->GetNeighborhood() != district || house->GetOwnerGuid() != player.GetGUID()
+            || !member || member->PlotIndex != house->GetPlotIndex()
+            || player.IsPropertyProfileReserved(district->GetNeighborhoodMapID()))
+            return reject();
     }
+
+    for (NeighborhoodPlotData const* row : sHousingMgr.GetPlotsForMap(district->GetNeighborhoodMapID()))
+    {
+        if (uint32(row->PlotIndex) >= MAX_NEIGHBORHOOD_PLOTS || std::to_string(row->PlotIndex) != plot->second)
+            continue;
+        if (move ? (row->PlotIndex == house->GetPlotIndex() || district->GetPlotInfo(uint8(row->PlotIndex)))
+                 : row->PlotIndex != house->GetPlotIndex())
+            return reject();
+
+        Response result;
+        result.Data = {
+            { "action", action->second }, { "plot", plot->second },
+            { "houseGuid", house->GetHouseGuid().ToString() }, { "neighborhoodGuid", district->GetGuid().ToString() },
+            { "amount", std::to_string(move ? HOUSE_MOVE_COST_COPPER : row->Cost) },
+            { "limit", std::to_string(MAX_MONEY_AMOUNT) }, { "expires", std::to_string(GameTime::GetGameTime() + 30) }
+        };
+        return Reply(player, request, std::move(result));
+    }
+    return reject();
 }
 
 void WorldSession::HandleNeighborhoodMoveHouse(WorldPackets::Neighborhood::NeighborhoodMoveHouse const& neighborhoodMoveHouse)
@@ -1348,10 +1465,10 @@ void WorldSession::HandleNeighborhoodMoveHouse(WorldPackets::Neighborhood::Neigh
     if (!player)
         return;
 
-    if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_MOVE_HOUSE))
+    if (player->GetActivePropertyId() || !sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_MOVE_HOUSE))
     {
         WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
         SendPacket(response.Write());
         return;
     }
@@ -1361,116 +1478,127 @@ void WorldSession::HandleNeighborhoodMoveHouse(WorldPackets::Neighborhood::Neigh
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
+        return;
+    }
+
+    if (player->IsPropertyProfileReserved(neighborhood->GetNeighborhoodMapID()))
+    {
+        WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_INVALID_HOUSE);
+        SendPacket(response.Write());
         return;
     }
 
     // Anti-spoof: reject relocating a house the player doesn't own.
     Housing* housing = player->GetHousing();
-    if (!housing || housing->GetHouseGuid() != neighborhoodMoveHouse.HouseGuid)
+    if (!housing || housing->GetHouseGuid() != neighborhoodMoveHouse.HouseGuid
+        || housing->GetNeighborhoodGuid() != neighborhood->GetGuid()
+        || housing->NativeMutationBlocked() || player->IsPlotPaymentPending() || Housing::PaymentPending(housing->GetOwnerGuid()))
     {
         WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
     }
 
-    // Fall back to the cached OpenCornerstoneUI index when the destination GO no longer exists.
-    int32 resolvedTarget = sHousingMgr.ResolvePlotIndex(player, neighborhoodMoveHouse.CornerstoneGuid, neighborhood);
-    uint8 targetPlotIndex = (resolvedTarget >= 0)
-        ? static_cast<uint8>(resolvedTarget)
-        : static_cast<uint8>(_lastClientPlotIndex);
-
-    if (targetPlotIndex == INVALID_PLOT_INDEX)
+    auto reject = [this, houseGuid = housing->GetHouseGuid()](HousingResult result)
     {
         WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PLOT_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(result);
+        response.MoveTransactionGuid = houseGuid;
         SendPacket(response.Write());
+    };
 
-        return;
-    }
+    ObjectGuid const owner = player->GetGUID();
+    ObjectGuid const neighborhoodGuid = neighborhood->GetGuid();
+    Neighborhood::Member const* member = neighborhood->GetMember(owner);
+    if (!member || housing->GetOwnerGuid() != owner || member->PlotIndex != housing->GetPlotIndex())
+        return reject(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
 
-    // Reject moving to the same plot the player already occupies (no-op).
-    Neighborhood::Member const* memberInfo = neighborhood->GetMember(player->GetGUID());
-    uint8 oldPlotIndex = memberInfo ? memberInfo->PlotIndex : INVALID_PLOT_INDEX;
+    int32 const resolved = sHousingMgr.ResolvePlotIndex(player, neighborhoodMoveHouse.CornerstoneGuid, neighborhood);
+    uint32 const target = resolved >= 0 ? static_cast<uint32>(resolved) : _lastClientPlotIndex;
+    if (target >= MAX_NEIGHBORHOOD_PLOTS)
+        return reject(HOUSING_RESULT_PLOT_NOT_FOUND);
+
+    uint8 const oldPlotIndex = member->PlotIndex;
+    uint8 const targetPlotIndex = static_cast<uint8>(target);
     if (oldPlotIndex == targetPlotIndex)
-    {
-        WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PLOT_NOT_VACANT);
-        SendPacket(response.Write());
-
-        return;
-    }
-
-    // Deduct gold cost for house move
+        return reject(HOUSING_RESULT_PLOT_NOT_VACANT);
     if (!player->HasEnoughMoney(HOUSE_MOVE_COST_COPPER))
-    {
-        WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_CANNOT_AFFORD);
-        SendPacket(response.Write());
+        return reject(HOUSING_RESULT_CANNOT_AFFORD);
 
-        return;
+    HousingMap* moveMap = dynamic_cast<HousingMap*>(player->GetMap());
+    Housing::PlotMove move;
+    move.Target = targetPlotIndex;
+    if (!moveMap || moveMap->GetNeighborhood() != neighborhood || !moveMap->GetPlotRoomFrame(oldPlotIndex, move.FromFrame)
+        || !moveMap->GetPlotRoomFrame(targetPlotIndex, move.ToFrame))
+        return reject(HOUSING_RESULT_PLOT_NOT_FOUND);
+
+    Position const& fromFrame = move.FromFrame;
+    Position const& toFrame = move.ToFrame;
+    HousingRoomEntity const* oldRoot = moveMap->GetHouseRootEntity(oldPlotIndex);
+    if (oldRoot || housing->HasCustomPosition())
+    {
+        Position const original = oldRoot ? oldRoot->GetPosition() : housing->GetHousePosition();
+        Position const local = HousingWorldToRoomLocal(fromFrame, original);
+        float const cosTo = std::cos(toFrame.GetOrientation());
+        float const sinTo = std::sin(toFrame.GetOrientation());
+        move.HousePosition.emplace(
+            toFrame.GetPositionX() + local.GetPositionX() * cosTo - local.GetPositionY() * sinTo,
+            toFrame.GetPositionY() + local.GetPositionX() * sinTo + local.GetPositionY() * cosTo,
+            toFrame.GetPositionZ() + local.GetPositionZ(),
+            Position::NormalizeOrientation(toFrame.GetOrientation() + original.GetOrientation() - fromFrame.GetOrientation()));
     }
 
-    HousingResult result = neighborhood->MoveHouse(player->GetGUID(), targetPlotIndex);
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    HousingResult result = neighborhood->MoveHouse(owner, oldPlotIndex, targetPlotIndex, trans);
+    if (result != HOUSING_RESULT_SUCCESS)
+        return reject(result);
 
-    WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
-    response.Result = static_cast<uint8>(result);
-    if (result == HOUSING_RESULT_SUCCESS)
+    if (!player->BeginPlotPayment(owner, HOUSE_MOVE_COST_COPPER, false, targetPlotIndex))
     {
-        // Consume the House Finder reservation hold early.
-        neighborhood->ClearReservation(player->GetGUID());
+        neighborhood->FinishHouseMove(owner, oldPlotIndex, targetPlotIndex, false);
+        return reject(HOUSING_RESULT_TRANSACTION_FAILURE);
+    }
 
-        // Carry the house over keeping its plot-relative spot (taken from the old plot's root entity).
-        HousingMap* moveMap = dynamic_cast<HousingMap*>(player->GetMap());
-        Position fromFrame, toFrame;
-        bool const haveFrames = moveMap && oldPlotIndex != INVALID_PLOT_INDEX
-            && moveMap->GetPlotRoomFrame(oldPlotIndex, fromFrame) && moveMap->GetPlotRoomFrame(targetPlotIndex, toFrame);
-        Optional<Position> movedHousePos;
-        if (haveFrames)
+    player->AppendPlotPayment(trans);
+    housing->RelocateToPlot(move, trans);
+    Housing::CommitPayment(trans, owner, owner, neighborhoodGuid, oldPlotIndex, targetPlotIndex,
+        [owner, neighborhoodGuid, oldPlotIndex, targetPlotIndex, move, houseGuid = housing->GetHouseGuid()](Player* player, bool committed)
+    {
+        Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(neighborhoodGuid);
+        if (!neighborhood)
+            return;
+        neighborhood->FinishHouseMove(owner, oldPlotIndex, targetPlotIndex, committed);
+        if (!player)
         {
-            if (HousingRoomEntity const* oldRoot = moveMap->GetHouseRootEntity(oldPlotIndex))
-            {
-                Position const local = HousingWorldToRoomLocal(fromFrame, oldRoot->GetPosition());
-                float const cosTo = std::cos(toFrame.GetOrientation());
-                float const sinTo = std::sin(toFrame.GetOrientation());
-                movedHousePos.emplace(
-                    toFrame.GetPositionX() + local.GetPositionX() * cosTo - local.GetPositionY() * sinTo,
-                    toFrame.GetPositionY() + local.GetPositionX() * sinTo + local.GetPositionY() * cosTo,
-                    toFrame.GetPositionZ() + local.GetPositionZ(),
-                    Position::NormalizeOrientation(toFrame.GetOrientation() + oldRoot->GetOrientation() - fromFrame.GetOrientation()));
-            }
+            if (committed)
+                neighborhood->UpdatePlotHousePosition(owner, move.HousePosition);
+            return;
         }
 
-        // Update Housing::_plotIndex so subsequent responses use the correct DB2 PlotIndex.
-        if (Housing* housing = player->GetHousing())
+        WorldSession* session = player->GetSession();
+        Housing* housing = player->GetHousingByHouseGuid(houseGuid);
+        WorldPackets::Neighborhood::NeighborhoodMoveHouseResponse response;
+        response.MoveTransactionGuid = houseGuid;
+        if (!committed || !housing)
         {
-            housing->SetPlotIndex(targetPlotIndex);
-            // The old plot's world coordinates mean nothing on the new one: keep the plot-relative spot instead.
-            if (movedHousePos)
-                housing->SetHousePosition(movedHousePos->GetPositionX(), movedHousePos->GetPositionY(),
-                    movedHousePos->GetPositionZ(), movedHousePos->GetOrientation());
-            else
-                housing->ResetHousePosition();
-            housing->SyncUpdateFields();
-            // Re-push the Housing/3 entity as CREATE: its plot-icon chooser only re-evaluates on CREATE_OBJECT.
-            if (CanSeeHousingPlayerHouseEntity())
-                GetHousingPlayerHouseEntity().SendCreateToPlayer(player);
+            response.Result = RpsHousing::WireResult(committed ? HOUSING_RESULT_HOUSE_NOT_FOUND : HOUSING_RESULT_DB_ERROR);
+            session->SendPacket(response.Write());
+            return;
         }
 
-        player->ModifyMoney(-static_cast<int64>(HOUSE_MOVE_COST_COPPER));
+        housing->RelocateToPlot(move);
+        housing->SyncUpdateFields();
+        if (session->CanSeeHousingPlayerHouseEntity())
+            session->GetHousingPlayerHouseEntity().SendCreateToPlayer(player);
 
-        // Despawn entities at old plot, respawn at new plot
-        if (HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap()))
+        if (HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap()); housingMap && housingMap->GetNeighborhood() == neighborhood)
         {
-            // The yard decor moves with the house, keeping its place on the plot.
-            if (Housing* movedHousing = player->GetHousing())
-                if (haveFrames)
-                    movedHousing->RelocateExteriorDecor(fromFrame, toFrame);
-
             if (oldPlotIndex != INVALID_PLOT_INDEX)
             {
                 housingMap->DespawnAllDecorForPlot(oldPlotIndex);
@@ -1481,7 +1609,7 @@ void WorldSession::HandleNeighborhoodMoveHouse(WorldPackets::Neighborhood::Neigh
             }
 
             housingMap->SetPlotOwnershipState(targetPlotIndex, true);
-            if (Housing const* h = player->GetHousing())
+            if (Housing const* h = housing)
             {
                 auto fixtureOverrides = h->GetFixtureOverrideMap();
                 auto rootOverrides = h->GetRootComponentOverrides();
@@ -1526,7 +1654,7 @@ void WorldSession::HandleNeighborhoodMoveHouse(WorldPackets::Neighborhood::Neigh
             }
         }
 
-        if (Housing const* housing = player->GetHousing())
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_SUCCESS);
         {
             response.House.HouseGUID = housing->GetHouseGuid();
             response.House.OwnerGUID = player->GetGUID();
@@ -1540,15 +1668,9 @@ void WorldSession::HandleNeighborhoodMoveHouse(WorldPackets::Neighborhood::Neigh
 
         // Refresh NeighborhoodMirrorData (Houses[] changed - plot moved)
         neighborhood->RefreshMirrorDataForOnlineMembers();
-    }
-    // MoveTransactionGuid echoes the moved HouseGuid so the client correlates the response.
-    response.MoveTransactionGuid = housing->GetHouseGuid();
-    SendPacket(response.Write());
-
-    // Move-in cutscene and tutorial credit.
-    if (result == HOUSING_RESULT_SUCCESS)
+        session->SendPacket(response.Write());
         player->CastSpell(player, SPELL_HOUSING_HOUSE_ACQUIRED, true);
-
+    });
 }
 
 void WorldSession::HandleNeighborhoodOpenCornerstoneUI(WorldPackets::Neighborhood::NeighborhoodOpenCornerstoneUI const& neighborhoodOpenCornerstoneUI)
@@ -1557,7 +1679,8 @@ void WorldSession::HandleNeighborhoodOpenCornerstoneUI(WorldPackets::Neighborhoo
     if (!player)
         return;
 
-    Neighborhood* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(neighborhoodOpenCornerstoneUI.NeighborhoodGuid, player);
+    Neighborhood* neighborhood = player->GetActivePropertyId() ? nullptr
+        : sNeighborhoodMgr.ResolveNeighborhood(neighborhoodOpenCornerstoneUI.NeighborhoodGuid, player);
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodOpenCornerstoneUIResponse response;
@@ -1645,12 +1768,12 @@ void WorldSession::HandleNeighborhoodOpenCornerstoneUI(WorldPackets::Neighborhoo
     Neighborhood::PlotInfo const* plotInfo = neighborhood->GetPlotInfo(plotIdx);
     bool isOwned = plotInfo && !plotInfo->OwnerGuid.IsEmpty();
 
-    // Reserved plot: PurchaseStatus=HOUSING_RESULT_PLOT_RESERVED(73); available: 0 with the plot cost.
+    // Reserved plot: PurchaseStatus=HOUSING_RESULT_PLOT_RESERVED; available: 0 with the plot cost.
     WorldPackets::Neighborhood::NeighborhoodOpenCornerstoneUIResponse response;
     response.PlotIndex = plotIndex;
     response.PurchaseStatus = 0;
     response.NeighborhoodGuid = neighborhood->GetGuid();
-    response.CornerstoneGuid = neighborhoodOpenCornerstoneUI.NeighborhoodGuid; // GO GUID from CMSG
+    response.NeighborhoodOwnerGuid = neighborhood->GetClientOwnerGuid();
     response.IsPlotOwned = isOwned;
     response.CanPurchase = !isOwned;
     response.NeighborhoodName = neighborhood->GetName();
@@ -1676,7 +1799,7 @@ void WorldSession::HandleNeighborhoodOpenCornerstoneUI(WorldPackets::Neighborhoo
         ObjectGuid otherReserver = neighborhood->GetPlotReserverOther(plotIdx, player->GetGUID());
         if (!otherReserver.IsEmpty())
         {
-            response.PurchaseStatus = static_cast<uint8>(HOUSING_RESULT_PLOT_RESERVED);
+            response.PurchaseStatus = RpsHousing::WireResult(HOUSING_RESULT_PLOT_RESERVED);
         }
     }
 
@@ -1706,11 +1829,11 @@ void WorldSession::HandleNeighborhoodOfferOwnership(WorldPackets::Neighborhood::
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = player->GetActivePropertyId() ? nullptr : player->GetHousing();
     if (!housing)
     {
         WorldPackets::Neighborhood::NeighborhoodOfferOwnershipResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -1721,7 +1844,7 @@ void WorldSession::HandleNeighborhoodOfferOwnership(WorldPackets::Neighborhood::
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodOfferOwnershipResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -1731,7 +1854,7 @@ void WorldSession::HandleNeighborhoodOfferOwnership(WorldPackets::Neighborhood::
     if (!neighborhood->IsOwner(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodOfferOwnershipResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -1741,7 +1864,7 @@ void WorldSession::HandleNeighborhoodOfferOwnership(WorldPackets::Neighborhood::
     HousingResult result = neighborhood->OfferOwnership(neighborhoodOfferOwnership.NewOwnerGuid);
 
     WorldPackets::Neighborhood::NeighborhoodOfferOwnershipResponse response;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 
     // Notify the target player about the offer
@@ -1750,7 +1873,7 @@ void WorldSession::HandleNeighborhoodOfferOwnership(WorldPackets::Neighborhood::
         if (Player* newOwner = ObjectAccessor::FindPlayer(neighborhoodOfferOwnership.NewOwnerGuid))
         {
             WorldPackets::Housing::HousingSvcsNeighborhoodOwnershipTransferredResponse transferNotification;
-            transferNotification.Result = static_cast<uint8>(result);
+            transferNotification.Result = RpsHousing::WireResult(result);
             transferNotification.OwnerGUID = neighborhoodOfferOwnership.NewOwnerGuid;
             newOwner->SendDirectMessage(transferNotification.Write());
         }
@@ -1764,12 +1887,14 @@ void WorldSession::HandleNeighborhoodGetRoster(WorldPackets::Neighborhood::Neigh
     if (!player)
         return;
 
+    if (RpsWorldDecor::Plot::SendRoster(*player, neighborhoodGetRoster.NeighborhoodGuid))
+        return;
     // ResolveNeighborhood handles both Housing GUIDs and bulletin board GO GUIDs
     Neighborhood* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(neighborhoodGetRoster.NeighborhoodGuid, player);
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodGetRosterResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -1779,7 +1904,7 @@ void WorldSession::HandleNeighborhoodGetRoster(WorldPackets::Neighborhood::Neigh
     if (!neighborhood->IsMember(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodGetRosterResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -1911,11 +2036,12 @@ void WorldSession::HandleNeighborhoodEvictPlot(WorldPackets::Neighborhood::Neigh
     if (!player)
         return;
 
-    Neighborhood* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(neighborhoodEvictPlot.NeighborhoodGuid, player);
+    Neighborhood* neighborhood = player->GetActivePropertyId() ? nullptr
+        : sNeighborhoodMgr.ResolveNeighborhood(neighborhoodEvictPlot.NeighborhoodGuid, player);
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodEvictPlotResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
         SendPacket(response.Write());
 
         return;
@@ -1928,7 +2054,7 @@ void WorldSession::HandleNeighborhoodEvictPlot(WorldPackets::Neighborhood::Neigh
     if (!neighborhood->IsOwner(player->GetGUID()) && !neighborhood->IsManager(player->GetGUID()))
     {
         WorldPackets::Neighborhood::NeighborhoodEvictPlotResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_PERMISSION_DENIED);
         SendPacket(response.Write());
 
         return;
@@ -1946,7 +2072,7 @@ void WorldSession::HandleNeighborhoodEvictPlot(WorldPackets::Neighborhood::Neigh
     HousingResult result = neighborhood->EvictPlayer(evictedPlayerGuid);
 
     WorldPackets::Neighborhood::NeighborhoodEvictPlotResponse response;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     response.NeighborhoodGuid = neighborhoodEvictPlot.NeighborhoodGuid;
     SendPacket(response.Write());
 

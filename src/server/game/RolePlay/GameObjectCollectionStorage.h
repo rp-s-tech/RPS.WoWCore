@@ -7,6 +7,7 @@
 
 #include "Define.h"
 #include "ObjectGuid.h"
+#include "Optional.h"
 
 #include <vector>
 
@@ -43,6 +44,8 @@ public:
 
     virtual std::vector<StockRow> LoadStocks() = 0;
     virtual std::vector<SpawnRow> LoadSpawns() = 0;
+    // At startup a failed SELECT and a genuinely empty result can look the same.
+    virtual bool VerifySpawnCount(std::size_t loaded) = 0;
 
     // Every write waits for the database and is all or nothing. True only when the database is known
     // to hold the requested state.
@@ -65,8 +68,12 @@ public:
 class TC_GAME_API GameObjectCollectionDatabaseStorage final : public IGameObjectCollectionStorage
 {
 public:
+    // Startup precedes the collection cache. Zero means no marks, an absent result means read failure.
+    static Optional<ObjectGuid::LowType> HighestMarkedSpawnId();
+
     std::vector<StockRow> LoadStocks() override;
     std::vector<SpawnRow> LoadSpawns() override;
+    bool VerifySpawnCount(std::size_t loaded) override;
     bool SaveStocks(uint32 bnetAccountId, std::vector<Stock> const& stocks) override;
     bool SavePlacement(ObjectGuid::LowType spawnId, uint32 bnetAccountId, Stock const& stock) override;
     bool SaveReturn(ObjectGuid::LowType spawnId, uint32 bnetAccountId, Stock const& stock) override;

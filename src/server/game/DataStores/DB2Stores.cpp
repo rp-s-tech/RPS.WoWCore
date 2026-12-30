@@ -26,6 +26,7 @@
 #include "MapUtils.h"
 #include "Random.h"
 #include "Regex.h"
+#include "RoleplayWorldPlotMap.h"
 #include "RpsBarberShop.h"
 #include "Timer.h"
 #include "Util.h"
@@ -741,8 +742,16 @@ static void LoadDB2(std::bitset<TOTAL_LOCALES>& availableDb2Locales, std::vector
         return;
     }
 
+    // A DB override can replace an occupied secondary key. Keep both sets
+    // before LoadHotfixData erases any rows from the final server snapshot.
+    bool const decor = storage == &sHouseDecorStore || storage == &sDecorDyeSlotStore;
+    if (decor)
+        RpsWorldDecor::Plot::ReserveDecorKeys(*storage);
+
     // load additional data and enUS strings from db
     storage->LoadFromDB();
+    if (decor)
+        RpsWorldDecor::Plot::ReserveDecorKeys(*storage);
 
     for (LocaleConstant i = LOCALE_enUS; i < TOTAL_LOCALES; i = LocaleConstant(i + 1))
     {
@@ -2395,6 +2404,9 @@ void DB2Manager::InsertNewHotfix(uint32 tableHash, uint32 recordId)
     hotfixRecord.RecordID = recordId;
     hotfixRecord.ID.PushID = ++_maxHotfixId;
     hotfixRecord.ID.UniqueID = rand32();
+    // Generated records refer to existing storage rows. Invalid pushes are
+    // announced but HandleHotfixRequest skips their payload.
+    hotfixRecord.HotfixStatus = HotfixRecord::Status::Valid;
     hotfixRecord.AvailableLocalesMask = 0xDFF;
 
     HotfixPush& push = _hotfixData[hotfixRecord.ID.PushID];

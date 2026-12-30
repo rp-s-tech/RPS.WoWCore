@@ -16,6 +16,9 @@
  */
 
 #include "WorldSession.h"
+#include "RoleplayProperty.h"
+#include "RoleplayWorldPlotMap.h"
+#include "RoleplayWorldView.h"
 #include "AccountMgr.h"
 #include "ArenaTeam.h"
 #include "ArenaTeamMgr.h"
@@ -29,7 +32,6 @@
 #include "CharacterCache.h"
 #include "CharacterChange.h"
 #include "CharacterPackets.h"
-#include "HousingMgr.h"
 #include "Chat.h"
 #include "Common.h"
 #include "Config.h"
@@ -43,6 +45,7 @@
 #include "GroupMgr.h"
 #include "Guild.h"
 #include "GuildMgr.h"
+#include "HousingMgr.h"
 #include "Item.h"
 #include "Language.h"
 #include "Log.h"
@@ -1579,6 +1582,11 @@ void WorldSession::HandleCharCreateOpcode(WorldPackets::Character::CreateCharact
     }));
 }
 
+namespace
+{
+    bool HasPendingCharacterChange(uint32 account);
+}
+
 void WorldSession::HandleCharDeleteOpcode(WorldPackets::Character::CharDelete& charDelete)
 {
     // Initiating
@@ -1608,7 +1616,7 @@ void WorldSession::HandleCharDeleteOpcode(WorldPackets::Character::CharDelete& c
     }
 
     CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(charDelete.Guid);
-    if (!characterInfo)
+    if (!characterInfo || characterInfo->IsDeleted)
     {
         sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, initAccountId);
         return;
@@ -1625,11 +1633,12 @@ void WorldSession::HandleCharDeleteOpcode(WorldPackets::Character::CharDelete& c
         return;
     }
 
-    TC_LOG_INFO("entities.player.character", "Account: {}, IP: {} deleted character: {}, {}, Level: {}", accountId, GetRemoteAddress(), name, charDelete.Guid.ToString(), level);
-
-    // To prevent hook failure, place hook before removing reference from DB
-    sScriptMgr->OnPlayerDelete(charDelete.Guid, initAccountId); // To prevent race conditioning, but as it also makes sense, we hand the accountId over for successful delete.
-    // Shouldn't interfere with character deletion though
+    if (PlayerLoading() || GetPlayer() || HasPendingCharacterChange(accountId))
+    {
+        sScriptMgr->OnPlayerFailedDelete(charDelete.Guid, initAccountId);
+        SendCharDelete(CHAR_DELETE_FAILED);
+        return;
+    }
 
     if (sLog->ShouldLog("entities.player.dump", LOG_LEVEL_INFO)) // optimize GetPlayerDump call
     {
@@ -1638,19 +1647,30 @@ void WorldSession::HandleCharDeleteOpcode(WorldPackets::Character::CharDelete& c
             sLog->OutCharDump(dump, accountId, charDelete.Guid.GetCounter(), name);
     }
 
-    sCalendarMgr->RemoveAllPlayerEventsAndInvites(charDelete.Guid);
-    // The house goes with the character the moment deletion is requested - even when the
-    // character itself lingers in the undelete window.
-    sHousingMgr.DeleteHouseForOwner(charDelete.Guid);
-    Player::DeleteFromDB(charDelete.Guid, accountId);
-
-    _legitCharacters.erase(charDelete.Guid);
-
-    SendCharDelete(CHAR_DELETE_SUCCESS);
-
-    // refresh the client's regionwide character data now that the list changed
-    if (!_legitCharacters.empty())
-        SendRegionwideCharacterRestrictionsData(GuidVector(_legitCharacters.begin(), _legitCharacters.end()));
+    auto finish = [request = this, accountId, guid = charDelete.Guid, name, level](bool applied)
+    {
+        WorldSession* session = sWorld->FindSession(accountId);
+        if (!applied)
+        {
+            sScriptMgr->OnPlayerFailedDelete(guid, accountId);
+            if (session == request)
+                session->SendCharDelete(CHAR_DELETE_FAILED);
+            return;
+        }
+        TC_LOG_INFO("entities.player.character", "Account: {} character deletion: {}, {}, Level: {}", accountId, name, guid.ToString(), level);
+        sCalendarMgr->RemoveAllPlayerEventsAndInvites(guid);
+        if (!session)
+            return;
+        session->_legitCharacters.erase(guid);
+        if (session == request)
+        {
+            session->SendCharDelete(CHAR_DELETE_SUCCESS);
+            if (!session->_legitCharacters.empty())
+                session->SendRegionwideCharacterRestrictionsData(GuidVector(session->_legitCharacters.begin(), session->_legitCharacters.end()));
+        }
+    };
+    if (!Player::DeleteFromDB(charDelete.Guid, accountId, true, false, finish))
+        finish(false);
 }
 
 namespace
@@ -1662,7 +1682,7 @@ namespace
     bool HasPendingCharacterChange(uint32 account)
     {
         auto itr = PendingCharacterChanges.find(account);
-        return itr != PendingCharacterChanges.end() && !itr->second.expired();
+        return sHousingMgr.IsAccountChanging(account) || (itr != PendingCharacterChanges.end() && !itr->second.expired());
     }
 }
 
@@ -1764,11 +1784,20 @@ void WorldSession::AbortLogin(WorldPackets::Character::LoginFailureReason reason
 
 void WorldSession::HandleLoadScreenOpcode(WorldPackets::Character::LoadingScreenNotify& loadingScreenNotify)
 {
+    if (RpsWorldDecor::Plot::IsClientMap(loadingScreenNotify.MapID))
+        TC_LOG_INFO("housing", "RPS world view: client {} loading map {} showing={}", GetAccountId(),
+            loadingScreenNotify.MapID, loadingScreenNotify.Showing);
+    // STATUS_AUTHED also permits notifications before a player is attached.
+    Player* player = GetPlayer();
+    if (!player)
+        return;
+    if (RpsProperty::Enabled())
+        RpsProperty::OnLoginScreen(*player, loadingScreenNotify.MapID, loadingScreenNotify.Showing);
     if (loadingScreenNotify.Showing)
         return;
 
     m_playerLoading.Clear();
-    GetPlayer()->SendInitialPacketsAfterAddToMap();
+    player->SendInitialPacketsAfterAddToMap();
 }
 
 void WorldSession::HandlePlayerLogin(LoginQueryHolder const& holder)
@@ -1805,8 +1834,11 @@ void WorldSession::HandlePlayerLogin(LoginQueryHolder const& holder)
     pCurrChar->SendRaidDifficulty(false);
     pCurrChar->SendRaidDifficulty(true);
 
+    // Include logins inside an instance: the first open-world destination
+    // must use the same presentation as a direct login on that continent.
+    _rpsWorldDistricts.store(RpsWorldDecor::View::Eligible(*pCurrChar), std::memory_order_relaxed);
     WorldPackets::Character::LoginVerifyWorld loginVerifyWorld;
-    loginVerifyWorld.MapID = pCurrChar->GetMapId();
+    loginVerifyWorld.MapID = RpsWorldDecor::View::WireMap(*this, pCurrChar->GetMapId());
     loginVerifyWorld.Pos = pCurrChar->GetPosition();
     SendPacket(loginVerifyWorld.Write());
 

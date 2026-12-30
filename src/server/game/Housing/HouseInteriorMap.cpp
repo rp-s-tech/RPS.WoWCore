@@ -30,6 +30,7 @@
 #include "HousingPlayerHouseEntity.h"
 #include "HousingRoomEntity.h"
 #include "Log.h"
+#include "MapManager.h"
 #include "MeshObject.h"
 #include "Neighborhood.h"
 #include "NeighborhoodMgr.h"
@@ -37,7 +38,9 @@
 #include "ObjectMgr.h"
 #include "PhasingHandler.h"
 #include "Player.h"
+#include "RoleplayPropertyWmo.h"
 #include "TemporarySummon.h"
+#include "UpdateData.h"
 #include "World.h"
 #include "WorldSession.h"
 #include <algorithm>
@@ -48,9 +51,12 @@ namespace
     constexpr GameObjectFlags INTERIOR_DOOR_GO_FLAGS = GameObjectFlags(0x40000);
 }
 
-HouseInteriorMap::HouseInteriorMap(uint32 id, time_t expiry, uint32 instanceId, ObjectGuid const& owner)
-    : Map(id, expiry, instanceId, DIFFICULTY_NORMAL),
+HouseInteriorMap::HouseInteriorMap(uint32 id, time_t expiry, uint32 instanceId, ObjectGuid const& owner, uint64 propertyId,
+    PropertyKey key)
+    : Map(id, expiry, instanceId, propertyId && id == MapManager::PropertyWmoMapId ? DIFFICULTY_NONE : DIFFICULTY_NORMAL),
       _owner(owner),
+      _propertyId(propertyId),
+      _propertyKey(key),
       _loadingPlayer(nullptr),
       _sourceNeighborhoodMapId(0),
       _sourcePlotIndex(0),
@@ -76,54 +82,82 @@ void HouseInteriorMap::InitVisibilityDistance()
 
 void HouseInteriorMap::LoadGridObjects(NGridType* grid)
 {
-    Map::LoadGridObjects(grid);
-    // Room WMO geometry spawns when the owner enters; no static spawns on the interior map template.
+    // Shared world spawns on the template map must not be copied into private homes.
+    if (!_propertyId)
+        Map::LoadGridObjects(grid);
 }
 
 Housing* HouseInteriorMap::GetOwnerHousing()
 {
-    // Houses belong to the account: any character of the owner's account carries this house.
+    if (!_propertyKey.Previewer.IsEmpty())
+        return nullptr;
+
+    // Neighborhood houses may be carried by a sibling character. Additional
+    // properties must always resolve on their owning character.
     if (_loadingPlayer)
-        if (Housing* housing = _loadingPlayer->GetHousingByOwner(_owner))
+        if (Housing* housing = ResolveOwnerHousing(_loadingPlayer))
             return housing;
 
     for (MapReference const& ref : GetPlayers())
-        if (Housing* housing = ref.GetSource()->GetHousingByOwner(_owner))
+        if (Housing* housing = ResolveOwnerHousing(ref.GetSource()))
             return housing;
 
     if (Player* owner = ObjectAccessor::FindConnectedPlayer(_owner))
-        return owner->GetHousingByOwner(_owner);
+        return ResolveOwnerHousing(owner);
 
     return nullptr;
 }
 
 bool HouseInteriorMap::IsHouseOwnerAccount(Player const* player) const
 {
+    if (_propertyId)
+        return ResolveOwnerHousing(player) != nullptr;
+
     return player->GetGUID() == _owner || player->GetHousingByOwner(_owner) != nullptr;
 }
 
 Housing* HouseInteriorMap::FormOwnerLayout(Player* ownerPlayer)
 {
-    Housing* housing = ownerPlayer->GetHousingByOwner(_owner);
-    if (!housing && ownerPlayer->GetGUID() == _owner)
+    Housing* housing = ResolveOwnerHousing(ownerPlayer);
+    if (!_propertyId && !housing && ownerPlayer->GetGUID() == _owner)
         housing = ownerPlayer->GetHousing();
-    if (!housing)
+    if (!housing || housing->GetPropertyId() != _propertyId)
     {
         TC_LOG_ERROR("housing", "HouseInteriorMap::FormOwnerLayout: no housing of owner {} on session {} - layout not formed",
             _owner.ToString(), ownerPlayer->GetGUID().ToString());
         return nullptr;
     }
 
+    return FormLayout(housing, housing->GetNeighborhoodFaction()) ? housing : nullptr;
+}
+
+bool HouseInteriorMap::FormLayout(Housing const* housing, int32 faction)
+{
     // Rebuild stale rooms from an earlier visit, but only while nobody is standing in them
     // (a later rebuild would destroy entities the initial UPDATE_OBJECT just delivered).
-    if (_roomsSpawned && !HavePlayers())
+    if (_roomsSpawned && !HasInteriorOccupants())
         DespawnAllRoomMeshObjects();
 
     if (_roomsSpawned)
-        return housing; // already formed (e.g. formed at purchase, or someone is inside)
+        return true; // already formed (e.g. formed at purchase, or someone is inside)
 
-    int32 faction = housing->GetNeighborhoodFaction();
+    if (IsCustomPropertyInterior())
+    {
+        Position const origin = housing->GetInteriorEntryPosition();
+        _originX = origin.GetPositionX();
+        _originY = origin.GetPositionY();
+        _originZ = origin.GetPositionZ();
+        if (!RpsProperty::Wmo::Spawn(*this))
+            return false;
+    }
+
     SpawnRoomMeshObjects(housing, faction);
+    if (_propertyId && _roomEntities.empty())
+    {
+        TC_LOG_ERROR("housing", "HouseInteriorMap: no room entity for property {} on map {}", _propertyId, GetId());
+        DespawnAllRoomMeshObjects();
+        return false;
+    }
     SpawnInteriorDecor(housing);
     _roomsSpawned = true;
 
@@ -131,21 +165,21 @@ Housing* HouseInteriorMap::FormOwnerLayout(Player* ownerPlayer)
         "({} rooms, {} decor) on map {} instance {}",
         _owner.ToString(), uint32(_roomMeshObjects.size()), uint32(_decorGuidToObjGuid.size()),
         GetId(), GetInstanceId());
-    return housing;
+    return true;
 }
 
 void HouseInteriorMap::ScheduleUnloadWhenEmpty()
 {
-    if (HavePlayers())
+    if (HasInteriorOccupants())
         return;
 
     // Same delay the normal leave path uses; entering disarms the timer, leaving re-arms it.
     m_unloadTimer = std::max(sWorld->getIntConfig(CONFIG_INSTANCE_UNLOAD_DELAY), (uint32)MIN_UNLOAD_DELAY);
 }
 
-void HouseInteriorMap::SpawnRoomMeshObjects(Housing* housing, int32 factionRestriction)
+void HouseInteriorMap::SpawnRoomMeshObjects(Housing const* housing, int32 factionRestriction)
 {
-    if (!housing)
+    if (!housing || housing->GetPropertyId() != _propertyId)
         return;
     SpawnRoomMeshObjectsFromList(housing->GetRooms(), factionRestriction, housing->GetHouseGuid());
 }
@@ -431,9 +465,10 @@ void HouseInteriorMap::SpawnRoomMeshObjectsFromList(std::vector<Housing::Room co
             continue;
         }
 
+        bool const customWmo = IsCustomPropertyInterior();
         int32 roomWmoDataID = roomData->RoomWmoDataID;
-        std::vector<RoomComponentData> const* components = sHousingMgr.GetRoomComponents(roomWmoDataID);
-        if (!components || components->empty())
+        std::vector<RoomComponentData> const* components = customWmo ? nullptr : sHousingMgr.GetRoomComponents(roomWmoDataID);
+        if (!customWmo && (!components || components->empty()))
         {
             TC_LOG_ERROR("housing", "HouseInteriorMap::SpawnRoomMeshObjects: No components for "
                 "room '{}' (entry={}, roomWmoDataID={})",
@@ -455,36 +490,57 @@ void HouseInteriorMap::SpawnRoomMeshObjectsFromList(std::vector<Housing::Room co
         HousingRoomEntity* housingRoom = new HousingRoomEntity();
         PhasingHandler::InitDbPhaseShift(housingRoom->GetPhaseShift(), PHASE_USE_FLAGS_ALWAYS_VISIBLE, 0, 0);
         housingRoom->SetHouseGUID(houseGuid);
-        housingRoom->SetHouseRoomID(room->RoomEntryId);
+        housingRoom->SetHouseRoomID(customWmo ? RpsProperty::Wmo::RoomId : room->RoomEntryId);
+        if (customWmo)
+        {
+            Position lower, upper;
+            if (RpsProperty::Wmo::GetBounds(lower, upper))
+                housingRoom->SetVisibilityDistanceOverride(lower.GetExactDist(upper) + 1.0f);
+        }
         // HouseRoom flags minus UNLOCKED_BY_DEFAULT
         housingRoom->SetFlags(roomData->Flags & ~HOUSING_ROOM_FLAG_UNLOCKED_BY_DEFAULT);
         housingRoom->SetFloorIndex(room->FloorIndex);
         housingRoom->SetMirroredPosition(roomPos, roomRot, 1.0f);
 
-        // --- Phase 2: component MeshObjects (not on the map yet) ---
-        std::unordered_map<uint32, DoorwayState> doorways = GetDoorwayStates(rooms, *room);
+        // A custom shell occupies one component slot. Only an unbuilt room is empty.
+        std::unordered_map<uint32, DoorwayState> doorways;
         std::vector<MeshObject*> componentMeshes;
-
-        for (RoomComponentData const& comp : *components)
+        std::vector<Housing::RoomDoor> doors;
+        if (customWmo && !GetPropertyWmoGuid().IsEmpty())
         {
-            if (IsComponentHidden(rooms, *room, comp))
+            MeshObject* shell = CreatePropertyRoomMesh(*room, factionThemeID);
+            if (!shell)
+            {
+                TC_LOG_ERROR("housing", "RPS WMO: cannot create room mesh for property {}", _propertyId);
+                delete housingRoom;
                 continue;
-
-            auto doorway = doorways.find(comp.ID);
-            for (RoomComponentOptionEntry const* option : SelectComponentOptions(*room, comp, factionThemeID,
-                doorway != doorways.end() ? &doorway->second : nullptr))
-                if (MeshObject* componentMesh = CreateRoomComponentMesh(*room, comp, option, roomPos))
-                    componentMeshes.push_back(componentMesh);
+            }
+            componentMeshes.push_back(shell);
         }
-
-        // --- Phase 3: door list ---
-        // One entry per horizontal connectable wall, connected or not.
-        std::vector<Housing::RoomDoor> doors = Housing::GetRoomDoors(*room);
-        for (Housing::RoomDoor const& door : doors)
+        if (components)
         {
-            Housing::Room const* attached = Housing::FindRoomAtDoor(rooms, *room, door);
-            housingRoom->AddDoor(static_cast<int32>(door.ComponentId), door.Local, door.ComponentType,
-                attached ? attached->Guid : ObjectGuid::Empty);
+            // --- Phase 2: component MeshObjects (not on the map yet) ---
+            doorways = GetDoorwayStates(rooms, *room);
+            for (RoomComponentData const& comp : *components)
+            {
+                if (IsComponentHidden(rooms, *room, comp))
+                    continue;
+
+                auto doorway = doorways.find(comp.ID);
+                for (RoomComponentOptionEntry const* option : SelectComponentOptions(*room, comp, factionThemeID,
+                    doorway != doorways.end() ? &doorway->second : nullptr))
+                    if (MeshObject* componentMesh = CreateRoomComponentMesh(*room, comp, option, roomPos))
+                        componentMeshes.push_back(componentMesh);
+            }
+
+            // --- Phase 3: door list ---
+            doors = Housing::GetRoomDoors(*room);
+            for (Housing::RoomDoor const& door : doors)
+            {
+                Housing::Room const* attached = Housing::FindRoomAtDoor(rooms, *room, door);
+                housingRoom->AddDoor(static_cast<int32>(door.ComponentId), door.Local, door.ComponentType,
+                    attached ? attached->Guid : ObjectGuid::Empty);
+            }
         }
 
         for (MeshObject* componentMesh : componentMeshes)
@@ -603,6 +659,9 @@ void HouseInteriorMap::ReplaceSlotMeshes(Housing::Room const& room, RoomComponen
 void HouseInteriorMap::RebuildRoomComponents(std::vector<Housing::Room const*> const& rooms, Housing::Room const& room,
     int32 factionRestriction, std::vector<uint32> const& componentIds)
 {
+    if (IsCustomPropertyInterior())
+        return;
+
     auto meshItr = _roomMeshObjects.find(room.Guid);
     HousingRoomEntity* roomEntity = FindRoomEntity(room.Guid);
     HouseRoomData const* roomData = sHousingMgr.GetHouseRoomData(room.RoomEntryId);
@@ -650,6 +709,9 @@ void HouseInteriorMap::RebuildRoomComponents(std::vector<Housing::Room const*> c
 
 void HouseInteriorMap::RefreshRoomDoors(std::vector<Housing::Room const*> const& rooms, int32 factionRestriction)
 {
+    if (IsCustomPropertyInterior())
+        return;
+
     // Rebuild only the door slots whose look changed, the way retail answers layout edits.
     int32 factionThemeID = sHousingMgr.GetFactionDefaultThemeID(factionRestriction);
 
@@ -711,6 +773,9 @@ void HouseInteriorMap::RefreshRoomDoors(std::vector<Housing::Room const*> const&
 
 void HouseInteriorMap::UpdateRoomPlacement(Housing::Room const& room)
 {
+    if (IsCustomPropertyInterior())
+        return;
+
     for (HousingRoomEntity* re : _roomEntities)
     {
         if (!re || !re->IsInWorld() || re->GetGUID() != room.Guid)
@@ -727,6 +792,9 @@ void HouseInteriorMap::UpdateRoomPlacement(Housing::Room const& room)
 void HouseInteriorMap::RespawnRoomVisuals(Housing::Room const& room, int32 factionRestriction, ObjectGuid houseGuid,
     Housing* housing)
 {
+    if (IsCustomPropertyInterior() || (housing && housing->GetPropertyId() != _propertyId))
+        return;
+
     if (auto meshItr = _roomMeshObjects.find(room.Guid); meshItr != _roomMeshObjects.end())
     {
         for (ObjectGuid const& meshGuid : meshItr->second)
@@ -774,6 +842,12 @@ void HouseInteriorMap::RespawnRoomVisuals(Housing::Room const& room, int32 facti
 
 bool HouseInteriorMap::IsInsideAnyRoom(Position const& pos, std::vector<Housing::Room const*> const& rooms) const
 {
+    if (IsCustomPropertyInterior())
+    {
+        Housing const* housing = GetOwnerHousing();
+        return housing && housing->IsInsidePropertyInterior(pos);
+    }
+
     constexpr float TOLERANCE = 0.5f;
     for (Housing::Room const* room : rooms)
     {
@@ -832,6 +906,8 @@ void HouseInteriorMap::DespawnAllRoomMeshObjects()
     _decorGuidToPetSummon.clear();
 
     _roomMeshObjects.clear();
+    if (IsCustomPropertyInterior())
+        RpsProperty::Wmo::Despawn(*this);
     _roomsSpawned = false;
 }
 
@@ -893,15 +969,31 @@ void HouseInteriorMap::UpdateRoomComponentTextures(ObjectGuid roomGuid, Housing:
     }
 }
 
-void HouseInteriorMap::SpawnInteriorDecor(Housing* housing)
+void HouseInteriorMap::SpawnInteriorDecor(Housing const* housing)
 {
-    if (!housing)
+    if (!housing || housing->GetPropertyId() != _propertyId)
         return;
     std::vector<Housing::PlacedDecor> tmp;
     tmp.reserve(housing->GetPlacedDecorMap().size());
     for (auto const& [_, decor] : housing->GetPlacedDecorMap())
         tmp.push_back(decor);
     SpawnInteriorDecorFromList(tmp, housing->GetHouseGuid());
+}
+
+namespace
+{
+    void LoadInteriorDecorGrid(HouseInteriorMap& map, float x, float y)
+    {
+        if (map.GetPropertyId() && map.GetId() == MapManager::PropertyWmoMapId)
+        {
+            // A custom room spans several grids. Furniture is instantiated
+            // once per scene, so it cannot be reloaded by normal grid spawns.
+            GridCoord grid = Trinity::ComputeGridCoord(x, y);
+            map.GridMarkNoUnload(grid.x_coord, grid.y_coord);
+        }
+        else
+            map.LoadGrid(x, y);
+    }
 }
 
 void HouseInteriorMap::SpawnInteriorDecorFromList(std::vector<Housing::PlacedDecor> const& placedDecor, ObjectGuid houseGuid)
@@ -1018,7 +1110,7 @@ void HouseInteriorMap::SpawnInteriorDecorFromList(std::vector<Housing::PlacedDec
         float worldX = decor.PosX;
         float worldY = decor.PosY;
         float worldZ = decor.PosZ;
-        LoadGrid(worldX, worldY);
+        LoadInteriorDecorGrid(*this, worldX, worldY);
 
         QuaternionData rot(decor.RotationX, decor.RotationY, decor.RotationZ, decor.RotationW);
 
@@ -1085,7 +1177,9 @@ void HouseInteriorMap::SpawnInteriorDecorFromList(std::vector<Housing::PlacedDec
                 {
                     PhasingHandler::InitDbPhaseShift(go->GetPhaseShift(), PHASE_USE_FLAGS_ALWAYS_VISIBLE, 0, 0);
                     go->SetObjectScale(decorScale);
-                    // Template default flags - keep CHAIR/CHEST/MAILBOX interactive behavior.
+                    // A preview must not provide a usable chest, mailbox or other service.
+                    if (!_propertyKey.Previewer.IsEmpty())
+                        go->SetFlag(GO_FLAG_NOT_SELECTABLE);
                     go->InitHousingDecorData(decor.Guid, houseGuid, decor.Locked ? 1 : 0,
                         roomEntityGuid, decor.SourceType, decor.SourceValue);
                     go->SetHousingDecorDyeSlots(decor.DyeSlots);
@@ -1180,8 +1274,11 @@ void HouseInteriorMap::SpawnSingleInteriorDecor(Housing::PlacedDecor const& deco
     ObjectGuid roomEntityGuid = decor.RoomGuid;
     Position roomWorldPos;
 
-    // Legacy rows without a RoomGuid: auto-assign to the first non-base room, else the first room.
     Housing* ownerHousing = GetOwnerHousing();
+    if (_propertyId && (!ownerHousing || ownerHousing->GetHouseGuid() != houseGuid))
+        return;
+
+    // Legacy rows without a RoomGuid: auto-assign to the first non-base room, else the first room.
     if (roomEntityGuid.IsEmpty() && ownerHousing)
     {
         for (Housing::Room const* rm : ownerHousing->GetRooms())
@@ -1227,7 +1324,7 @@ void HouseInteriorMap::SpawnSingleInteriorDecor(Housing::PlacedDecor const& deco
 
     // decor.Pos is a WORLD position in interior-map space - see SpawnInteriorDecorFromList.
     float worldX = decor.PosX, worldY = decor.PosY, worldZ = decor.PosZ;
-    LoadGrid(worldX, worldY);
+    LoadInteriorDecorGrid(*this, worldX, worldY);
 
     QuaternionData rot(decor.RotationX, decor.RotationY, decor.RotationZ, decor.RotationW);
 
@@ -1614,24 +1711,45 @@ void HouseInteriorMap::DespawnDecorItem(ObjectGuid decorGuid)
 
 bool HouseInteriorMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/)
 {
+    bool const ownerAccount = IsHouseOwnerAccount(player);
+    // Check admission and the same grid prerequisite as Map::AddPlayerToMap before
+    // replacing any session-owned catalog or house entity data.
+    if (_propertyId && (!MapManager::CanEnterPropertyMap(this, player)
+        || !Trinity::ComputeCellCoord(player->GetPositionX(), player->GetPositionY()).IsCoordValid()))
+    {
+        TC_LOG_WARN("housing", "HouseInteriorMap: rejected player {} entering property {} on map {}",
+            player->GetGUID().ToString(), _propertyId, GetId());
+        ScheduleUnloadWhenEmpty();
+        return false;
+    }
+
     TC_LOG_ERROR("housing", "HouseInteriorMap::AddPlayerToMap: ENTER player={} owner={} isOwner={} "
         "_roomsSpawned={} map={} instanceId={} this={}",
         player->GetGUID().ToString(), _owner.ToString(),
-        IsHouseOwnerAccount(player), _roomsSpawned,
+        ownerAccount, _roomsSpawned,
         GetId(), GetInstanceId(), (void*)this);
 
     // A pending empty-instance unload (formed at purchase, never entered) dies with the entry.
     m_unloadTimer = 0;
 
-    if (IsHouseOwnerAccount(player))
+    if (_propertyId && !ownerAccount)
+        return AddPropertyGuest(player, initPlayer);
+
+    if (ownerAccount)
         _loadingPlayer = player;
 
     // === PRE-SPAWN: populate all housing entities BEFORE Map::AddPlayerToMap so the initial
     // UPDATE_OBJECT carries full housing context (visits to offline owners spawn from PlotInfo).
     Housing* preloadHousing = nullptr;
-    bool const ownerAccount = IsHouseOwnerAccount(player);
     if (ownerAccount)
         preloadHousing = FormOwnerLayout(player);
+    if (_propertyId && !preloadHousing)
+    {
+        _loadingPlayer = nullptr;
+        ScheduleUnloadWhenEmpty();
+        return false;
+    }
+
     bool visitingOfflineOwner = !_roomsSpawned && !ownerAccount;
     if (visitingOfflineOwner)
     {
@@ -1688,15 +1806,14 @@ bool HouseInteriorMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/
 
     bool result = Map::AddPlayerToMap(player, initPlayer);
 
-    if (IsHouseOwnerAccount(player))
-        _loadingPlayer = nullptr;
+    _loadingPlayer = nullptr;
 
     TC_LOG_DEBUG("housing", "HouseInteriorMap::AddPlayerToMap: Map::AddPlayerToMap returned {} for player={}",
         result, player->GetGUID().ToString());
 
     if (result)
     {
-        Housing* housing = player->GetHousing();
+        Housing* housing = _propertyId ? preloadHousing : player->GetHousing();
         TC_LOG_ERROR("housing", "HouseInteriorMap::AddPlayerToMap: housing={} for player={}",
             housing ? "VALID" : "NULL", player->GetGUID().ToString());
 
@@ -1759,23 +1876,25 @@ bool HouseInteriorMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/
             {
                 ObjectGuid playerGuid = player->GetGUID();
                 ObjectGuid houseGuid = housing->GetHouseGuid();
-                ObjectGuid neighborhoodGuid = housing->GetNeighborhoodGuid();
-                ObjectGuid accountGuid = player->GetSession()->GetBattlenetAccountGUID();
-                uint8 plotIndex = housing->GetPlotIndex();
-                uint32 settingsFlags = housing->GetSettingsFlags();
 
-                player->m_Events.AddEventAtOffset([this, playerGuid, houseGuid, neighborhoodGuid, accountGuid, plotIndex, settingsFlags]()
+                player->m_Events.AddEventAtOffset([this, mapRef = GetWeakPtr(), playerGuid, houseGuid]()
                 {
+                    // This is a player event and can outlive the original map.
+                    auto const map = mapRef.lock();
                     Player* p = ObjectAccessor::FindPlayer(playerGuid);
-                    if (!p || !p->IsInWorld())
+                    if (!map || !p || !p->IsInWorld() || p->GetMap() != this || p->IsBeingTeleported())
+                        return;
+                    if (_propertyId && p->GetActivePropertyId() != _propertyId)
                         return;
 
                     // The entering player's OWN housing - null for a houseless visitor, who still needs the context below.
-                    Housing* housing = p->GetHousing();
+                    Housing* housing = _propertyId ? ResolveOwnerHousing(p) : p->GetHousing();
+                    if (_propertyId && (!housing || housing->GetHouseGuid() != houseGuid))
+                        return;
                     bool const ownerEntering = IsHouseOwnerAccount(p);
 
                     // Drive the tutorial forward for the OWNER only (the credit completes their quest).
-                    if (ownerEntering)
+                    if (ownerEntering && !_propertyId)
                         GrantHousingTutorialProgress(p);
 
                     // PostTutorialAuras (slots 8, 9, 50) + account storage: bound to the entering player's own housing.
@@ -1816,11 +1935,12 @@ bool HouseInteriorMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/
                     // hall once. It is normal placed decor from here on - the owner can move or
                     // withdraw it freely, and the interior entry point (GetEntryPosition) anchors
                     // to its live position.
+                    if (!IsCustomPropertyInterior())
                     {
-                        Housing* ownerHousing = p->GetHousingByOwner(_owner);
-                        if (!ownerHousing)
+                        Housing* ownerHousing = ResolveOwnerHousing(p);
+                        if (!ownerHousing && !_propertyId)
                             if (Player* ownerPlayer = ObjectAccessor::FindPlayer(_owner))
-                                ownerHousing = ownerPlayer->GetHousingByOwner(_owner);
+                                ownerHousing = ResolveOwnerHousing(ownerPlayer);
 
                         if (!ownerHousing)
                             TC_LOG_WARN("housing", "StarterDoor: owner housing unavailable (owner offline?) for {}",
@@ -1880,6 +2000,11 @@ bool HouseInteriorMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/
     }
     else
     {
+        if (_propertyId)
+        {
+            preloadHousing->SetInInterior(false);
+            ScheduleUnloadWhenEmpty();
+        }
         TC_LOG_ERROR("housing", "HouseInteriorMap::AddPlayerToMap: FAILED for player={}",
             player->GetGUID().ToString());
     }
@@ -1889,7 +2014,7 @@ bool HouseInteriorMap::AddPlayerToMap(Player* player, bool initPlayer /*= true*/
 
 void HouseInteriorMap::RemovePlayerFromMap(Player* player, bool remove)
 {
-    Housing* housing = player->GetHousing();
+    Housing* housing = _propertyId ? ResolveOwnerHousing(player) : player->GetHousing();
     if (housing)
     {
         housing->SetInInterior(false);
@@ -1913,6 +2038,8 @@ void HouseInteriorMap::RemovePlayerFromMap(Player* player, bool remove)
         _roomsSpawned, uint32(_roomMeshObjects.size()), uint32(_decorGuidToObjGuid.size()), (void*)this);
 
     Map::RemovePlayerFromMap(player, remove);
+    if (_propertyId)
+        ScheduleUnloadWhenEmpty();
 }
 
 void HouseInteriorMap::GrantHousingTutorialProgress(Player* player)

@@ -32,7 +32,7 @@ public:
     void AddToWorld() override;
     void RemoveFromWorld() override;
 
-    bool Create(ObjectGuid guid, Map* map, Position const& pos);
+    bool Create(ObjectGuid guid, Map* map, Position const& pos, bool addToMap = true);
 
     ObjectGuid GetCreatorGUID() const override { return ObjectGuid::Empty; }
     ObjectGuid GetOwnerGUID() const override { return ObjectGuid::Empty; }

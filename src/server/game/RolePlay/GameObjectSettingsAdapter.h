@@ -20,6 +20,12 @@ class Player;
 
 namespace GameObjectSettingsAdapter
 {
+    inline constexpr uint32 MenuRange = 100;
+    TC_GAME_API bool AcceptDecor(Player const& player, uint32 entry);
+    TC_GAME_API bool CanSelectGo(Player const& player, GameObject const& go);
+    TC_GAME_API void RefreshSelection(Player* player);
+    TC_GAME_API void SendSelection(Player* player);
+    void TryRemoteMenu(Player* player, ObjectGuid const& guid);
     // The gameobject a player is configuring from the settings menu.
     struct SelectedSpawn
     {
@@ -34,6 +40,10 @@ namespace GameObjectSettingsAdapter
         bool CanSetBehavior = false;
         // The spawn can be moved and taken into the gameobject collection (Roleplay.Collection.GameObjectTypes).
         bool CanPickUp = false;
+        // Read-only UI hints. Only WORLD can inspect live models and group snapshots.
+        bool CanConvertDecor = false;
+        bool CanEditGo = false;
+        Optional<bool> Grouped;
     };
 
     // What the note window of a gameobject shows, ready for a client: bars are doubled
@@ -61,6 +71,9 @@ namespace GameObjectSettingsAdapter
     // A gameobject enters the world: the facts the click rule needs are put on the object.
     TC_GAME_API void OnAddToWorld(GameObject* go);
 
+    // Rebuild per-viewer click facts after a world-thread change to a spawn's behaviour.
+    TC_GAME_API void RefreshSpawn(ObjectGuid::LowType spawnId);
+
     // Adjusts the DynamicFlags the core computed for one viewer of the gameobject: decor without an action
     // of its own is clickable only when the spawn has a behaviour or the viewer is configuring it.
     // Runs for every viewer on map threads, so it reads only the gameobject and the viewer (the mode
@@ -75,6 +88,9 @@ namespace GameObjectSettingsAdapter
     // A player's click, straight from GameObject::Use (may run on a map thread).
     // Returns true when the default action of the gameobject must not run.
     TC_GAME_API bool HandleUse(Player* player, GameObject const* go);
+
+    // Shared by use and report-only interactions for the author's passive WMO.
+    TC_GAME_API bool HandlePassiveWmoUse(Player* player, GameObject const* go);
 
     // How the server learns of a click on a mailbox. The client opens mail by itself, reports the use and
     // asks for the mail list, and it throttles that request for seconds.

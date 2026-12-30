@@ -282,4 +282,5 @@ TEST_CASE("Collection results turn into the error codes Lua knows", "[GameObject
     REQUIRE(std::string_view(GameObjectCollectionPolicy::GetErrorCode(Result::BadValue)) == "BAD_VALUE");
     REQUIRE(std::string_view(GameObjectCollectionPolicy::GetErrorCode(Result::NoModel)) == "NO_MODEL");
     REQUIRE(std::string_view(GameObjectCollectionPolicy::GetErrorCode(Result::DbError)) == "DB_ERROR");
+    REQUIRE(std::string_view(GameObjectCollectionPolicy::GetErrorCode(Result::Disabled)) == "COLLECTION_DISABLED");
 }

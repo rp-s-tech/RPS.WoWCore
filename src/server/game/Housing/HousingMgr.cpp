@@ -16,6 +16,7 @@
  */
 
 #include "HousingMgr.h"
+#include "AsyncCallbackProcessor.h"
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
 #include "DB2Stores.h"
@@ -35,55 +36,146 @@
 #include "QuaternionData.h"
 #include "RaceMask.h"
 #include "Random.h"
+#include "RoleplayDecorDyeRecovery.h"
+#include "RoleplayNativeDecorTransfer.h"
+#include "RoleplayNativeDyePayment.h"
 #include "SharedDefines.h"
 #include "SocialMgr.h"
 #include "StringFormat.h"
 #include "Timer.h"
 #include "World.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <optional>
 #include <unordered_set>
 
 namespace
 {
     char const* SafeStr(char const* str) { return str ? str : ""; }
 
-    // The heir is the last-played surviving character of the account on this realm whose faction
-    // matches the neighborhood; candidates already owning a house in the same neighborhood are
-    // skipped (an account holds one house per neighborhood).
-    ObjectGuid FindAccountHouseHeir(ObjectGuid deceasedGuid, uint32 accountId, uint64 neighborhoodCounter, int32 houseFaction)
+    using Change = HousingMgr::OwnerChange;
+    using OwnerClock = std::chrono::steady_clock;
+    struct PendingOwner
     {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_ACTIVE_CHARS_BY_ACCOUNT);
-        stmt->setUInt32(0, accountId);
-        PreparedQueryResult result = CharacterDatabase.Query(stmt);
-        if (!result)
-            return ObjectGuid::Empty;
+        Change Plan;
+        std::function<void(bool)> Done;
+        OwnerClock::time_point CheckAt = OwnerClock::time_point::max();
+    };
 
-        do
-        {
-            Field* fields = result->Fetch();
-            ObjectGuid const candidate = ObjectGuid::Create<HighGuid::Player>(fields[0].GetUInt64());
-            if (candidate == deceasedGuid)
-                continue;
+    // WORLD owns the jobs. MAP only checks the reserved owner keys during saves.
+    std::unordered_map<uint32, PendingOwner> OwnerJobs;
+    std::mutex OwnerKeysLock;
+    std::unordered_set<ObjectGuid> OwnerKeys;
+    AsyncCallbackProcessor<TransactionCallback> OwnerWrites;
+    QueryCallbackProcessor OwnerChecks;
+    std::optional<bool> PropertyTable;
 
-            if (houseFaction != NEIGHBORHOOD_FACTION_NONE)
+    char const* HasProperty()
+    {
+        return *PropertyTable ? "EXISTS (SELECT 1 FROM rps_property p WHERE p.ownerGuid=c.guid)" : "0";
+    }
+
+    bool BusyOwner(ObjectGuid guid)
+    {
+        return Housing::PaymentPending(guid) || RpsCollection::NativeDyes::BusyCharacter(guid.GetCounter())
+            || RpsWorldDecor::Dyes::Recovery::Pending(guid.GetCounter());
+    }
+
+    bool OwnsCharter(ObjectGuid guid)
+    {
+        Neighborhood const* district = sNeighborhoodMgr.GetNeighborhoodByOwner(guid);
+        if (!district || district->IsPublic())
+            return false;
+        TC_LOG_ERROR("housing", "Character {} must transfer charter neighborhood {} before deletion",
+            guid.ToString(), district->GetGuid().ToString());
+        return true;
+    }
+
+    // One statement reads both sides of the transfer, with no dependency on
+    // an optional guard table. The same predicate verifies a lost COMMIT ACK.
+    std::string OwnerState(Change const& change, bool applied)
+    {
+        uint64 const old = change.Owner.GetCounter();
+        uint64 const heir = change.Heir.GetCounter();
+        uint64 const expected = applied ? heir : old;
+        std::string state;
+        if (!applied || !change.Retire)
+            state = Trinity::StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND deleteDate IS NULL)", old, change.Account);
+        else if (change.Unlink)
+            state = Trinity::StringFormat("EXISTS (SELECT 1 FROM characters WHERE guid={} AND account=0 AND deleteInfos_Account={} AND deleteDate IS NOT NULL)", old, change.Account);
+        else
+            state = Trinity::StringFormat("NOT EXISTS (SELECT 1 FROM characters WHERE guid={})", old);
+
+        if (expected)
+            state += Trinity::StringFormat(" AND EXISTS (SELECT 1 FROM character_housing h JOIN neighborhood_members m "
+                "ON m.neighborhoodGuid=h.neighborhoodGuid AND m.playerGuid=h.guid AND m.plotIndex=h.plotIndex "
+                "JOIN characters c ON c.guid=h.guid WHERE h.guid={} AND h.neighborhoodGuid={} AND h.plotIndex={} "
+                "AND c.account={} AND c.deleteDate IS NULL)", expected, change.District, change.Plot, change.Account);
+        if (applied)
+            state += Trinity::StringFormat(" AND NOT EXISTS (SELECT 1 FROM character_housing WHERE guid={}) "
+                "AND NOT EXISTS (SELECT 1 FROM neighborhood_members WHERE neighborhoodGuid={} AND playerGuid={} AND plotIndex={})",
+                old, change.District, old, change.Plot);
+        return state;
+    }
+
+    void PublishDemolition(Change const& change, Neighborhood& district);
+
+    void FinishOwnerChange(uint32 account, bool applied)
+    {
+        auto node = OwnerJobs.extract(account);
+        auto const& plan = node.mapped().Plan;
+        if (applied)
+            if (Neighborhood* district = sNeighborhoodMgr.GetNeighborhoodByCounter(plan.District))
             {
-                int32 const teamFaction = Player::TeamIdForRace(fields[1].GetUInt8()) == TEAM_HORDE
-                    ? NEIGHBORHOOD_FACTION_HORDE : NEIGHBORHOOD_FACTION_ALLIANCE;
-                if (teamFaction != houseFaction)
-                    continue;
+                if (plan.Heir.IsEmpty())
+                    PublishDemolition(plan, *district);
+                else if (!district->TransferPlot(plan.Owner, plan.Heir))
+                    TC_LOG_ERROR("housing", "Committed owner {} -> {} but district {} changed during transfer",
+                        plan.Owner.ToString(), plan.Heir.ToString(), plan.District);
             }
+        {
+            std::lock_guard lock(OwnerKeysLock);
+            OwnerKeys.erase(plan.Owner);
+            OwnerKeys.erase(plan.Heir);
+        }
+        node.mapped().Done(applied);
+        if (applied)
+            if (Neighborhood* district = sNeighborhoodMgr.GetNeighborhoodByCounter(plan.District))
+            {
+                district->BroadcastRoster();
+                district->RefreshMirrorDataForOnlineMembers();
+            }
+    }
 
-            CharacterDatabasePreparedStatement* houseStmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER_HOUSING);
-            houseStmt->setUInt64(0, candidate.GetCounter());
-            if (PreparedQueryResult house = CharacterDatabase.Query(houseStmt))
-                if ((*house)[1].GetUInt64() == neighborhoodCounter)
-                    continue;
-
-            return candidate;
-        } while (result->NextRow());
-
-        return ObjectGuid::Empty;
+    void VerifyOwnerChange(uint32 account)
+    {
+        auto const& plan = OwnerJobs.at(account).Plan;
+        auto barrier = CharacterDatabase.BeginTransaction();
+        barrier->RequireSession();
+        barrier->PAppend("DO (SELECT guid FROM characters WHERE guid={} FOR UPDATE)", plan.Owner.GetCounter());
+        OwnerWrites.AddCallback(CharacterDatabase.AsyncCommitTransaction(barrier)).AfterComplete([account](bool settled)
+        {
+            auto& job = OwnerJobs.at(account);
+            if (!settled)
+            {
+                job.CheckAt = OwnerClock::now() + std::chrono::seconds(3);
+                return;
+            }
+            auto const check = Trinity::StringFormat("SELECT CAST(({}) AS UNSIGNED),CAST(({}) AS UNSIGNED)",
+                OwnerState(job.Plan, true), OwnerState(job.Plan, false));
+            OwnerChecks.AddCallback(CharacterDatabase.AsyncQuery(check.c_str()).WithCallback([account](QueryResult result)
+            {
+                if (result)
+                {
+                    bool const changed = result->Fetch()[0].GetUInt64() == 1;
+                    if (changed != (result->Fetch()[1].GetUInt64() == 1))
+                        return FinishOwnerChange(account, changed);
+                }
+                TC_LOG_ERROR("housing", "Owner change for account {} still unconfirmed, retaining reservations", account);
+                OwnerJobs.at(account).CheckAt = OwnerClock::now() + std::chrono::seconds(3);
+            }));
+        });
     }
 }
 
@@ -99,6 +191,13 @@ HousingMgr& HousingMgr::Instance()
 void HousingMgr::Initialize()
 {
     uint32 oldMSTime = getMSTime();
+
+    // A disabled module can still own persistent homes from a previous run.
+    if (QueryResult result = CharacterDatabase.Query("SELECT CAST(COUNT(*) AS UNSIGNED) FROM information_schema.tables "
+        "WHERE table_schema=DATABASE() AND table_name='rps_property'"))
+        PropertyTable = result->Fetch()[0].GetUInt64() == 1;
+    else
+        TC_LOG_ERROR("housing", "Cannot verify property registry. Character and account deletion are unsafe.");
 
     LoadHouseDecorData();
     LoadHouseLevelData();
@@ -527,128 +626,257 @@ uint32 HousingMgr::GetWorldMapIdByNeighborhoodMapId(uint32 neighborhoodMapId) co
     return 0;
 }
 
-bool HousingMgr::DeleteHouseForOwner(ObjectGuid ownerGuid)
+bool HousingMgr::IsOwnerChanging(ObjectGuid const& owner) const
 {
-    // An online owner tears the house down through their own session-aware flow
-    // (DestroyPlayerHousing); this path serves characters that are already gone.
-    if (ObjectAccessor::FindConnectedPlayer(ownerGuid))
+    std::lock_guard lock(OwnerKeysLock);
+    return OwnerKeys.contains(owner);
+}
+
+bool HousingMgr::IsAccountChanging(uint32 account) const
+{
+    return OwnerJobs.contains(account);
+}
+
+bool HousingMgr::CheckAccountDeletion(uint32 account, std::vector<ObjectGuid>& characters) const
+{
+    if (!account || !PropertyTable || IsAccountChanging(account))
         return false;
 
-    CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARACTER_HOUSING);
-    stmt->setUInt64(0, ownerGuid.GetCounter());
-    PreparedQueryResult result = CharacterDatabase.Query(stmt);
-    if (!result)
+    // Replace the previous character-list query. A successful empty account
+    // returns one sentinel, while a failed SELECT must never erase the login.
+    QueryResult rows = CharacterDatabase.PQuery("SELECT CAST(COALESCE(c.guid,0) AS UNSIGNED),"
+        "CAST((h.guid IS NOT NULL OR {}) AS UNSIGNED) FROM (SELECT 1) seed "
+        "LEFT JOIN characters c ON c.account={} LEFT JOIN character_housing h ON h.guid=c.guid",
+        HasProperty(), account);
+    if (!rows)
         return false;
-
-    Field* fields = result->Fetch();
-    Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhoodByCounter(fields[1].GetUInt64());
-    uint8 const plotIndex = fields[2].GetUInt8();
-
-    // The house belongs to the whole Battle.net account (its GUID is built from the account id),
-    // so the deletion of one character hands it to a surviving same-faction sibling.
-    if (CharacterCacheEntry const* characterInfo = sCharacterCache->GetCharacterCacheByGuid(ownerGuid))
+    do
     {
-        ObjectGuid const heirGuid = FindAccountHouseHeir(ownerGuid, characterInfo->AccountId, fields[1].GetUInt64(),
-            neighborhood ? neighborhood->GetFactionRestriction() : NEIGHBORHOOD_FACTION_NONE);
-        if (!heirGuid.IsEmpty())
+        Field* fields = rows->Fetch();
+        uint64 const id = fields[0].GetUInt64();
+        if (!id)
+            continue;
+        ObjectGuid const guid = ObjectGuid::Create<HighGuid::Player>(id);
+        if (fields[1].GetUInt64() || BusyOwner(guid) || OwnsCharter(guid))
         {
-            CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-            if (!neighborhood || neighborhood->TransferPlot(ownerGuid, heirGuid, trans))
-            {
-                auto rekey = [&](CharacterDatabaseStatements index)
-                {
-                    CharacterDatabasePreparedStatement* rekeyStmt = CharacterDatabase.GetPreparedStatement(index);
-                    rekeyStmt->setUInt64(0, heirGuid.GetCounter());
-                    rekeyStmt->setUInt64(1, ownerGuid.GetCounter());
-                    trans->Append(rekeyStmt);
-                };
-                rekey(CHAR_UPD_CHARACTER_HOUSING_OWNER);
-                rekey(CHAR_UPD_CHARACTER_HOUSING_DECOR_OWNER);
-                rekey(CHAR_UPD_CHARACTER_HOUSING_ROOMS_OWNER);
-                rekey(CHAR_UPD_CHARACTER_HOUSING_FIXTURES_OWNER);
-
-                // The catalog travels with the house; rows left from an earlier house of the heir would collide.
-                CharacterDatabasePreparedStatement* catalogStmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_CATALOG);
-                catalogStmt->setUInt64(0, heirGuid.GetCounter());
-                trans->Append(catalogStmt);
-                rekey(CHAR_UPD_CHARACTER_HOUSING_CATALOG_OWNER);
-
-                CharacterDatabase.CommitTransaction(trans);
-                TC_LOG_INFO("housing", "DeleteHouseForOwner: house of deleted owner {} inherited by {}",
-                    ownerGuid.ToString(), heirGuid.ToString());
-                return true;
-            }
+            TC_LOG_ERROR("housing", "Account {} deletion refused before logout: {} owns a home or has pending housing writes. Release the home first.",
+                account, guid.ToString());
+            return false;
         }
-    }
-
-    // No heir: demolish the house outright.
-    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-    Housing::DeleteFromDB(ownerGuid.GetCounter(), trans);
-    CharacterDatabase.CommitTransaction(trans);
-    TC_LOG_INFO("housing", "DeleteHouseForOwner: removed house of owner {} (neighborhood counter {}, plot {}) - no heir on the account",
-        ownerGuid.ToString(), fields[1].GetUInt64(), plotIndex);
-
-    if (!neighborhood)
-        return true;
-
-    // Free the plot, then drop the roster row (a neighborhood founder keeps theirs - ownership
-    // transfer of the neighborhood itself is a live, player-driven decision).
-    neighborhood->ReleasePlot(ownerGuid);
-    if (!neighborhood->IsOwner(ownerGuid))
-        neighborhood->EvictPlayer(ownerGuid);
-
-    if (plotIndex == INVALID_PLOT_INDEX)
-        return true;
-
-    // Tear the plot's visuals off the neighborhood map.
-    uint32 const worldMapId = GetWorldMapIdByNeighborhoodMapId(neighborhood->GetNeighborhoodMapID());
-    uint32 const neighborhoodInstance = static_cast<uint32>(neighborhood->GetGuid().GetCounter());
-    if (HousingMap* housingMap = dynamic_cast<HousingMap*>(sMapMgr->FindMap(worldMapId, neighborhoodInstance)))
-    {
-        housingMap->DespawnAllDecorForPlot(plotIndex);
-        housingMap->DespawnAllMeshObjectsForPlot(plotIndex);
-        housingMap->DespawnRoomForPlot(plotIndex);
-        housingMap->DespawnHouseForPlot(plotIndex);
-        housingMap->SetPlotOwnershipState(plotIndex, false);
-    }
-
-    // Evacuate everyone still inside the house interior, then reset the instance so the next
-    // owner of the plot never walks into the demolished layout.
-    if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(
-            sMapMgr->FindMap(HOUSE_INTERIOR_MAP_ID, ownerGuid.GetCounter())))
-    {
-        NeighborhoodPlotData const* exitPlot = nullptr;
-        for (NeighborhoodPlotData const* plotData : GetPlotsForMap(neighborhood->GetNeighborhoodMapID()))
-            if (plotData->PlotIndex == static_cast<int32>(plotIndex))
-                exitPlot = plotData;
-
-        if (exitPlot)
-        {
-            // TeleportTo with an instance id requires the destination map instance to exist.
-            if (!sMapMgr->FindOrCreateHousingMap(worldMapId, neighborhoodInstance))
-                TC_LOG_ERROR("housing", "DeleteHouseForOwner: cannot create neighborhood map {} instance {} "
-                    "to evacuate the interior of deleted owner {}", worldMapId, neighborhoodInstance, ownerGuid.ToString());
-            else
-            {
-                Map::PlayerList const& interiorPlayers = interiorMap->GetPlayers();
-                std::vector<ObjectGuid> evacuees;
-                for (MapReference const& ref : interiorPlayers)
-                    if (Player* occupant = ref.GetSource())
-                        evacuees.push_back(occupant->GetGUID());
-
-                for (ObjectGuid const& occupantGuid : evacuees)
-                    if (Player* occupant = ObjectAccessor::FindConnectedPlayer(occupantGuid))
-                        occupant->TeleportTo(TeleportLocation{
-                            .Location = WorldLocation(worldMapId, exitPlot->TeleportPosition[0], exitPlot->TeleportPosition[1],
-                                exitPlot->TeleportPosition[2], exitPlot->TeleportFacing),
-                            .InstanceId = neighborhoodInstance });
-
-                interiorMap->DespawnAllRoomMeshObjects();
-            }
-        }
-    }
-
+        characters.push_back(guid);
+    } while (rows->NextRow());
     return true;
+}
+
+bool HousingMgr::DeleteHouseForOwner(ObjectGuid owner, uint32 account, bool canConfirm,
+    CharacterDatabaseTransaction const& trans, OwnerChange& change)
+{
+    if (!PropertyTable || IsAccountChanging(account) || BusyOwner(owner) || OwnsCharter(owner))
+        return false;
+
+    // The target character itself is the sentinel. One snapshot replaces the
+    // old house query and the per-sibling reads. A DB error is never "no heir".
+    QueryResult rows = CharacterDatabase.PQuery("SELECT c.guid,c.race,c.account,h.neighborhoodGuid,h.plotIndex,"
+        "CAST({} AS UNSIGNED) FROM characters c LEFT JOIN character_housing h ON h.guid=c.guid "
+        "WHERE c.guid={} OR (c.account={} AND c.account<>0 AND c.deleteDate IS NULL AND c.deleteInfos_Name IS NULL "
+        "AND h.guid IS NULL AND EXISTS (SELECT 1 FROM character_housing WHERE guid={})) "
+        "ORDER BY (c.guid={}) DESC,c.logout_time DESC,c.guid", HasProperty(), owner.GetCounter(), account, owner.GetCounter(), owner.GetCounter());
+    if (!rows || rows->Fetch()[0].GetUInt64() != owner.GetCounter())
+        return false;
+    Field* fields = rows->Fetch();
+    if (fields[5].GetUInt64())
+    {
+        TC_LOG_ERROR("housing", "Character {} still owns an RPS property. Transfer or release it before deleting the character.", owner.ToString());
+        return false;
+    }
+    if (fields[3].IsNull())
+        return true;
+    if (!canConfirm || !account || fields[2].GetUInt32() != account || ObjectAccessor::FindConnectedPlayer(owner))
+    {
+        TC_LOG_ERROR("housing", "Character {} owns a native home. Use character selection to confirm inheritance or release the plot first.", owner.ToString());
+        return false;
+    }
+
+    change.Owner = owner;
+    change.Account = account;
+    change.District = fields[3].GetUInt64();
+    change.Plot = fields[4].GetUInt8();
+    change.Retire = true;
+    Neighborhood* district = sNeighborhoodMgr.GetNeighborhoodByCounter(change.District);
+    if (!district)
+        return false;
+    int32 const faction = district->GetFactionRestriction();
+    while (rows->NextRow())
+    {
+        fields = rows->Fetch();
+        if (faction != NEIGHBORHOOD_FACTION_NONE &&
+            (Player::TeamIdForRace(fields[1].GetUInt8()) == TEAM_HORDE ? NEIGHBORHOOD_FACTION_HORDE : NEIGHBORHOOD_FACTION_ALLIANCE) != faction)
+            continue;
+        change.Heir = ObjectGuid::Create<HighGuid::Player>(fields[0].GetUInt64());
+        break;
+    }
+    return PrepareOwnerChange(change, trans);
+}
+
+bool HousingMgr::PrepareOwnerChange(OwnerChange const& change, CharacterDatabaseTransaction const& trans)
+{
+    ObjectGuid const owner = change.Owner;
+    ObjectGuid const heir = change.Heir;
+    Neighborhood* district = sNeighborhoodMgr.GetNeighborhoodByCounter(change.District);
+    auto const* plot = district ? district->GetPlotInfo(change.Plot) : nullptr;
+    if (!plot || plot->OwnerGuid != owner || !change.Account || IsAccountChanging(change.Account)
+        || BusyOwner(owner) || !RpsCollection::NativeDyes::TransferAvailable())
+        return false;
+    if (!heir.IsEmpty())
+    {
+        CharacterCacheEntry const* candidate = sCharacterCache->GetCharacterCacheByGuid(heir);
+        if (heir == owner || BusyOwner(heir) || !candidate || candidate->IsDeleted || candidate->AccountId != change.Account)
+            return false;
+    }
+
+    trans->RequireSession();
+    // Two rows in a scalar expression abort a stale transaction without a
+    // custom guard table. Lock the owner until COMMIT, including demolition.
+    trans->PAppend("DO (SELECT guard.n FROM (SELECT 1 n UNION ALL SELECT 2) guard WHERE NOT EXISTS "
+        "(SELECT 1 FROM characters c JOIN character_housing h ON h.guid=c.guid JOIN neighborhood_members m "
+        "ON m.playerGuid=h.guid AND m.neighborhoodGuid=h.neighborhoodGuid AND m.plotIndex=h.plotIndex "
+        "WHERE c.guid={} AND c.account={} AND c.deleteDate IS NULL AND h.neighborhoodGuid={} AND h.plotIndex={} FOR UPDATE))",
+        owner.GetCounter(), change.Account, change.District, change.Plot);
+    if (change.Retire && *PropertyTable)
+        trans->PAppend("DO (SELECT guard.n FROM (SELECT 1 n UNION ALL SELECT 2) guard WHERE EXISTS "
+            "(SELECT 1 FROM rps_property WHERE ownerGuid={} FOR UPDATE))", owner.GetCounter());
+    if (!heir.IsEmpty())
+    {
+        trans->PAppend("DO (SELECT guard.n FROM (SELECT 1 n UNION ALL SELECT 2) guard WHERE NOT EXISTS "
+            "(SELECT 1 FROM characters c LEFT JOIN character_housing h ON h.guid=c.guid WHERE c.guid={} "
+            "AND c.account={} AND c.deleteDate IS NULL AND h.guid IS NULL FOR UPDATE))", heir.GetCounter(), change.Account);
+        if (!district->TransferPlot(owner, heir, trans))
+            return false;
+
+        auto rekey = [&](CharacterDatabaseStatements id)
+        {
+            auto* stmt = CharacterDatabase.GetPreparedStatement(id);
+            stmt->setUInt64(0, heir.GetCounter());
+            stmt->setUInt64(1, owner.GetCounter());
+            trans->Append(stmt);
+        };
+        rekey(CHAR_UPD_CHARACTER_HOUSING_OWNER);
+        rekey(CHAR_UPD_CHARACTER_HOUSING_DECOR_OWNER);
+        rekey(CHAR_UPD_CHARACTER_HOUSING_ROOMS_OWNER);
+        rekey(CHAR_UPD_CHARACTER_HOUSING_FIXTURES_OWNER);
+        auto* catalog = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CHARACTER_HOUSING_CATALOG);
+        catalog->setUInt64(0, heir.GetCounter());
+        trans->Append(catalog);
+        rekey(CHAR_UPD_CHARACTER_HOUSING_CATALOG_OWNER);
+        RpsCollection::NativeDyes::Inherit(trans, owner.GetCounter(), heir.GetCounter());
+        return true;
+    }
+
+    if (!change.Retire)
+        return false;
+    Housing::DeleteFromDB(owner.GetCounter(), trans);
+    bool const founder = district->IsOwner(owner);
+    auto* membership = CharacterDatabase.GetPreparedStatement(founder ? CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT : CHAR_DEL_NEIGHBORHOOD_MEMBER);
+    uint8 index = 0;
+    if (founder)
+        membership->setUInt8(index++, INVALID_PLOT_INDEX);
+    membership->setUInt64(index++, change.District);
+    membership->setUInt64(index++, owner.GetCounter());
+    trans->Append(membership);
+    return true;
+}
+
+void HousingMgr::CommitOwnerChange(OwnerChange const& change, CharacterDatabaseTransaction const& trans, std::function<void(bool)> done)
+{
+    trans->PAppend("DO (SELECT guard.n FROM (SELECT 1 n UNION ALL SELECT 2) guard WHERE NOT ({}))", OwnerState(change, true));
+    OwnerJobs.emplace(change.Account, PendingOwner{ change, std::move(done) });
+    {
+        std::lock_guard lock(OwnerKeysLock);
+        OwnerKeys.insert(change.Owner);
+        if (!change.Heir.IsEmpty())
+            OwnerKeys.insert(change.Heir);
+    }
+    OwnerWrites.AddCallback(CharacterDatabase.AsyncCommitTransaction(trans)).AfterComplete([account = change.Account](bool acknowledged)
+    {
+        if (acknowledged)
+            FinishOwnerChange(account, true);
+        else
+            OwnerJobs.at(account).CheckAt = OwnerClock::now();
+    });
+}
+
+void HousingMgr::UpdateOwnerChanges()
+{
+    OwnerWrites.ProcessReadyCallbacks();
+    OwnerChecks.ProcessReadyCallbacks();
+    auto const now = OwnerClock::now();
+    for (auto& [account, job] : OwnerJobs)
+        if (job.CheckAt <= now)
+        {
+            job.CheckAt = OwnerClock::time_point::max();
+            VerifyOwnerChange(account);
+        }
+}
+
+namespace
+{
+    void PublishDemolition(Change const& change, Neighborhood& district)
+    {
+        ObjectGuid const ownerGuid = change.Owner;
+        uint8 const plotIndex = change.Plot;
+        Neighborhood* neighborhood = &district;
+        neighborhood->ReleasePlot(ownerGuid, true);
+        if (!neighborhood->IsOwner(ownerGuid))
+            neighborhood->EvictPlayer(ownerGuid, true);
+
+        // Tear the plot's visuals off the neighborhood map.
+        uint32 const worldMapId = sHousingMgr.GetWorldMapIdByNeighborhoodMapId(neighborhood->GetNeighborhoodMapID());
+        uint32 const neighborhoodInstance = static_cast<uint32>(neighborhood->GetGuid().GetCounter());
+        if (HousingMap* housingMap = dynamic_cast<HousingMap*>(sMapMgr->FindMap(worldMapId, neighborhoodInstance)))
+        {
+            housingMap->DespawnAllDecorForPlot(plotIndex);
+            housingMap->DespawnAllMeshObjectsForPlot(plotIndex);
+            housingMap->DespawnRoomForPlot(plotIndex);
+            housingMap->DespawnHouseForPlot(plotIndex);
+            housingMap->SetPlotOwnershipState(plotIndex, false);
+        }
+
+        // Evacuate everyone still inside the house interior, then reset the instance so the next
+        // owner of the plot never walks into the demolished layout.
+        if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(
+                sMapMgr->FindMap(HOUSE_INTERIOR_MAP_ID, ownerGuid.GetCounter())))
+        {
+            NeighborhoodPlotData const* exitPlot = nullptr;
+            for (NeighborhoodPlotData const* plotData : sHousingMgr.GetPlotsForMap(neighborhood->GetNeighborhoodMapID()))
+                if (plotData->PlotIndex == static_cast<int32>(plotIndex))
+                    exitPlot = plotData;
+
+            if (exitPlot)
+            {
+                // TeleportTo with an instance id requires the destination map instance to exist.
+                if (!sMapMgr->FindOrCreateHousingMap(worldMapId, neighborhoodInstance))
+                    TC_LOG_ERROR("housing", "DeleteHouseForOwner: cannot create neighborhood map {} instance {} "
+                        "to evacuate the interior of deleted owner {}", worldMapId, neighborhoodInstance, ownerGuid.ToString());
+                else
+                {
+                    Map::PlayerList const& interiorPlayers = interiorMap->GetPlayers();
+                    std::vector<ObjectGuid> evacuees;
+                    for (MapReference const& ref : interiorPlayers)
+                        if (Player* occupant = ref.GetSource())
+                            evacuees.push_back(occupant->GetGUID());
+
+                    for (ObjectGuid const& occupantGuid : evacuees)
+                        if (Player* occupant = ObjectAccessor::FindConnectedPlayer(occupantGuid))
+                            occupant->TeleportTo(TeleportLocation{
+                                .Location = WorldLocation(worldMapId, exitPlot->TeleportPosition[0], exitPlot->TeleportPosition[1],
+                                    exitPlot->TeleportPosition[2], exitPlot->TeleportFacing),
+                                .InstanceId = neighborhoodInstance });
+
+                    interiorMap->DespawnAllRoomMeshObjects();
+                }
+            }
+        }
+    }
 }
 
 WorldLocation HousingMgr::GetPlotTeleportLocation(uint32 worldMapId, NeighborhoodPlotData const& plot)

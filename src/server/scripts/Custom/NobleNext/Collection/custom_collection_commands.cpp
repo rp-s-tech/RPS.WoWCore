@@ -14,6 +14,8 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
+#include "RoleplayCollectionMode.h"
+#include "ScriptMgr.h"
 #include "WorldSession.h"
 
 #include <fmt/format.h>
@@ -56,6 +58,14 @@ namespace RoleplayCore::NobleNext
 
         static Optional<Target> ResolveTarget(ChatHandler* handler, Optional<PlayerIdentifier> character)
         {
+            // All legacy stock commands, including offline targets, stop before account lookup.
+            if (RpsCollection::Enabled())
+            {
+                handler->SendSysMessage("Команды старой коллекции объектов отключены. Откройте коллекцию декора через .worldsettings.");
+                handler->SetSentErrorMessage(true);
+                return {};
+            }
+
             if (!character)
                 character = PlayerIdentifier::FromTargetOrSelf(handler);
 

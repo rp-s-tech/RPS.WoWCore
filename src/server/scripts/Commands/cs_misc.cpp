@@ -33,6 +33,7 @@
 #include "Language.h"
 #include "MiscPackets.h"
 #include "MMapManager.h"
+#include "MapManager.h"
 #include "MotionMaster.h"
 #include "MovementDefines.h"
 #include "ObjectAccessor.h"
@@ -297,7 +298,9 @@ public:
         PhasingHandler::PrintToChat(handler, object);
 
         // Logical RP world-map context (not native PhaseShift phases).
-        if (object->IsPlayer() || object->IsCreature() || object->IsGameObject())
+        if (uint64 propertyId = MapManager::GetMapPropertyId(map))
+            handler->PSendSysMessage("Дом %llu. RP-фазы и слои отключены.", static_cast<unsigned long long>(propertyId));
+        else if (object->IsPlayer() || object->IsCreature() || object->IsGameObject())
         {
             RoleplayLayer::Context const context = RoleplayVisibilityContext::ResolveContext(*object);
             uint64 const rpPhaseId = context.PhaseId;
@@ -1811,7 +1814,10 @@ public:
         if (target)
             PhasingHandler::PrintToChat(handler, target);
         // mapId is the character's saved map when offline, regardless of the caller's location.
-        handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatContextTag(sRoleplayPhaseMgr.GetPlayerContext(lowguid, mapId)));
+        if (target && target->GetActivePropertyId())
+            handler->SendSysMessage("Дом без RP-фаз и слоёв.");
+        else
+            handler->SendSysMessage(RoleplayCommandPhaseGuard::FormatContextTag(sRoleplayPhaseMgr.GetPlayerContext(lowguid, mapId)));
 
         // Output XIV. LANG_PINFO_CHR_MONEY
         uint32 gold                   = money / GOLD;

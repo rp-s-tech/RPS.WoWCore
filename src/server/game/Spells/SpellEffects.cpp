@@ -49,6 +49,8 @@
 #include "Group.h"
 #include "Guild.h"
 #include "Housing.h"
+#include "RoleplayWorldDecor.h"
+#include "RoleplayWorldPlotMirror.h"
 #include "HousingMgr.h"
 #include "HousingPackets.h"
 #include "InstanceScript.h"
@@ -7099,12 +7101,26 @@ void Spell::EffectCollectHousingDecor()
         return;
     }
 
+    // The native stock writer refreshes the account only after COMMIT.
+    if (housing->TracksNativeDyes())
+        return;
+
     // No HousingFirstTimeDecorAcquisition here: the client would later redeem a duplicate from it; the copy ships as a storage instance.
 
     // If the Account entity's FHousingStorage_C has already been populated (player opened
     // edit mode), add the new catalog entry directly and send a VALUES_UPDATE so the client's
     // decor list refreshes without requiring a relog or mode toggle.
-    if (housing->IsStoragePopulated())
+    if (housing->IsStoragePopulated() && (RpsWorldDecor::EnabledForWorld() || housing->TracksNativeDyes()))
+    {
+        // Use the canonical stock keys after a grant. While a world plot is
+        // projected, Stop() restores the real collection, including this item.
+        if (!player->m_playerHouseInfoComponentData.has_value()
+            || !RpsWorldDecor::Plot::IsSynthetic(*player->m_playerHouseInfoComponentData->CurrentHouse))
+            housing->PopulateCatalogStorageEntries();
+    }
+    else if (housing->IsStoragePopulated() && housing->GetPropertyId())
+        housing->PopulateCatalogStorageEntries(); // Property stock uses a separate GUID range.
+    else if (housing->IsStoragePopulated())
     {
         Housing::CatalogEntry const* catEntry = nullptr;
         for (Housing::CatalogEntry const* entry : housing->GetCatalogEntries())

@@ -53,6 +53,7 @@
 #include "Pet.h"
 #include "PhasingHandler.h"
 #include "PoolMgr.h"
+#include "RoleplayProperty.h"
 #include "ScriptMgr.h"
 #include "SpellAuras.h"
 #include "TerrainMgr.h"
@@ -457,11 +458,13 @@ bool Map::AddPlayerToMap(Player* player, bool initPlayer /*= true*/)
     if (initPlayer)
     {
         // Keep the marks SendInitSelf just created so the visibility-set rebuild does not send them twice.
+        // A neighborhood visitor without a house receives no session Housing/3 CREATE.
+        bool const keepHouse = !houseEntityGuid.IsEmpty() && (!RpsProperty::Enabled() || player->m_clientGUIDs.contains(houseEntityGuid));
         player->m_clientGUIDs.clear();
 
         if (!bnetAccountGuid.IsEmpty())
             player->m_clientGUIDs.insert(bnetAccountGuid);
-        if (!houseEntityGuid.IsEmpty())
+        if (keepHouse)
             player->m_clientGUIDs.insert(houseEntityGuid);
         if (!mirrorEntityGuid.IsEmpty() && GetEntry()->IsNeighborhood())
             player->m_clientGUIDs.insert(mirrorEntityGuid);
@@ -3402,7 +3405,8 @@ bool Map::Instanceable() const
 
 bool Map::IsWorldMap() const
 {
-    return i_mapEntry && i_mapEntry->IsWorldMap();
+    return i_mapEntry && i_mapEntry->IsWorldMap()
+        && (GetId() != MapManager::PropertyWmoMapId || !MapManager::GetMapPropertyId(this));
 }
 
 bool Map::IsDungeon() const
@@ -3524,7 +3528,8 @@ bool Map::IsGarrison() const
 
 bool Map::IsHouseInterior() const
 {
-    return i_mapEntry && i_mapEntry->IsHouseInterior();
+    return i_mapEntry && (i_mapEntry->IsHouseInterior()
+        || (GetId() == MapManager::PropertyWmoMapId && MapManager::GetMapPropertyId(this)));
 }
 
 bool Map::IsAlwaysActive() const

@@ -1,12 +1,12 @@
 /*
  * NobleNext — spatial GO group transform math + batch SQL writer.
  *
- * Full root-quaternion frame. Legacy yaw-only offsets stay valid for yaw-aligned
- * roots; recalc upgrades stored relatives to full-quat.
+ * Both rotation conventions use the same local XYZ frame.
  */
 
 #include "noble_next_gobgroup_transform.h"
 
+#include "Config.h"
 #include "DatabaseEnv.h"
 #include "Log.h"
 #include "MapManager.h"
@@ -41,6 +41,19 @@ namespace GobGroupTransform
             q.unitize();
             return q.toRotationMatrix() * v;
         }
+
+        G3D::Quat ApplyToUnitRoot(G3D::Quat const& root, G3D::Quat const& relative, Version version)
+        {
+            return version == Version::Rigid ? root * relative : relative * root;
+        }
+    }
+
+    Version CurrentVersion()
+    {
+        // A config reload must not reinterpret cached relatives or in-flight plans.
+        static Version const version = sConfigMgr->GetBoolDefault("Roleplay.GobGroup.RigidTransforms.Enable", false, true)
+            ? Version::Rigid : Version::Legacy;
+        return version;
     }
 
     QuaternionData Unitize(QuaternionData const& q)
@@ -87,40 +100,47 @@ namespace GobGroupTransform
         return FromG3D(G3D::Quat(G3D::Matrix3::fromEulerAnglesZYX(orientation, 0.0f, 0.0f)));
     }
 
-    QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, QuaternionData const& rootWorld)
+    QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, QuaternionData const& rootWorld, Version version)
     {
         G3D::Quat root = ToG3D(rootWorld);
         root.unitize();
-        G3D::Quat const relative = ToG3D(memberWorld) * root.inverse();
-        return FromG3D(relative);
+        return FromG3D(ApplyToUnitRoot(root.inverse(), ToG3D(memberWorld), version));
     }
 
-    QuaternionData ApplyRelativeRotation(QuaternionData const& relative, QuaternionData const& newRootWorld)
+    QuaternionData ApplyRelativeRotation(QuaternionData const& relative, QuaternionData const& newRootWorld, Version version)
     {
         G3D::Quat root = ToG3D(newRootWorld);
         root.unitize();
-        G3D::Quat const world = ToG3D(relative) * root;
-        return FromG3D(world);
+        return FromG3D(ApplyToUnitRoot(root, ToG3D(relative), version));
     }
 
-    QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, float rootOrientation)
+    QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, float rootOrientation, Version version)
     {
-        return ComputeRelativeRotation(memberWorld, YawQuat(rootOrientation));
+        return ComputeRelativeRotation(memberWorld, YawQuat(rootOrientation), version);
     }
 
-    QuaternionData ApplyRelativeRotation(QuaternionData const& relative, float newRootOrientation)
+    QuaternionData ApplyRelativeRotation(QuaternionData const& relative, float newRootOrientation, Version version)
     {
-        return ApplyRelativeRotation(relative, YawQuat(newRootOrientation));
+        return ApplyRelativeRotation(relative, YawQuat(newRootOrientation), version);
     }
 
-    QuaternionData ApplyRootTilt(QuaternionData const& rootWorld, float oldRootOrientation, float newRootOrientation)
+    QuaternionData ApplyRootTilt(QuaternionData const& rootWorld, float oldRootOrientation, float newRootOrientation,
+        Version version)
     {
-        G3D::Quat const tilt = ToG3D(rootWorld) * ToG3D(YawQuat(oldRootOrientation)).inverse();
-        return FromG3D(tilt * ToG3D(YawQuat(newRootOrientation)));
+        G3D::Quat const tilt = ApplyToUnitRoot(ToG3D(YawQuat(oldRootOrientation)).inverse(), ToG3D(rootWorld), version);
+        return FromG3D(ApplyToUnitRoot(ToG3D(YawQuat(newRootOrientation)), tilt, version));
+    }
+
+    QuaternionData ComposeLocalDelta(QuaternionData const& base, QuaternionData const& delta)
+    {
+        // A local edit always acts on the right, independently of the relative storage format.
+        G3D::Quat local = ToG3D(delta);
+        local.unitize();
+        return FromG3D(ToG3D(base) * local);
     }
 
     MemberRelativeTransform ComputeRelative(Position const& rootPos, QuaternionData const& rootRot,
-        Position const& memberPos, QuaternionData const& memberRot)
+        Position const& memberPos, QuaternionData const& memberRot, Version version)
     {
         G3D::Vector3 const worldDelta(
             memberPos.GetPositionX() - rootPos.GetPositionX(),
@@ -133,8 +153,20 @@ namespace GobGroupTransform
         rel.OffsetY = float(localXYZ.y);
         rel.OffsetZ = float(localXYZ.z);
         rel.OffsetO = Position::NormalizeOrientation(memberPos.GetOrientation() - rootPos.GetOrientation());
-        rel.RelativeRotation = ComputeRelativeRotation(memberRot, rootRot);
+        rel.RelativeRotation = ComputeRelativeRotation(memberRot, rootRot, version);
         return rel;
+    }
+
+    MemberRelativeTransform ConvertRelative(MemberRelativeTransform const& relative, QuaternionData const& rootWorld,
+        Version from, Version to)
+    {
+        if (from == to)
+            return relative;
+
+        MemberRelativeTransform converted = relative;
+        QuaternionData const world = ApplyRelativeRotation(relative.RelativeRotation, rootWorld, from);
+        converted.RelativeRotation = ComputeRelativeRotation(world, rootWorld, to);
+        return converted;
     }
 
     Position ApplyLocalOffset(Position const& rootPos, QuaternionData const& rootRot,
@@ -179,7 +211,7 @@ namespace GobGroupTransform
         std::unordered_map<ObjectGuid::LowType, MemberRelativeTransform> const& relatives,
         std::unordered_map<ObjectGuid::LowType, Position> const& oldPositions,
         std::unordered_map<ObjectGuid::LowType, QuaternionData> const& oldRotations,
-        GroupTransformPlan& outPlan, std::string& error)
+        GroupTransformPlan& outPlan, std::string& error, Version version)
     {
         outPlan = GroupTransformPlan{};
         outPlan.RootGuid = rootGuid;
@@ -242,7 +274,7 @@ namespace GobGroupTransform
                 return false;
             }
 
-            G3D::Quat worldQuat = ToG3D(local.RelativeRotation) * newRootQuat;
+            G3D::Quat worldQuat = ApplyToUnitRoot(newRootQuat, ToG3D(local.RelativeRotation), version);
             worldQuat.unitize();
             if (!std::isfinite(worldQuat.x) || !std::isfinite(worldQuat.y) || !std::isfinite(worldQuat.z) || !std::isfinite(worldQuat.w))
             {
@@ -384,7 +416,7 @@ namespace GobGroupTransform
     }
 
     void AppendRelativeUpsertChunks(WorldDatabaseTransaction trans, ObjectGuid::LowType rootGuid,
-        std::vector<std::pair<ObjectGuid::LowType, MemberRelativeTransform>> const& rows)
+        std::vector<std::pair<ObjectGuid::LowType, MemberRelativeTransform>> const& rows, bool replace)
     {
         for (size_t offset = 0; offset < rows.size(); offset += GOBGROUP_SQL_CHUNK_SIZE)
         {
@@ -412,12 +444,13 @@ namespace GobGroupTransform
                     << FormatSqlFloat(rel.RelativeRotation.w) << ')';
             }
 
-            sql << " ON DUPLICATE KEY UPDATE "
-                   "root_guid=VALUES(root_guid), "
-                   "offset_x=VALUES(offset_x), offset_y=VALUES(offset_y), "
-                   "offset_z=VALUES(offset_z), offset_o=VALUES(offset_o), "
-                   "rotation0=VALUES(rotation0), rotation1=VALUES(rotation1), "
-                   "rotation2=VALUES(rotation2), rotation3=VALUES(rotation3)";
+            if (replace)
+                sql << " ON DUPLICATE KEY UPDATE "
+                       "root_guid=VALUES(root_guid), "
+                       "offset_x=VALUES(offset_x), offset_y=VALUES(offset_y), "
+                       "offset_z=VALUES(offset_z), offset_o=VALUES(offset_o), "
+                       "rotation0=VALUES(rotation0), rotation1=VALUES(rotation1), "
+                       "rotation2=VALUES(rotation2), rotation3=VALUES(rotation3)";
 
             trans->Append(sql.str().c_str());
         }

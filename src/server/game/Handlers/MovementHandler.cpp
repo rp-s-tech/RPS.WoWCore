@@ -16,6 +16,7 @@
  */
 
 #include "WorldSession.h"
+#include "RoleplayWorldView.h"
 #include "AuthenticationPackets.h"
 #include "Battleground.h"
 #include "Corpse.h"
@@ -23,6 +24,7 @@
 #include "FlightPathMovementGenerator.h"
 #include "GameTime.h"
 #include "Garrison.h"
+#include "HousingDefines.h"
 #include "InstanceLockMgr.h"
 #include "InstancePackets.h"
 #include "Log.h"
@@ -227,10 +229,20 @@ void WorldSession::HandleMoveWorldportAck()
     // relocate the player to the teleport destination
     // the CannotEnter checks are done in TeleporTo but conditions may change
     // while the player is in transit, for example the map may get full
-    if (!newMap || newMap->CannotEnter(player))
+    // A key, invitation or listing can expire while the client is loading.
+    // Keep the outside position until the visit is actually admitted.
+    bool const propertyTransfer = player->GetActivePropertyId() && loc.InstanceId &&
+        *loc.InstanceId >= MapManager::FirstPropertyInstanceId &&
+        (loc.Location.GetMapId() == HOUSE_INTERIOR_MAP_ID || loc.Location.GetMapId() == MapManager::PropertyWmoMapId);
+    WorldLocation const fallback = propertyTransfer ? *player->_PropertyReturn() : player->m_homebind;
+    if (!newMap || (propertyTransfer && !player->_RecheckPropertyVisit())
+        || !MapManager::CanEnterPropertyMap(newMap, player) || newMap->CannotEnter(player))
     {
-        TC_LOG_ERROR("network", "Map {} ({}) could not be created for player {} ({}), porting player to homebind", loc.Location.GetMapId(), newMap ? newMap->GetMapName() : "Unknown", player->GetGUID().ToString(), player->GetName());
-        player->TeleportTo(player->m_homebind);
+        TC_LOG_ERROR("network", "Map {} ({}) instance {} unavailable or entry denied for player {} ({}), returning player to safety",
+            loc.Location.GetMapId(), newMap ? newMap->GetMapName() : "Unknown", newMap ? newMap->GetInstanceId() : loc.InstanceId.value_or(0),
+            player->GetGUID().ToString(), player->GetName());
+        if (!player->TeleportTo(fallback) && propertyTransfer)
+            player->TeleportTo(player->m_homebind);
         return;
     }
 
@@ -268,9 +280,15 @@ void WorldSession::HandleMoveWorldportAck()
     {
         TC_LOG_ERROR("network", "WORLD: failed to teleport player {} {} to map {} ({}) because of unknown reason!",
             player->GetName(), player->GetGUID().ToString(), loc.Location.GetMapId(), newMap ? newMap->GetMapName() : "Unknown");
-        player->ResetMap();
-        player->SetMap(oldMap);
-        player->TeleportTo(player->m_homebind);
+        // The rejected property transfer has already removed the player from
+        // oldMap. Relinking it now would turn the return trip into a near port.
+        if (!propertyTransfer)
+        {
+            player->ResetMap();
+            player->SetMap(oldMap);
+        }
+        if (!player->TeleportTo(fallback) && propertyTransfer)
+            player->TeleportTo(player->m_homebind);
         return;
     }
 
@@ -393,7 +411,7 @@ namespace
         TeleportLocation const& loc = player->GetTeleportDest();
 
         WorldPackets::Movement::NewWorld packet;
-        packet.MapID = loc.Location.GetMapId();
+        packet.MapID = RpsWorldDecor::View::WireMap(*session, loc.Location.GetMapId());
         packet.Loc.Pos = loc.Location;
         packet.Reason = player->GetTeleportOptions().HasFlag(TELE_TO_SEAMLESS) ? NEW_WORLD_SEAMLESS : NEW_WORLD_NORMAL;
         packet.Counter = player->GetNewWorldCounter();

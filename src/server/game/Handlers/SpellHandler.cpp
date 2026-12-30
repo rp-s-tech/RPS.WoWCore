@@ -38,6 +38,7 @@
 #include "Player.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "RoleplayPropertyMarket.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
@@ -213,16 +214,28 @@ void WorldSession::HandleGameObjectUseOpcode(WorldPackets::GameObject::GameObjUs
 
         obj->Use(GetPlayer());
     }
+    else
+        GameObjectSettingsAdapter::TryRemoteMenu(GetPlayer(), packet.Guid);
 }
 
 void WorldSession::HandleGameobjectReportUse(WorldPackets::GameObject::GameObjReportUse& packet)
 {
-    // ignore for remote control state
-    if (_player->IsCharmed())
+    if (_player->IsCharmed() || _player->IsPropertyPreview())
         return;
 
     if (GameObject* go = GetPlayer()->GetGameObjectIfCanInteractWith(packet.Guid))
     {
+        // Some client interactions only report use. QueueOpen coalesces the
+        // matching GameObject::Use and report before opening the entrance.
+        if (go->GetSpawnId() && RpsProperty::Market::IsEntrance(1, go->GetSpawnId()))
+        {
+            RpsProperty::Market::QueueOpen(_player->GetGUID(), go->GetGUID());
+            return;
+        }
+
+        if (go->GetGoType() == GAMEOBJECT_TYPE_PHASEABLE_MO && GameObjectSettingsAdapter::HandlePassiveWmoUse(_player, go))
+            return;
+
         // A mailbox gets no use packet: the client opens mail by itself.
         if (go->GetGoType() == GAMEOBJECT_TYPE_MAILBOX)
             GameObjectSettingsAdapter::HandleMailboxClick(_player, go, GameObjectSettingsAdapter::MailboxSignal::ReportedUse);
@@ -238,6 +251,8 @@ void WorldSession::HandleGameobjectReportUse(WorldPackets::GameObject::GameObjRe
 
         _player->UpdateCriteria(CriteriaType::UseGameobject, go->GetEntry());
     }
+    else
+        GameObjectSettingsAdapter::TryRemoteMenu(_player, packet.Guid);
 }
 
 void WorldSession::HandleCastSpellOpcode(WorldPackets::Spells::CastSpell& castRequest)

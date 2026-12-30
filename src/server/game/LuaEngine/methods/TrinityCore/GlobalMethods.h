@@ -9,6 +9,7 @@
 
 #include "BindingMap.h"
 #include "DB2Stores.h"
+#include "MapManager.h"
 #include "PhasingHandler.h"
 #include "RpsCombatMethods.h"
 #include "RpsConsumableMethods.h"
@@ -1795,7 +1796,7 @@ namespace LuaGlobalFunctions
         uint32 durorresptime = E->CHECKVAL<uint32>(10, 0);
 
         Map* map = eMapMgr->FindMap(mapID, instanceID);
-        if (!map)
+        if (!map || (save && MapManager::GetMapPropertyId(map)))
         {
             E->Push();
             return 1;

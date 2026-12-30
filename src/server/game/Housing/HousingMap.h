@@ -186,6 +186,7 @@ public:
     // Manual spell packet helpers — called from AddPlayerToMap and at_housing_plot AT script.
     // These spells don't exist in DB2, so CastSpell() silently fails; manual packets are required.
     void SendPlotEnterSpellPackets(Player* player, uint8 plotIndex);
+    static void SendPlotEnterSpellPackets(Player* player, AreaTrigger* plotAt, std::array<uint16, 3> const& slots, bool replaceLast);
     void SendPlotLeaveAuraRemoval(Player* player);
 
     // Retail neighborhood-map-entry aura burst: four housing-specific AURA_UPDATE+SPELL_START+SPELL_GO triples.

@@ -21,6 +21,7 @@
 #include "DB2Stores.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
+#include "Housing.h"
 #include "HousingDefines.h"
 #include "HousingMap.h"
 #include "HousingMgr.h"
@@ -64,6 +65,8 @@ void NeighborhoodMgr::Initialize()
 
 void NeighborhoodMgr::Update(uint32 diff)
 {
+    Housing::UpdatePayments();
+
     // Periodic check; spawns new public instances when existing ones fill up.
     constexpr uint32 EXPANSION_CHECK_INTERVAL = 60 * IN_MILLISECONDS;
 
@@ -242,6 +245,13 @@ void NeighborhoodMgr::DeleteNeighborhood(ObjectGuid neighborhoodGuid)
     {
         return;
     }
+
+    for (Neighborhood::Member const& member : it->second->GetMembers())
+        if (sHousingMgr.IsOwnerChanging(member.PlayerGuid))
+        {
+            TC_LOG_ERROR("housing", "District {} removal refused during a pending house transfer", neighborhoodGuid.ToString());
+            return;
+        }
 
     ObjectGuid ownerGuid = it->second->GetOwnerGuid();
 

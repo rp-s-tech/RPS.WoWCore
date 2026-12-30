@@ -97,6 +97,8 @@ namespace RoleplayCore::NobleNext
         static bool RequirePlayer(ChatHandler* handler, Player*& player)
         {
             player = handler ? handler->GetPlayer() : nullptr;
+            if (player && player->GetActivePropertyId())
+                return Fail(handler, "В доме RP-фазы и слои отключены. Для управления ими выйдите из дома.");
             if (player)
                 return true;
 

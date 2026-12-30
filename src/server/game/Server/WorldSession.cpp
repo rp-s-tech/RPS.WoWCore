@@ -16,6 +16,7 @@
  */
 
 #include "WorldSession.h"
+#include "RoleplayWorldView.h"
 #include "Account.h"
 #include "AccountMgr.h"
 #include "AuthenticationPackets.h"
@@ -325,6 +326,20 @@ void WorldSession::SendPacket(WorldPacket const* packet, bool forced /*= false*/
 #endif
 
     TC_LOG_TRACE("network.opcode", "S->C: {} {}", GetPlayerInfo(), GetOpcodeNameForLogging(static_cast<OpcodeServer>(packet->GetOpcode())));
+    // UpdateData prefixes the object bundle with a uint16 map id. The packet
+    // can be shared by ordinary viewers, so only patch a per-recipient copy.
+    if (packet->GetOpcode() == SMSG_UPDATE_OBJECT && packet->size() >= sizeof(uint16))
+    {
+        uint16 const map = packet->read<uint16>(0);
+        uint32 const clientMap = RpsWorldDecor::View::WireMap(*this, map);
+        if (clientMap != map)
+        {
+            WorldPacket projected(*packet);
+            projected.put<uint16>(0, uint16(clientMap));
+            m_Socket[conIdx]->SendPacket(projected);
+            return;
+        }
+    }
     m_Socket[conIdx]->SendPacket(*packet);
 }
 
@@ -1038,7 +1053,7 @@ void WorldSession::SendWorldRedirectNewWorld()
     TeleportLocation const& loc = player->GetTeleportDest();
 
     WorldPackets::Movement::NewWorld packet;
-    packet.MapID = loc.Location.GetMapId();
+    packet.MapID = RpsWorldDecor::View::WireMap(*this, loc.Location.GetMapId());
     packet.Loc.Pos = loc.Location;
     packet.Reason = NEW_WORLD_REDIRECT;
     packet.Counter = player->GetNewWorldCounter();
@@ -1414,6 +1429,8 @@ void WorldSession::HandleAddonRegisteredPrefixesOpcode(WorldPackets::Chat::ChatR
 
 void WorldSession::SetPlayer(Player* player)
 {
+    if (_player != player)
+        _rpsWorldDistricts.store(false, std::memory_order_relaxed);
     _player = player;
 
     // set m_GUID that can be used while player loggined and later until m_playerRecentlyLogout not reset

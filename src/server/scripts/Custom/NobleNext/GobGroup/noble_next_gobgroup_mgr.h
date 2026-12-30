@@ -12,8 +12,11 @@
 #include "noble_next_gobgroup_transform.h"
 
 #include "DatabaseEnv.h"
+#include "AsyncCallbackProcessor.h"
 
+#include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -117,7 +120,10 @@ namespace RoleplayCore::NobleNext
         static GobGroupMgr& Instance();
 
         void LoadAndValidate();
-        bool Reload(std::string& error);
+        enum class Maintenance { Reload, Preview, Cleanup };
+        using MaintenanceReply = std::function<void(std::string const& error, uint64 roots, uint64 members)>;
+        bool Maintain(Player const& actor, Maintenance action, MaintenanceReply reply, std::string& error);
+        bool MaintenancePending() const;
         void Update(uint32 diff); // poll TransactionCallback
 
         // lookups — anyGuid = root or member of a soft group
@@ -125,6 +131,8 @@ namespace RoleplayCore::NobleNext
         bool IsRoot(ObjectGuid::LowType guid) const;
         bool IsMember(ObjectGuid::LowType guid) const;
         bool IsBusy(ObjectGuid::LowType anyGuid) const;
+        bool IsStandalone(ObjectGuid::LowType spawnId) const;
+        Optional<bool> TryIsGrouped(ObjectGuid::LowType spawnId) const;
         // Returns root + members for an existing group. Used by logical phase
         // assignment to keep a spatial group in one context atomically.
         bool TryGetGroupSpawnIds(ObjectGuid::LowType anyGuid, std::vector<uint64>& outSpawnIds) const;
@@ -138,15 +146,22 @@ namespace RoleplayCore::NobleNext
         bool Create(Player* player, ObjectGuid::LowType rootGuid, std::string const& name, std::string& error);
         // Atomic in-memory publish for blueprint spawn (DB rows already committed).
         // Does not touch world/roleplay DB. update never iterates world groups.
-        bool PublishSpawnedGroup(Player* player, ObjectGuid::LowType rootGuid, std::string const& name,
+        bool PublishSpawnedGroup(uint32 accountId, ObjectGuid::LowType rootGuid, std::string const& name,
             std::vector<ObjectGuid::LowType> const& membersOrdered /* root first */,
             std::unordered_map<ObjectGuid::LowType, MemberRelativeTransform> const& relatives,
             std::string& error);
+        // The coordinator owns all GoLocks through commit and cache publication.
+        // The manager pins the exact composition against transforms and reloads.
+        bool ReserveCollectionGroup(std::vector<uint64> const& ids, bool exporting, std::string& error,
+            std::string* name = nullptr);
+        void ReleaseCollectionGroup(std::vector<uint64> const& ids);
+        bool PublishCollectionGroup(uint32 accountId, std::string const& name, std::vector<uint64> const& ids,
+            std::unordered_map<uint64, MemberRelativeTransform> const& relatives, std::string& error);
+        void WithdrawCollectionGroup(std::vector<uint64> const& ids);
         bool AddMember(ObjectGuid::LowType groupGuid, ObjectGuid::LowType memberGuid, std::string& error);
         bool RemoveMember(ObjectGuid::LowType groupGuid, ObjectGuid::LowType memberGuid, std::string& error);
         bool Dissolve(ObjectGuid::LowType groupGuid, std::string& error);
         bool DeleteFull(ObjectGuid::LowType groupGuid, bool fullForce, std::string& report);
-        bool CleanupOrphans(bool confirm, std::string& report);
 
         // info accepts any existing GO; grouped roots/members include canonical group details
         std::string BuildInfo(Player const* viewer, ObjectGuid::LowType objectGuid) const;
@@ -159,9 +174,10 @@ namespace RoleplayCore::NobleNext
         void GetListSnapshot(Player const* viewer, Optional<uint32> mapId, GobGroupListSnapshot& out) const;
         void GetNearSnapshot(Player const* player, float radius, GobGroupNearSnapshot& out) const;
         bool TryGetStatusSnapshot(ObjectGuid::LowType anyGuid, GobGroupStatusSnapshot& out, std::string& error) const;
-        uint32 ScanNear(Player* player, ObjectGuid::LowType groupGuid, float radius,
-            std::vector<ObjectGuid::LowType>& outCandidates, std::string& report) const;
-        bool AddNear(Player* player, ObjectGuid::LowType groupGuid, float radius, bool confirm, std::string& report);
+        void DiscardNearScan(uint32 accountId);
+        bool ScanNear(Player* player, ObjectGuid::LowType groupGuid, float radius, uint32& count, std::string& report);
+        bool AddNear(Player* player, ObjectGuid::LowType groupGuid, float radius, bool bypass, std::string& report,
+            std::function<void(bool, uint32)> reply);
 
         // relative sync
         bool Capture(ObjectGuid::LowType anyGuid, bool silent, std::string& error); // member or root
@@ -240,6 +256,31 @@ namespace RoleplayCore::NobleNext
         };
 
         mutable std::mutex _mutex;
+        struct CleanupPreview
+        {
+            uint32 AccountId;
+            uint32 Login;
+            std::chrono::steady_clock::time_point Expires;
+            std::vector<uint64> Roots;
+            std::vector<std::pair<uint64, uint64>> Links; // (root_guid, member_guid)
+        };
+        std::unordered_map<ObjectGuid, CleanupPreview> _cleanupPreviews;
+        AsyncCallbackProcessor<TransactionCallback> _metadataWrites;
+        std::unordered_set<ObjectGuid::LowType> _nearWrites;
+        struct CollectionWrite
+        {
+            std::vector<uint64> Ids;
+            bool Exporting = false;
+        };
+        std::unordered_map<uint64, CollectionWrite> _collectionWrites;
+        QueryCallbackProcessor _maintenanceReads;
+        bool _maintenancePending = false;
+        bool _snapshotReady = false;
+        std::unordered_set<ObjectGuid::LowType> _rejectedSpawns;
+        std::unordered_multiset<ObjectGuid::LowType> _pendingDetach;
+        bool InstallSnapshot(QueryResult const& result, bool startup, std::string& error);
+        void QueueReload(Maintenance action, MaintenanceReply reply);
+        void CommitMetadata(WorldDatabaseTransaction const& tx, std::vector<ObjectGuid::LowType> detached = {});
         std::unordered_map<ObjectGuid::LowType, GroupRecord> _groups;
         std::unordered_map<ObjectGuid::LowType, ObjectGuid::LowType> _memberToRoot;
         std::unordered_map<uint32, ObjectGuid::LowType> _activeRootByAccount;
@@ -255,15 +296,46 @@ namespace RoleplayCore::NobleNext
             bool IsRoot = false;
         };
 
+        struct NearScan
+        {
+            ObjectGuid::LowType Character;
+            uint32 Login;
+            uint32 MapId;
+            uint32 InstanceId;
+            uint64 PhaseId;
+            uint32 ViewerLayers;
+            ObjectGuid::LowType InputGuid;
+            ObjectGuid::LowType RootGuid;
+            float Radius;
+            // Compare each spawn's layer mask even when it still overlaps the viewer's.
+            using Spawn = std::pair<ObjectGuid::LowType, uint32>;
+            std::vector<Spawn> Group;
+            std::vector<Spawn> Candidates;
+            bool operator==(NearScan const&) const = default;
+        };
+        struct NearPreview
+        {
+            NearScan Scan;
+            std::chrono::steady_clock::time_point Expires;
+        };
+        std::unordered_map<uint32, NearPreview> _nearPreviews;
+        bool BuildNearScanUnlocked(Player* player, ObjectGuid::LowType groupGuid, float radius,
+            NearScan& scan, std::string& report) const;
+
         GroupRecord* FindGroup(ObjectGuid::LowType rootGuid);
         GroupRecord const* FindGroup(ObjectGuid::LowType rootGuid) const;
         bool IsBusyUnlocked(ObjectGuid::LowType rootGuid) const;
+        Optional<bool> IsGroupedUnlocked(ObjectGuid::LowType spawnId) const;
         bool HasBusyJobsUnlocked() const;
 
         // Caller already holds _mutex.
         ObjectGuid::LowType FindRootGuidUnlocked(ObjectGuid::LowType anyGuid) const;
         bool TryResolveGroupUnlocked(ObjectGuid::LowType anyGuid, ResolvedGroup& out) const;
-        bool RequireGroupUnlocked(ObjectGuid::LowType anyGuid, ResolvedGroup& out, std::string& error) const;
+        enum class GroupAccess { Composition, Pose, Inspect };
+        bool RequireGroupUnlocked(ObjectGuid::LowType anyGuid, ResolvedGroup& out, std::string& error,
+            GroupAccess access = GroupAccess::Composition) const;
+        bool PublishGroupUnlocked(uint32 accountId, std::string const& name, std::vector<uint64> const& ids,
+            std::unordered_map<uint64, MemberRelativeTransform> const& relatives, bool collection, std::string& error);
 
         static bool IsUnsupportedGo(GameObjectData const* data, std::string& reason);
         static bool IsEventManaged(ObjectGuid::LowType spawnId);

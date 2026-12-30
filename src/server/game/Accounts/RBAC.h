@@ -932,6 +932,18 @@ enum RBACPermissions
     RBAC_PERM_COMMAND_RP_PHASE_LAYER_PLAYER                 = 3101,
     RBAC_PERM_COMMAND_RP_PHASE_LAYER_SPAWN                  = 3102,
 
+    RBAC_PERM_COMMAND_RPS_HOME                              = 3103,
+    RBAC_PERM_RPS_PROPERTY_ROUTES                           = 3104,
+    RBAC_PERM_RPS_PROPERTY_FINANCE                          = 3105,
+    RBAC_PERM_RPS_PROPERTY_VISIT                            = 3106,
+    RBAC_PERM_RPS_PROPERTY_LEAVE                            = 3107,
+    RBAC_PERM_RPS_PROPERTY_GRANT                            = 3108,
+    RBAC_PERM_RPS_PROPERTY_SET_ENTRY                        = 3110,
+    RBAC_PERM_COMMAND_WORLDDECOR_TRANSFER                   = 3111,
+    RBAC_PERM_COMMAND_WORLDDECOR_BUILD                      = 3112,
+    RBAC_PERM_COMMAND_WORLDDECOR_CONVERT                    = 3115,
+    RBAC_PERM_COMMAND_WORLDDECOR_EDITGO                     = 3116,
+
     RBAC_PERM_MAX
 };
 

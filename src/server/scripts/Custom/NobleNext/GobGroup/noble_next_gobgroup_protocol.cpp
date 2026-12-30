@@ -30,9 +30,17 @@ namespace
         uint32 RbacId;
     };
 
-    // GobGroup leaf IDs 3008–3030 — effective gate is RBAC only (no staff gate).
+    // Chat and the group panel share this RBAC snapshot. Command handlers still
+    // check the current permissions, target, phase and other operation constraints.
     CapEntry const kGobGroupCaps[] =
     {
+        { "movego",                     rbac::RBAC_PERM_COMMAND_GM_INGAME },
+        { "gobject.check",              rbac::RBAC_PERM_COMMAND_GOBJECT_TARGET },
+        { "rps.phase.layer",            rbac::RBAC_PERM_COMMAND_RP_PHASE_LAYER },
+        { "go.gameobject",              rbac::RBAC_PERM_COMMAND_GO },
+        { "gobject.add",                rbac::RBAC_PERM_COMMAND_GOBJECT_ADD },
+        { "gobject.activate",           rbac::RBAC_PERM_COMMAND_GOBJECT_ACTIVATE },
+        { "gobject.delete",             rbac::RBAC_PERM_COMMAND_GOBJECT_DELETE },
         { "gobject.group",              rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP },
         { "gobject.group.capabilities", rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_CAPABILITIES },
         { "gobject.group.help",         rbac::RBAC_PERM_COMMAND_GOBJECT_GROUP_HELP },
@@ -365,13 +373,16 @@ void SendBlueprintInfo(Player* player, GobBlueprintRecord const& record)
             part.Id, typeName, EscapeField(part.Label), part.SourceRootGuid));
     }
 
-    // MEMBER|id|partId|sort|isRoot|entry
+    // Keep the original field positions. A size of -1 uses the GO template's size.
     for (GobBlueprintMember const& member : record.Members)
     {
-        SendRaw(player, Trinity::StringFormat("BLUEPRINT_INFO_MEMBER|{}|{}|{}|{}|{}",
-            member.Id, member.PartId, member.SortOrder, member.IsRoot ? 1 : 0, member.Entry));
+        SendRaw(player, Trinity::StringFormat("BLUEPRINT_INFO_MEMBER|{}|{}|{}|{}|{}|{}",
+            member.Id, member.PartId, member.SortOrder, member.IsRoot ? 1 : 0, member.Entry,
+            member.Entry ? member.Size : -1.0f));
     }
-    SendRaw(player, Trinity::StringFormat("BLUEPRINT_INFO_END|{}", EscapeField(record.Key())));
+    // Append fixed-size metadata here so the variable-length INFO header does not grow.
+    SendRaw(player, Trinity::StringFormat("BLUEPRINT_INFO_END|{}|{}|{}", EscapeField(record.Key()),
+        uint32(record.TransformVersion), GobBlueprintMgr::HierarchyEnabled() ? 1 : 0));
 }
 
 void SendBlueprintResult(Player* player, std::string_view verb, std::string_view status, std::string_view detail)

@@ -12,6 +12,7 @@ void AddSC_NobleNextGobGroupCommands();
 void AddSC_NobleNextGobGroupScripts();
 void AddSC_NobleNextGobBlueprintCommands();
 void AddSC_NobleNextGobBlueprintScripts();
+void AddSC_NobleNextProperties();
 void AddSC_NobleNextRoleplayPhaseCommands();
 void AddSC_NobleNextRoleplayPhaseProtocol();
 void AddSC_NobleNextCoreCommands();
@@ -39,6 +40,7 @@ void AddSC_NobleNextScripts()
     AddSC_NobleNextGobGroupScripts();
     AddSC_NobleNextGobBlueprintCommands();
     AddSC_NobleNextGobBlueprintScripts();
+    AddSC_NobleNextProperties();
     AddSC_NobleNextRoleplayPhaseCommands();
     AddSC_NobleNextRoleplayPhaseProtocol();
     AddSC_NobleNextCoreCommands();

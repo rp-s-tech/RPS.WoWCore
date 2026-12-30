@@ -46,6 +46,25 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "RealmList.h"
+#include "RoleplayCollectionCatalog.h"
+#include "RoleplayCollectionGuestEditor.h"
+#include "RoleplayCollectionGuestMirror.h"
+#include "RoleplayCollectionGuestPackets.h"
+#include "RoleplayCollectionGuestStorage.h"
+#include "RoleplayCollectionHomeGuard.h"
+#include "RoleplayCollectionHomePackets.h"
+#include "RoleplayHousingResult.h"
+#include "RoleplayNativeDyePayment.h"
+#include "RoleplayProperty.h"
+#include "RoleplayPropertyMarket.h"
+#include "RoleplayWorldDecor.h"
+#include "RoleplayWorldDecorActions.h"
+#include "RoleplayWorldDecorRender.h"
+#include "RoleplayWorldPlot.h"
+#include "RoleplayWorldPlotMap.h"
+#include "RoleplayWorldPlotMirror.h"
+#include "RoleplayWorldView.h"
+#include "SpellAuraEffects.h"
 #include "SocialMgr.h"
 #include "Spell.h"
 #include "SpellAuraDefines.h"
@@ -68,9 +87,26 @@ namespace
 
         Map* map = player->GetMap();
 
-        // Interior instances are per-owner; houses belong to the account (buyer may be a sibling character).
+        // A character may own several properties. Never authorize by owner alone, including
+        // while transferring between maps, when the session and map can name different houses.
+        if (housing->GetPropertyId() != player->GetActivePropertyId())
+            return false;
+
         if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(map))
-            return interiorMap->GetOwnerGuid() == housing->GetOwnerGuid() && interiorMap->IsHouseOwnerAccount(player);
+        {
+            if (interiorMap->GetPropertyId() != housing->GetPropertyId() || interiorMap->GetOwnerGuid() != housing->GetOwnerGuid())
+                return false;
+
+            if (housing->GetPropertyId())
+                return !player->IsPropertyGuest() && player->HasValidPropertyVisit() && !player->IsBeingTeleported()
+                    && housing->GetOwnerGuid() == player->GetGUID() && housing->GetPropertyMapId() == map->GetId()
+                    && (!RpsProperty::Market::Enabled() || RpsProperty::Market::CanEdit(*player, housing->GetPropertyId()));
+
+            return interiorMap->IsHouseOwnerAccount(player);
+        }
+
+        if (housing->GetPropertyId())
+            return false;
 
         // Exterior: the player must stand on their own occupied plot, and it must be this house.
         if (HousingMap* housingMap = dynamic_cast<HousingMap*>(map))
@@ -92,6 +128,86 @@ namespace
         }
 
         return false;
+    }
+
+    // A fixed WMO has no editable floor plan. Decor remains editable on both maps.
+    bool PlayerCanEditLayout(Player* player, Housing const* housing, bool leaving = false)
+    {
+        return PlayerCanEditHousing(player, housing)
+            && (leaving || !RpsCollection::HomeGuard::Pending(*housing))
+            && (!housing->GetPropertyId() || housing->GetPropertyMapId() == HOUSE_INTERIOR_MAP_ID);
+    }
+
+    // Guest snapshots are read-only and have no attached Player, even during a preview.
+    Housing const* GetVisitedProperty(Player const* player)
+    {
+        uint64 const id = player->GetActivePropertyId();
+        if (!id || !player->IsPropertyGuest() || !player->HasValidPropertyVisit() || player->IsBeingTeleported()
+            || MapManager::GetMapPropertyId(player->FindMap()) != id)
+            return nullptr;
+
+        Housing const* snapshot = player->GetGuestPropertyScene(id);
+        if (!snapshot || snapshot->GetPropertyId() != id || snapshot->GetPropertyMapId() != player->GetMapId())
+            return nullptr;
+        return snapshot;
+    }
+
+    Housing* GetNeighborhoodHouse(Player* player)
+    {
+        return player->GetActivePropertyId() || RpsWorldDecor::Active(*player) ? nullptr : player->GetHousing();
+    }
+
+    // A direct self update runs outside Map::SendObjectUpdates. For RPS editors
+    // the player can leave the map in this same tick. Dequeue before clearing
+    // m_objectUpdated, or RemoveFromWorld can no longer remove the pending entry.
+    void FinishHousingPlayerUpdate(Player* player)
+    {
+        // Stop and property detach can already have discarded the active ID.
+        player->ClearUpdateMask(RpsWorldDecor::EnabledForWorld() || RpsProperty::Enabled());
+    }
+
+    void ClearDecorEditorFlags(Player* player, bool worldPlot)
+    {
+        RpsCollection::HomePackets::EndEditor(*player);
+
+        // A world editor can be interrupted by a spell that still applies after exit.
+        if (!worldPlot || (!player->HasAuraType(SPELL_AURA_MOD_PACIFY) && !player->HasAuraType(SPELL_AURA_MOD_PACIFY_SILENCE)))
+            player->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
+        if (!worldPlot || !player->HasAuraType(SPELL_AURA_MOD_NO_ACTIONS))
+            player->RemoveUnitFlag2(UNIT_FLAG2_NO_ACTIONS);
+        int32 mask = 0;
+        if (worldPlot)
+            for (AuraType type : { SPELL_AURA_MOD_SILENCE, SPELL_AURA_MOD_PACIFY_SILENCE })
+                for (AuraEffect const* effect : player->GetAuraEffectsByType(type))
+                    mask |= effect->GetMiscValue();
+        player->ReplaceAllSilencedSchoolMask(SpellSchoolMask(mask));
+    }
+
+    // A plot owner may currently be editing a different house that has no neighborhood.
+    Housing const* GetPlotOwnerHouse(Player* owner, ObjectGuid houseGuid = ObjectGuid::Empty)
+    {
+        if (owner->GetActivePropertyId())
+            return houseGuid.IsEmpty() ? owner->GetHousingByOwner(owner->GetGUID()) : owner->GetHousingByHouseGuid(houseGuid);
+        return owner->GetHousing();
+    }
+
+    WorldPackets::Housing::JamCliHouse BuildHouseInfo(Housing const* housing)
+    {
+        WorldPackets::Housing::JamCliHouse house;
+        house.OwnerGUID = housing->GetOwnerGuid();
+        house.HouseGUID = housing->GetHouseGuid();
+        house.NeighborhoodGUID = housing->GetNeighborhoodGuid();
+        house.HouseSettingFlags = housing->GetSettingsFlags();
+        house.PlotIndex = housing->GetPlotIndex();
+        return house;
+    }
+
+    void AppendActiveProperty(Player* player, WorldPackets::Housing::HousingSvcsGetPlayerHousesInfoResponse& response)
+    {
+        // The temporary world plot is a current editing context, never a travel destination.
+        if (uint64 propertyId = player->GetActivePropertyId())
+            if (Housing const* active = player->GetHousingByPropertyId(propertyId); PlayerCanEditHousing(player, active))
+                response.Houses.push_back(BuildHouseInfo(active));
     }
 
     struct StairHalfCell
@@ -127,10 +243,10 @@ namespace
     }
 
     // Despawns everything, frees the plot, drops membership and deletes rows; returns the destroyed house GUID.
-    ObjectGuid DestroyPlayerHousing(Player* player)
+    ObjectGuid DestroyPlayerHousing(Player* player, ObjectGuid committedHouse = ObjectGuid::Empty)
     {
-        Housing const* housing = player->GetHousing();
-        if (!housing)
+        Housing const* housing = committedHouse.IsEmpty() ? player->GetHousing() : player->GetHousingByHouseGuid(committedHouse);
+        if (!housing || (committedHouse.IsEmpty() && housing->NativeMutationBlocked()))
             return ObjectGuid::Empty;
 
         ObjectGuid houseGuid = housing->GetHouseGuid();
@@ -158,6 +274,8 @@ namespace
         if (plotIndex != INVALID_PLOT_INDEX)
         {
             HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap());
+            if (housingMap && housingMap->GetNeighborhood() != neighborhood)
+                housingMap = nullptr;
             if (!housingMap && worldMapId)
                 housingMap = dynamic_cast<HousingMap*>(sMapMgr->FindMap(worldMapId, neighborhoodInstance));
 
@@ -175,7 +293,7 @@ namespace
         if (plotIndex != INVALID_PLOT_INDEX && worldMapId)
         {
             if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(
-                    sMapMgr->FindMap(HOUSE_INTERIOR_MAP_ID, ownerGuid.GetCounter())))
+                    sMapMgr->FindMap(HOUSE_INTERIOR_MAP_ID, ownerGuid.GetCounter())); interiorMap && !interiorMap->GetPropertyId())
             {
                 NeighborhoodPlotData const* exitPlot = nullptr;
                 for (NeighborhoodPlotData const* plotData : sHousingMgr.GetPlotsForMap(neighborhood->GetNeighborhoodMapID()))
@@ -211,11 +329,10 @@ namespace
             }
         }
 
-        if (neighborhood)
-            // EvictPlayer sends the remaining members the new roster.
+        if (neighborhood && committedHouse.IsEmpty())
             neighborhood->EvictPlayer(player->GetGUID());
 
-        player->DeleteHousing(neighborhoodGuid);
+        player->DeleteHousing(neighborhoodGuid, !committedHouse.IsEmpty());
 
         // The seller may have no member row here, so refresh their mirror copy explicitly.
         if (neighborhood)
@@ -326,7 +443,7 @@ namespace
     void RefreshInteriorRoomVisuals(Player* player, Housing* housing)
     {
         HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(player->GetMap());
-        if (!interiorMap)
+        if (!interiorMap || interiorMap->GetPropertyId() != housing->GetPropertyId() || housing->IsCustomPropertyInterior())
             return;
 
         // The house's neighborhood decides the theme: an Alliance character in the account's Horde house sees Horde rooms
@@ -334,6 +451,8 @@ namespace
 
         interiorMap->DespawnAllRoomMeshObjects();
         interiorMap->SpawnRoomMeshObjects(housing, faction);
+        if (housing->GetPropertyId())
+            interiorMap->SpawnInteriorDecor(housing);
     }
 
     // Bitmask of HousingWarningFlag reasons if restrictions apply.
@@ -375,7 +494,7 @@ void WorldSession::HandleHouseExteriorSetHousePosition(WorldPackets::Housing::Ho
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HouseExteriorSetHousePositionResponse response;
@@ -470,7 +589,7 @@ void WorldSession::HandleHouseExteriorLock(WorldPackets::Housing::HouseExteriorL
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HouseExteriorLockResponse response;
@@ -513,6 +632,17 @@ void WorldSession::LeaveHouseInterior()
     Player* player = GetPlayer();
     if (!player)
         return;
+
+    // The editor never entered an interior. Leave both the plot and any
+    // real account house untouched when the client sends a leave request.
+    if (RpsWorldDecor::EnabledForWorld() && RpsWorldDecor::Active(*player))
+        return;
+
+    if (player->GetActivePropertyId())
+    {
+        player->LeaveProperty();
+        return;
+    }
 
     // A visitor may not own housing; own housing is only used for the HouseStatus emission.
     Housing* housing = player->GetHousing();
@@ -665,8 +795,11 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
     if (!player)
         return;
 
+    if (RpsCollection::GuestEditor::Handle(*player, housingDecorSetEditMode.Active))
+        return;
+    bool const worldPlot = RpsWorldDecor::Active(*player);
     Housing* housing = player->GetHousing();
-    if (!housing)
+    if (!worldPlot && !housing)
     {
         TC_LOG_ERROR("housing", "HandleHousingDecorSetEditMode: GetHousing() returned null for player {}",
             player->GetGUID().ToString());
@@ -677,7 +810,8 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
     }
 
     // Entering edit mode requires ownership; leaving is always allowed so a visitor can't get stuck.
-    if (housingDecorSetEditMode.Active && !PlayerCanEditHousing(player, housing))
+    if (worldPlot ? !RpsWorldDecor::SetEditor(*player, housingDecorSetEditMode.Active)
+                  : housingDecorSetEditMode.Active && !PlayerCanEditHousing(player, housing))
     {
         WorldPackets::Housing::HousingDecorSetEditModeResponse response;
         response.Result = HOUSING_RESULT_NOT_ON_OWNED_PLOT;
@@ -692,7 +826,7 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
         TC_LOG_ERROR("housing", "HandleHousingDecorSetEditMode: PlayerHouseInfoComponentData NOT initialized for player {}",
             player->GetGUID().ToString());
         WorldPackets::Housing::HousingDecorSetEditModeResponse response;
-        response.HouseGuid = housing->GetHouseGuid();
+        response.HouseGuid = worldPlot ? RpsWorldDecor::Render::HouseGuid(player->GetGUID().GetCounter()) : housing->GetHouseGuid();
         response.BNetAccountGuid = GetBattlenetAccountGUID();
         response.Result = HOUSING_RESULT_HOUSE_NOT_FOUND;
         SendPacket(response.Write());
@@ -700,10 +834,11 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
     }
 
     // Set edit mode via UpdateField - the client needs both the UpdateField change AND the SMSG response
-    housing->SetEditorMode(targetMode);
+    if (!worldPlot)
+        housing->SetEditorMode(targetMode);
 
     WorldPackets::Housing::HousingDecorSetEditModeResponse response;
-    response.HouseGuid = housing->GetHouseGuid();
+    response.HouseGuid = worldPlot ? RpsWorldDecor::Render::HouseGuid(player->GetGUID().GetCounter()) : housing->GetHouseGuid();
     response.BNetAccountGuid = GetBattlenetAccountGUID();
     response.Result = HOUSING_RESULT_SUCCESS;
 
@@ -738,17 +873,22 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
         player->ReplaceAllSilencedSchoolMask(SPELL_SCHOOL_MASK_ALL);
 
         // 4. Re-populate FHousingStorage_C on every entry; the client may clear its decor list on exit.
-        housing->ResetStoragePopulated();
-        housing->PopulateCatalogStorageEntries();
-
-        // 4b. Refresh budget values alongside the storage data.
-        housing->SyncUpdateFields();
+        if (worldPlot)
+            RpsWorldDecor::RefreshStorage(*player, false);
+        else
+        {
+            housing->ResetStoragePopulated();
+            housing->PopulateCatalogStorageEntries();
+            RpsCollection::HomePackets::RefreshCatalog(*player, *housing);
+            housing->SyncUpdateFields();
+        }
 
         // 5. Send Player + Account + HousingPlayerHouseEntity in a SINGLE SMSG_UPDATE_OBJECT
         // (masks must be built explicitly; SendUpdateToPlayer is const).
         {
             player->BuildUpdateChangesMask();
-            GetBattlenetAccount().BuildUpdateChangesMask();
+            if (!worldPlot)
+                GetBattlenetAccount().BuildUpdateChangesMask();
             GetHousingPlayerHouseEntity().BuildUpdateChangesMask();
 
             UpdateData updateData(player->GetMapId());
@@ -809,8 +949,9 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
             player->SendDirectMessage(&updatePacket);
 
             // Clear masks and _updateObjects to avoid a duplicate VALUES_UPDATE next tick.
-            player->ClearUpdateMask(false);
-            GetBattlenetAccount().ClearUpdateMask(true);
+            FinishHousingPlayerUpdate(player);
+            if (!worldPlot)
+                GetBattlenetAccount().ClearUpdateMask(true);
             GetHousingPlayerHouseEntity().ClearUpdateMask(true);
         }
 
@@ -847,9 +988,7 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
         }
 
         // 2. Clear unit flags set during edit mode enter
-        player->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
-        player->RemoveUnitFlag2(UNIT_FLAG2_NO_ACTIONS);
-        player->ReplaceAllSilencedSchoolMask(SpellSchoolMask(0));
+        ClearDecorEditorFlags(player, worldPlot);
 
         // 3. Send the edit mode response (empty AllowedEditor = exit)
         SendPacket(response.Write());
@@ -864,11 +1003,12 @@ void WorldSession::HandleHousingDecorSetEditMode(WorldPackets::Housing::HousingD
             updateData.BuildPacket(&updatePacket);
             player->SendDirectMessage(&updatePacket);
 
-            player->ClearUpdateMask(false);
+            FinishHousingPlayerUpdate(player);
         }
 
         // Clear Account dirty state or the next tick sends a stale VALUES_UPDATE the client rejects.
-        GetBattlenetAccount().ClearUpdateMask(true);
+        if (!worldPlot)
+            GetBattlenetAccount().ClearUpdateMask(true);
         GetHousingPlayerHouseEntity().ClearUpdateMask(true);
 
     }
@@ -889,12 +1029,23 @@ void WorldSession::HandleHousingDecorPlace(WorldPackets::Housing::HousingDecorPl
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (player->GetActivePropertyId() && RpsCollection::HousingCatalogEnabled())
+    {
+        ObjectGuid const guid = housingDecorPlace.DecorGuid;
+        auto const* stored = GetBattlenetAccount().m_housingStorageData->Decor.Get(guid);
+        TC_LOG_DEBUG("housing", "RPS home PLACE incoming: player={} property={} entry={} id={} offer={} account={} free={} collection={}",
+            player->GetGUID().GetCounter(), player->GetActivePropertyId(), uint32(guid.GetRawValue(1)), guid.GetRawValue(0),
+            RpsCollection::Catalog::IsOffer(guid), bool(stored), stored && (*stored->HouseGUID).IsEmpty(),
+            stored && *stored->SourceValue == RpsCollection::HomeScene::Source);
+    }
+    if (RpsWorldDecor::Actions::Place(*player, housingDecorPlace))
+        return;
 
     Housing* housing = player->GetHousing();
     if (!housing)
     {
         WorldPackets::Housing::HousingDecorPlaceResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -905,7 +1056,7 @@ void WorldSession::HandleHousingDecorPlace(WorldPackets::Housing::HousingDecorPl
         WorldPackets::Housing::HousingDecorPlaceResponse response;
         response.PlayerGuid = player->GetGUID();
         response.DecorGuid = housingDecorPlace.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
         SendPacket(response.Write());
         return;
     }
@@ -916,7 +1067,23 @@ void WorldSession::HandleHousingDecorPlace(WorldPackets::Housing::HousingDecorPl
         WorldPackets::Housing::HousingDecorPlaceResponse response;
         response.PlayerGuid = player->GetGUID();
         response.DecorGuid = housingDecorPlace.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_TOO_MANY_REQUESTS);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_TOO_MANY_REQUESTS);
+        SendPacket(response.Write());
+        return;
+    }
+
+    if (RpsCollection::HomePackets::Handle(*player, *housing, housingDecorPlace))
+        return;
+
+    // Inventory reconciliation can hide surplus copies. A syntactically valid
+    // but unpublished slot is not a client placement offer.
+    if (housing->TracksNativeDyes() && std::ranges::none_of(GetBattlenetAccount().GetHousingDecorStorageEntries(),
+        [&](auto const& entry) { return entry.first == housingDecorPlace.DecorGuid && entry.second.IsEmpty(); }))
+    {
+        WorldPackets::Housing::HousingDecorPlaceResponse response;
+        response.PlayerGuid = player->GetGUID();
+        response.DecorGuid = housingDecorPlace.DecorGuid;
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE);
         SendPacket(response.Write());
         return;
     }
@@ -932,7 +1099,7 @@ void WorldSession::HandleHousingDecorPlace(WorldPackets::Housing::HousingDecorPl
             WorldPackets::Housing::HousingDecorPlaceResponse response;
             response.PlayerGuid = player->GetGUID();
             response.DecorGuid = housingDecorPlace.DecorGuid;
-            response.Result = static_cast<uint8>(HOUSING_RESULT_DECOR_NOT_FOUND);
+            response.Result = RpsHousing::WireResult(HOUSING_RESULT_DECOR_NOT_FOUND);
             SendPacket(response.Write());
             return;
         }
@@ -959,7 +1126,9 @@ void WorldSession::HandleHousingDecorPlace(WorldPackets::Housing::HousingDecorPl
     // Empty RoomGuid on the interior map: the room whose footprint contains the drop
     // position - "first visual room" mislabels cross-room drops and skews stacked-decor yaw.
     ObjectGuid roomGuid = housingDecorPlace.RoomGuid;
-    if (roomGuid.IsEmpty() && dynamic_cast<HouseInteriorMap*>(player->GetMap()))
+    if (roomGuid.IsEmpty() && housing->IsCustomPropertyInterior())
+        roomGuid = housing->GetEntryHallRoomGuid(); // One logical room, including the custom WMO floor.
+    else if (roomGuid.IsEmpty() && dynamic_cast<HouseInteriorMap*>(player->GetMap()))
     {
         roomGuid = housing->FindRoomGuidAtPosition(
             housingDecorPlace.Position.Pos.GetPositionX(),
@@ -978,10 +1147,24 @@ void WorldSession::HandleHousingDecorPlace(WorldPackets::Housing::HousingDecorPl
             }
     }
     
+    if (housing->TracksNativeDyes())
+    {
+        RpsCollection::NativeDyes::Place(*player, *housing, housingDecorPlace.DecorGuid, [&](Housing& draft)
+        {
+            return draft.PlaceDecorWithGuid(housingDecorPlace.DecorGuid, decorEntryId,
+                posX, posY, posZ, rotX, rotY, rotZ, rotW, roomGuid, housingDecorPlace.Scale,
+                DecorStackParentFrom(housingDecorPlace.AttachParentGuid));
+        });
+        return;
+    }
+
     HousingResult result = housing->PlaceDecorWithGuid(housingDecorPlace.DecorGuid, decorEntryId,
         posX, posY, posZ, rotX, rotY, rotZ, rotW, roomGuid, housingDecorPlace.Scale,
         DecorStackParentFrom(housingDecorPlace.AttachParentGuid));
 
+    if (housing->IsCustomPropertyInterior())
+        TC_LOG_INFO("housing", "RPS WMO: placement property {} room {} at ({}, {}, {}) result {}",
+            housing->GetPropertyId(), roomGuid.ToString(), posX, posY, posZ, result);
     TC_LOG_ERROR("housing", "[StorageFlow] place: player {} entry {} guid {} -> result {}",
         player->GetGUID().ToString(), decorEntryId, housingDecorPlace.DecorGuid.ToString(), result);
 
@@ -990,7 +1173,7 @@ void WorldSession::HandleHousingDecorPlace(WorldPackets::Housing::HousingDecorPl
     response.PlayerGuid = player->GetGUID();
     response.Field_09 = 0;
     response.DecorGuid = housingDecorPlace.DecorGuid;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 
     // THEN spawn the MeshObject + update Account entity
@@ -1016,13 +1199,15 @@ void WorldSession::HandleHousingDecorMove(WorldPackets::Housing::HousingDecorMov
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (RpsCollection::GuestPackets::Handle(*player, housingDecorMove) || RpsWorldDecor::Actions::Move(*player, housingDecorMove))
+        return;
 
     Housing* housing = player->GetHousing();
     if (!housing)
     {
         WorldPackets::Housing::HousingDecorMoveResponse response;
         response.PlayerGuid = player->GetGUID();
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -1033,7 +1218,7 @@ void WorldSession::HandleHousingDecorMove(WorldPackets::Housing::HousingDecorMov
         WorldPackets::Housing::HousingDecorMoveResponse response;
         response.PlayerGuid = player->GetGUID();
         response.DecorGuid = housingDecorMove.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
         SendPacket(response.Write());
         return;
     }
@@ -1044,10 +1229,13 @@ void WorldSession::HandleHousingDecorMove(WorldPackets::Housing::HousingDecorMov
         WorldPackets::Housing::HousingDecorMoveResponse response;
         response.PlayerGuid = player->GetGUID();
         response.DecorGuid = housingDecorMove.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_TOO_MANY_REQUESTS);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_TOO_MANY_REQUESTS);
         SendPacket(response.Write());
         return;
     }
+
+    if (RpsCollection::HomePackets::Handle(*player, *housing, housingDecorMove))
+        return;
 
     // Client sends Euler angles (via TaggedPosition<XYZ> Rotation) - convert to quaternion
     float yaw = housingDecorMove.Rotation.Pos.GetPositionX();
@@ -1082,11 +1270,15 @@ void WorldSession::HandleHousingDecorMove(WorldPackets::Housing::HousingDecorMov
     bool const attachmentChanged = result == HOUSING_RESULT_SUCCESS
         && previousParent != DecorStackParentFrom(housingDecorMove.AttachParentGuid);
     if (attachmentChanged)
+    {
         if (auto const* placedDecor = housing->GetPlacedDecor(housingDecorMove.DecorGuid))
+        {
             if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(player->GetMap()))
                 interiorMap->UpdateDecorAttachment(*placedDecor);
             else if (HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap()))
                 housingMap->UpdateDecorAttachment(housing->GetPlotIndex(), *placedDecor);
+        }
+    }
 
     // Update decor MeshObject position + scale on the map
     if (result == HOUSING_RESULT_SUCCESS)
@@ -1118,7 +1310,7 @@ void WorldSession::HandleHousingDecorMove(WorldPackets::Housing::HousingDecorMov
     WorldPackets::Housing::HousingDecorMoveResponse response;
     response.PlayerGuid = player->GetGUID();
     response.DecorGuid = housingDecorMove.DecorGuid;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 }
 
@@ -1127,13 +1319,15 @@ void WorldSession::HandleHousingDecorRemove(WorldPackets::Housing::HousingDecorR
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (RpsWorldDecor::Actions::Remove(*player, housingDecorRemove))
+        return;
 
     Housing* housing = player->GetHousing();
     if (!housing)
     {
         WorldPackets::Housing::HousingDecorRemoveResponse response;
         response.DecorGuid = housingDecorRemove.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -1143,7 +1337,7 @@ void WorldSession::HandleHousingDecorRemove(WorldPackets::Housing::HousingDecorR
     {
         WorldPackets::Housing::HousingDecorRemoveResponse response;
         response.DecorGuid = housingDecorRemove.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
         SendPacket(response.Write());
         return;
     }
@@ -1153,14 +1347,22 @@ void WorldSession::HandleHousingDecorRemove(WorldPackets::Housing::HousingDecorR
     {
         WorldPackets::Housing::HousingDecorRemoveResponse response;
         response.DecorGuid = housingDecorRemove.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_TOO_MANY_REQUESTS);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_TOO_MANY_REQUESTS);
         SendPacket(response.Write());
         return;
     }
 
+    if (RpsCollection::HomePackets::Handle(*player, *housing, housingDecorRemove))
+        return;
+
     // Capture plotIndex and source info before RemoveDecor (which erases the placed entry)
     uint8 plotIndex = housing->GetPlotIndex();
     ObjectGuid decorGuid = housingDecorRemove.DecorGuid;
+    if (housing->TracksNativeDyes())
+    {
+        RpsCollection::NativeDyes::Remove(*player, *housing, decorGuid);
+        return;
+    }
     uint8 removedSourceType = DECOR_SOURCE_STANDARD;
     std::string removedSourceValue;
     uint32 removedEntryId = 0;
@@ -1194,19 +1396,22 @@ void WorldSession::HandleHousingDecorRemove(WorldPackets::Housing::HousingDecorR
         // RemoveDecor already dropped the placed entries; the refunded copies re-enter storage
         // under synthetic GUIDs of the owner's band - real-GUID entries would never be consumed
         // again and haunt the chest as unplaceable ghosts.
-        Battlenet::Account& account = GetBattlenetAccount();
-
-        if (removedEntryId)
-            housing->ReturnStorageEntryToAccount(removedEntryId, removedSourceType, removedSourceValue);
-        for (auto const& child : removedChildren)
-            housing->ReturnStorageEntryToAccount(child.DecorEntryId, child.SourceType, child.SourceValue);
-        account.SendUpdateToPlayer(player);
+        if (housing->TracksNativeDyes())
+            housing->PopulateCatalogStorageEntries();
+        else
+        {
+            if (removedEntryId)
+                housing->ReturnStorageEntryToAccount(removedEntryId, removedSourceType, removedSourceValue);
+            for (auto const& child : removedChildren)
+                housing->ReturnStorageEntryToAccount(child.DecorEntryId, child.SourceType, child.SourceValue);
+            GetBattlenetAccount().SendUpdateToPlayer(player);
+        }
     }
 
     WorldPackets::Housing::HousingDecorRemoveResponse response;
     response.DecorGuid = decorGuid;
     // UnkGUID and Field_13 stay at defaults (empty/0)
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 }
 
@@ -1215,6 +1420,8 @@ void WorldSession::HandleHousingDecorLock(WorldPackets::Housing::HousingDecorLoc
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (RpsCollection::GuestPackets::Handle(*player, housingDecorLock) || RpsWorldDecor::Actions::Lock(*player, housingDecorLock))
+        return;
 
     Housing* housing = player->GetHousing();
     if (!housing)
@@ -1222,7 +1429,7 @@ void WorldSession::HandleHousingDecorLock(WorldPackets::Housing::HousingDecorLoc
         WorldPackets::Housing::HousingDecorLockResponse response;
         response.DecorGuid = housingDecorLock.DecorGuid;
         response.PlayerGuid = player->GetGUID();
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -1233,19 +1440,23 @@ void WorldSession::HandleHousingDecorLock(WorldPackets::Housing::HousingDecorLoc
         WorldPackets::Housing::HousingDecorLockResponse response;
         response.DecorGuid = housingDecorLock.DecorGuid;
         response.PlayerGuid = player->GetGUID();
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
         SendPacket(response.Write());
         return;
     }
 
-    // Use client's requested lock state (not toggle)
+    if (RpsCollection::HomePackets::Handle(*player, *housing, housingDecorLock))
+        return;
+
+    // An UNLOCK can race the placement ACK or follow the removal ACK.
+    // Only the native writer can match that absent GUID to this login.
     Housing::PlacedDecor const* decor = housing->GetPlacedDecor(housingDecorLock.DecorGuid);
-    if (!decor)
+    if (!decor && (housingDecorLock.Locked || !housing->TracksNativeDyes()))
     {
         WorldPackets::Housing::HousingDecorLockResponse response;
         response.DecorGuid = housingDecorLock.DecorGuid;
         response.PlayerGuid = player->GetGUID();
-        response.Result = static_cast<uint8>(HOUSING_RESULT_DECOR_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_DECOR_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -1255,7 +1466,7 @@ void WorldSession::HandleHousingDecorLock(WorldPackets::Housing::HousingDecorLoc
     WorldPackets::Housing::HousingDecorLockResponse response;
     response.DecorGuid = housingDecorLock.DecorGuid;
     response.PlayerGuid = player->GetGUID();
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     response.Locked = (result == HOUSING_RESULT_SUCCESS) && housingDecorLock.Locked;
     response.Field_17 = true;
     SendPacket(response.Write());
@@ -1267,12 +1478,15 @@ void WorldSession::HandleHousingDecorSetDyeSlots(WorldPackets::Housing::HousingD
     if (!player)
         return;
 
+    if (RpsWorldDecor::Actions::Dye(*player, housingDecorSetDyeSlots))
+        return;
+
     Housing* housing = player->GetHousing();
     if (!housing)
     {
         WorldPackets::Housing::HousingDecorSystemSetDyeSlotsResponse response;
         response.DecorGuid = housingDecorSetDyeSlots.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
@@ -1282,10 +1496,14 @@ void WorldSession::HandleHousingDecorSetDyeSlots(WorldPackets::Housing::HousingD
     {
         WorldPackets::Housing::HousingDecorSystemSetDyeSlotsResponse response;
         response.DecorGuid = housingDecorSetDyeSlots.DecorGuid;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
         SendPacket(response.Write());
         return;
     }
+
+    if (RpsCollection::HomePackets::Handle(*player, *housing, housingDecorSetDyeSlots)
+        || RpsCollection::NativeDyes::Handle(*player, *housing, housingDecorSetDyeSlots, PlayerCanEditHousing))
+        return;
 
     std::array<uint32, MAX_HOUSING_DYE_SLOTS> dyeSlots = {};
     for (size_t i = 0; i < housingDecorSetDyeSlots.DyeColorID.size() && i < MAX_HOUSING_DYE_SLOTS; ++i)
@@ -1305,7 +1523,7 @@ void WorldSession::HandleHousingDecorSetDyeSlots(WorldPackets::Housing::HousingD
 
     WorldPackets::Housing::HousingDecorSystemSetDyeSlotsResponse response;
     response.DecorGuid = housingDecorSetDyeSlots.DecorGuid;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 
 }
@@ -1317,16 +1535,21 @@ void WorldSession::HandleHousingDecorDeleteFromStorage(WorldPackets::Housing::Ho
         return;
 
     Housing* housing = player->GetHousing();
-    if (!housing)
+    if (RpsWorldDecor::Active(*player) || !housing || (player->GetActivePropertyId() && !PlayerCanEditHousing(player, housing)))
     {
         WorldPackets::Housing::HousingDecorDeleteFromStorageResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
         return;
     }
 
+    if (RpsCollection::HomePackets::Handle(*player, *housing, housingDecorDeleteFromStorage))
+        return;
+
     // Charge the throttle per GUID; this opcode removes up to 31 decor in one packet.
+    Housing::NativeBatch batch(*housing);
     HousingResult result = HOUSING_RESULT_SUCCESS;
+    bool returned = false;
     for (ObjectGuid const& decorGuid : housingDecorDeleteFromStorage.DecorGuids)
     {
         if (!CheckHousingDecorThrottle())
@@ -1338,10 +1561,14 @@ void WorldSession::HandleHousingDecorDeleteFromStorage(WorldPackets::Housing::Ho
         HousingResult r = housing->RemoveDecor(decorGuid);
         if (r != HOUSING_RESULT_SUCCESS)
             result = r;
+        else
+            returned = true;
     }
+    if (returned && housing->TracksNativeDyes())
+        housing->PopulateCatalogStorageEntries();
 
     WorldPackets::Housing::HousingDecorDeleteFromStorageResponse response;
-    response.Result = static_cast<uint8>(result);
+    response.Result = RpsHousing::WireResult(result);
     SendPacket(response.Write());
 }
 
@@ -1353,7 +1580,18 @@ bool WorldSession::CanSeeHousingPlayerHouseEntity() const
 
     if (HousingMap const* housingMap = dynamic_cast<HousingMap const*>(player->FindMap()))
         if (Neighborhood const* neighborhood = housingMap->GetNeighborhood())
-            return player->GetHousingForNeighborhood(neighborhood->GetGuid()) != nullptr;
+        {
+            Housing const* house = player->GetHousingForNeighborhood(neighborhood->GetGuid());
+            if (!house)
+                return false;
+
+            // A pending purchase has only reserved the plot. A move still has its committed source house.
+            if (RpsProperty::Enabled() && player->IsPayingForPlot(house->GetOwnerGuid()))
+            {
+                Neighborhood::PlotInfo const* plot = neighborhood->GetPlotInfo(house->GetPlotIndex());
+                return plot && plot->HouseGuid == house->GetHouseGuid();
+            }
+        }
 
     return true;
 }
@@ -1376,25 +1614,31 @@ void WorldSession::BuildHousingAccountEntitiesUpdate(UpdateData* data, Player* p
         }
     };
 
-    build(GetBattlenetAccount());
+    if (!accountAsCreate || !RpsWorldDecor::View::Ready(*player) || !RpsWorldDecor::BuildStorage(*player, *data))
+        build(GetBattlenetAccount());
     if (CanSeeHousingPlayerHouseEntity())
         build(GetHousingPlayerHouseEntity());
 }
 
-void WorldSession::HandleHousingDecorRequestStorage(WorldPackets::Housing::HousingDecorRequestStorage const& /*housingDecorRequestStorage*/)
+void WorldSession::HandleHousingDecorRequestStorage(WorldPackets::Housing::HousingDecorRequestStorage const& housingDecorRequestStorage)
 {
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (RpsCollection::GuestStorage::Handle(*player, housingDecorRequestStorage.HouseGuid)
+        || RpsWorldDecor::Storage(*player, housingDecorRequestStorage.HouseGuid))
+        return;
 
     Housing* housing = player->GetHousing();
-    if (!housing)
+    ObjectGuid const requested = housingDecorRequestStorage.HouseGuid;
+    bool const wrongHouse = housing && !requested.IsEmpty() && requested != housing->GetHouseGuid();
+    if (!housing || (player->GetActivePropertyId() && (wrongHouse || !PlayerCanEditHousing(player, housing))))
     {
         WorldPackets::Housing::HousingDecorRequestStorageResponse response;
         response.ResultCode = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
         SendPacket(response.Write());
-        TC_LOG_ERROR("housing", "CMSG_HOUSING_DECOR_REQUEST_STORAGE: Player {} has no house",
-            player->GetGUID().ToString());
+        if (!player->GetActivePropertyId())
+            TC_LOG_ERROR("housing", "CMSG_HOUSING_DECOR_REQUEST_STORAGE: Player {} has no house", player->GetGUID().ToString());
         return;
     }
 
@@ -1452,6 +1696,7 @@ void WorldSession::HandleHousingDecorRequestStorage(WorldPackets::Housing::Housi
 
     // 3. Send GET_PLAYER_HOUSES_INFO_RESPONSE
     WorldPackets::Housing::HousingSvcsGetPlayerHousesInfoResponse housesInfoResponse;
+    AppendActiveProperty(player, housesInfoResponse);
     for (Housing const* playerHousing : player->GetAllHousings())
     {
         WorldPackets::Housing::JamCliHouse house;
@@ -1470,38 +1715,53 @@ void WorldSession::HandleHousingDecorRedeemDeferredDecor(WorldPackets::Housing::
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (RpsWorldDecor::Redeem(*player, housingDecorRedeemDeferredDecor.DeferredDecorID, housingDecorRedeemDeferredDecor.RedemptionToken))
+        return;
 
     uint32 decorEntryId = housingDecorRedeemDeferredDecor.DeferredDecorID;
     uint32 sequenceIndex = housingDecorRedeemDeferredDecor.RedemptionToken;
 
     Housing* housing = player->GetHousing();
-    if (!housing)
+    if (!housing || (player->GetActivePropertyId() && !PlayerCanEditHousing(player, housing)))
     {
         WorldPackets::Housing::HousingRedeemDeferredDecorResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
         response.SequenceIndex = sequenceIndex;
         SendPacket(response.Write());
         return;
     }
 
-    // Verify the deferred decor entry exists in DB2
-    HouseDecorData const* decorData = sHousingMgr.GetHouseDecorData(decorEntryId);
-    if (!decorData)
+    // A home alias can only resolve a published personal offer. Never mint
+    // native stock for a client-only ID or translate it into a native grant.
+    bool const alias = housing->GetPropertyId() && RpsCollection::HousingCatalogEnabled()
+        && RpsWorldDecor::Plot::IsHomeAlias(decorEntryId);
+    if (!alias && !sHousingMgr.GetHouseDecorData(decorEntryId))
     {
         WorldPackets::Housing::HousingRedeemDeferredDecorResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_DECOR_NOT_FOUND);
+        response.Result = RpsHousing::WireResult(HOUSING_RESULT_DECOR_NOT_FOUND);
         response.SequenceIndex = sequenceIndex;
         SendPacket(response.Write());
         return;
     }
 
     // Grants no new copies (the client polls this after every placement); mint hands out the lowest unplaced synthetic GUID.
-    HousingResult mintResult = HOUSING_RESULT_SUCCESS;
-    ObjectGuid decorGuid = housing->MintStorageDecorInstance(decorEntryId, mintResult);
+    HousingResult mintResult = HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
+    ObjectGuid decorGuid;
+    if (!alias)
+        decorGuid = housing->TracksNativeDyes()
+            ? housing->MintStorageDecorVariant(decorEntryId, mintResult, {})
+            : housing->MintStorageDecorInstance(decorEntryId, mintResult);
+    if (mintResult == HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE && housing->GetPropertyId()
+        && RpsCollection::HousingCatalogEnabled())
+    {
+        decorGuid = RpsCollection::Catalog::Redeem(*player, *housing, decorEntryId);
+        if (!decorGuid.IsEmpty())
+            mintResult = HOUSING_RESULT_SUCCESS;
+    }
     if (mintResult != HOUSING_RESULT_SUCCESS)
     {
         WorldPackets::Housing::HousingRedeemDeferredDecorResponse response;
-        response.Result = static_cast<uint8>(mintResult);
+        response.Result = RpsHousing::WireResult(mintResult);
         response.SequenceIndex = sequenceIndex;
         SendPacket(response.Write());
         return;
@@ -1570,7 +1830,7 @@ void WorldSession::SendFixtureUpdateObject(Player* player, Housing* housing)
     updateData.BuildPacket(&updatePacket);
     player->SendDirectMessage(&updatePacket);
 
-    player->ClearUpdateMask(false);
+    FinishHousingPlayerUpdate(player);
     GetHousingPlayerHouseEntity().ClearUpdateMask(true);
 }
 
@@ -1580,7 +1840,7 @@ void WorldSession::HandleHousingFixtureSetEditMode(WorldPackets::Housing::Housin
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HousingFixtureSetEditModeResponse response;
@@ -1667,7 +1927,7 @@ void WorldSession::HandleHousingFixtureSetEditMode(WorldPackets::Housing::Housin
         player->BuildValuesUpdateBlockForPlayer(&updateData, player);
         updateData.BuildPacket(&updatePacket);
         player->SendDirectMessage(&updatePacket);
-        player->ClearUpdateMask(false);
+        FinishHousingPlayerUpdate(player);
     }
 
     // 2) SMSG_HOUSE_EXTERIOR_LOCK_RESPONSE - only when we have a fixture entity to name
@@ -1732,7 +1992,7 @@ void WorldSession::HandleHousingFixtureSetEditMode(WorldPackets::Housing::Housin
         player->BuildValuesUpdateBlockForPlayer(&updateData, player);
         updateData.BuildPacket(&updatePacket);
         player->SendDirectMessage(&updatePacket);
-        player->ClearUpdateMask(false);
+        FinishHousingPlayerUpdate(player);
     }
 
     // 6) Re-CREATE fixture entities: fixture point frames are built from mesh CREATEs matched
@@ -1786,7 +2046,7 @@ void WorldSession::HandleHousingFixtureSetCoreFixture(WorldPackets::Housing::Hou
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HousingFixtureSetCoreFixtureResponse response;
@@ -1857,7 +2117,7 @@ void WorldSession::HandleHousingFixtureCreateFixture(WorldPackets::Housing::Hous
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HousingFixtureCreateFixtureResponse response;
@@ -1973,7 +2233,7 @@ void WorldSession::HandleHousingFixtureDeleteFixture(WorldPackets::Housing::Hous
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HousingFixtureDeleteFixtureResponse response;
@@ -2063,7 +2323,7 @@ void WorldSession::HandleHousingFixtureSetHouseSize(WorldPackets::Housing::Housi
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HousingFixtureSetHouseSizeResponse response;
@@ -2159,7 +2419,7 @@ void WorldSession::HandleHousingFixtureSetHouseType(WorldPackets::Housing::Housi
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::HousingFixtureSetHouseTypeResponse response;
@@ -2289,7 +2549,7 @@ void WorldSession::HandleHousingRoomSetLayoutEditMode(WorldPackets::Housing::Hou
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing, !housingRoomSetLayoutEditMode.Active))
     {
         WorldPackets::Housing::HousingRoomSetLayoutEditModeResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -2297,6 +2557,8 @@ void WorldSession::HandleHousingRoomSetLayoutEditMode(WorldPackets::Housing::Hou
         return;
     }
 
+    if (housing->GetPropertyId())
+        RpsCollection::HomePackets::EndEditor(*player);
     housing->SetEditorMode(housingRoomSetLayoutEditMode.Active ? HOUSING_EDITOR_MODE_LAYOUT : HOUSING_EDITOR_MODE_NONE);
 
     if (housingRoomSetLayoutEditMode.Active)
@@ -2358,7 +2620,7 @@ void WorldSession::HandleHousingRoomSetLayoutEditMode(WorldPackets::Housing::Hou
         updateData.BuildPacket(&updatePacket);
         player->SendDirectMessage(&updatePacket);
 
-        player->ClearUpdateMask(false);
+        FinishHousingPlayerUpdate(player);
     }
 
 }
@@ -2378,7 +2640,7 @@ void WorldSession::HandleHousingRoomAdd(WorldPackets::Housing::HousingRoomAdd co
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomAddResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -2544,7 +2806,7 @@ void WorldSession::HandleHousingRoomRemove(WorldPackets::Housing::HousingRoomRem
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomRemoveResponse response;
         response.PlayerGuid = player->GetGUID();
@@ -2587,8 +2849,11 @@ void WorldSession::HandleHousingRoomRemove(WorldPackets::Housing::HousingRoomRem
     }
 
     // Remove the upper halves first so the lower half's cost is refunded exactly once.
+    Housing::NativeBatch batch(*housing);
     HousingResult result = HOUSING_RESULT_SUCCESS;
-    if (columnAboveGuids.empty())
+    if (RpsCollection::HomePackets::BlockRoomRemoval(*housing, housingRoomRemove.RoomGuid, columnAboveGuids))
+        result = HOUSING_RESULT_ROOM_UPDATE_FAILED;
+    else if (columnAboveGuids.empty())
         result = housing->RemoveRoom(housingRoomRemove.RoomGuid);
     else
         for (auto it = columnAboveGuids.rbegin(); it != columnAboveGuids.rend() && result == HOUSING_RESULT_SUCCESS; ++it)
@@ -2602,6 +2867,8 @@ void WorldSession::HandleHousingRoomRemove(WorldPackets::Housing::HousingRoomRem
 
     if (result == HOUSING_RESULT_SUCCESS)
     {
+        if (!roomDecorGuids.empty() && housing->TracksNativeDyes())
+            housing->PopulateCatalogStorageEntries();
         if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(player->GetMap()))
         {
             // Despawn decor visuals
@@ -2664,7 +2931,7 @@ void WorldSession::HandleHousingRoomRotate(WorldPackets::Housing::HousingRoomRot
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomUpdateResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -2719,7 +2986,7 @@ void WorldSession::HandleHousingRoomMoveRoom(WorldPackets::Housing::HousingRoomM
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomUpdateResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -2790,7 +3057,7 @@ void WorldSession::HandleHousingRoomSetComponentTheme(WorldPackets::Housing::Hou
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomSetComponentThemeResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -2853,7 +3120,7 @@ void WorldSession::HandleHousingRoomApplyComponentMaterials(WorldPackets::Housin
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomApplyComponentMaterialsResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -2904,7 +3171,7 @@ void WorldSession::HandleHousingRoomSetDoorType(WorldPackets::Housing::HousingRo
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomSetDoorTypeResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -2949,7 +3216,7 @@ void WorldSession::HandleHousingRoomSetCeilingType(WorldPackets::Housing::Housin
         return;
     }
 
-    if (!PlayerCanEditHousing(player, housing))
+    if (!PlayerCanEditLayout(player, housing))
     {
         WorldPackets::Housing::HousingRoomSetCeilingTypeResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
@@ -3080,7 +3347,8 @@ void WorldSession::HandleHousingSvcsNeighborhoodReservePlot(WorldPackets::Housin
         return;
 
     // Reservation = a 5-minute hold that only blocks other players; purchase/move is separate.
-    if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_BUY_HOUSE))
+    if (player->GetActivePropertyId() || RpsWorldDecor::Active(*player) || !sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_BUY_HOUSE)
+        || RpsWorldDecor::Plot::IsSynthetic(housingSvcsNeighborhoodReservePlot.NeighborhoodGuid))
     {
         WorldPackets::Housing::HousingSvcsNeighborhoodReservePlotResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
@@ -3114,7 +3382,9 @@ void WorldSession::HandleHousingSvcsNeighborhoodReservePlot(WorldPackets::Housin
 
     // ReservePlot fails on permanent occupation or another player's hold.
     HousingResult result;
-    if (plotIndex >= MAX_NEIGHBORHOOD_PLOTS)
+    if (player->IsPropertyProfileReserved(neighborhood->GetNeighborhoodMapID()))
+        result = HOUSING_RESULT_INVALID_HOUSE;
+    else if (plotIndex >= MAX_NEIGHBORHOOD_PLOTS)
         result = HOUSING_RESULT_PLOT_NOT_FOUND;
     else if (neighborhood->GetPlots()[plotIndex].IsOccupied())
         result = HOUSING_RESULT_PLOT_NOT_VACANT;
@@ -3161,7 +3431,7 @@ void WorldSession::ClearHousingHouseContext(ObjectGuid houseGuid)
     player->BuildValuesUpdateBlockForPlayer(&updateData, player);
     updateData.BuildPacket(&updatePacket);
     player->SendDirectMessage(&updatePacket);
-    player->ClearUpdateMask(false);
+    FinishHousingPlayerUpdate(player);
 }
 
 // Replays the active editor's exit sequence; only EditorMode=0 closes the client's editor UI.
@@ -3222,9 +3492,7 @@ void WorldSession::ForceExitHousingEditorModes(ObjectGuid houseGuid)
         if (sSpellMgr->GetSpellInfo(auraSpell, DIFFICULTY_NONE))
             player->RemoveAurasDueToSpell(auraSpell);
 
-    player->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
-    player->RemoveUnitFlag2(UNIT_FLAG2_NO_ACTIONS);
-    player->ReplaceAllSilencedSchoolMask(SpellSchoolMask(0));
+    ClearDecorEditorFlags(player, RpsWorldDecor::Active(*player));
 
     // EditorMode -> 0, pushed immediately - this is what closes the client's editor UI.
     player->SetHousingEditorModeUpdateField(uint8(HOUSE_EDITING_CONTEXT_NONE));
@@ -3236,7 +3504,7 @@ void WorldSession::ForceExitHousingEditorModes(ObjectGuid houseGuid)
         updateData.BuildPacket(&updatePacket);
         player->SendDirectMessage(&updatePacket);
     }
-    player->ClearUpdateMask(false);
+    FinishHousingPlayerUpdate(player);
 
     // A stale tick VALUES_UPDATE on the Account entity gets rejected by the client.
     GetBattlenetAccount().ClearUpdateMask(true);
@@ -3249,64 +3517,98 @@ void WorldSession::HandleHousingSvcsRelinquishHouse(WorldPackets::Housing::Housi
     if (!player)
         return;
 
+    auto reject = [this](HousingResult result)
+    {
+        WorldPackets::Housing::HousingSvcsRelinquishHouseResponse response;
+        response.Result = static_cast<uint8>(result);
+        SendPacket(response.Write());
+    };
+
     if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_DELETE_HOUSE))
-    {
-        WorldPackets::Housing::HousingSvcsRelinquishHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
-        SendPacket(response.Write());
-        return;
-    }
+        return reject(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
 
-    Housing* housing = player->GetHousing();
-    if (!housing)
-    {
-        WorldPackets::Housing::HousingSvcsRelinquishHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
-        SendPacket(response.Write());
-        return;
-    }
+    Housing* housing = GetNeighborhoodHouse(player);
+    if (!housing || housingSvcsRelinquishHouse.HouseGuid.IsEmpty() || housingSvcsRelinquishHouse.HouseGuid != housing->GetHouseGuid())
+        return reject(HOUSING_RESULT_HOUSE_NOT_FOUND);
 
-    // Do not destroy a different house of the account than the one the client named.
-    if (!housingSvcsRelinquishHouse.HouseGuid.IsEmpty() && housingSvcsRelinquishHouse.HouseGuid != housing->GetHouseGuid())
-    {
-        WorldPackets::Housing::HousingSvcsRelinquishHouseResponse response;
-        response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
-        SendPacket(response.Write());
-
-        return;
-    }
-
-    ForceExitHousingEditorModes(housing->GetHouseGuid());
-
-    // Refund the plot fee the purchase charged; computed while the housing still knows its plot.
     ObjectGuid const neighborhoodGuid = housing->GetNeighborhoodGuid();
     uint8 const plotIndex = housing->GetPlotIndex();
-    uint64 plotRefund = 0;
-    if (Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(neighborhoodGuid))
-        for (NeighborhoodPlotData const* plot : sHousingMgr.GetPlotsForMap(neighborhood->GetNeighborhoodMapID()))
-            if (plot->PlotIndex == plotIndex)
-                plotRefund = plot->Cost;
+    Neighborhood* neighborhood = sNeighborhoodMgr.GetNeighborhood(neighborhoodGuid);
+    if (!neighborhood)
+        return reject(HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND);
 
-    // Full teardown shared with the kiosk reset.
-    ObjectGuid houseGuid = DestroyPlayerHousing(player);
+    Neighborhood::PlotInfo const* claim = neighborhood->GetPlotInfo(plotIndex);
+    if (!claim || claim->OwnerGuid != housing->GetOwnerGuid() || (!claim->HouseGuid.IsEmpty() && claim->HouseGuid != housing->GetHouseGuid()))
+        return reject(HOUSING_RESULT_NOT_ON_OWNED_PLOT);
 
-    WorldPackets::Housing::HousingSvcsRelinquishHouseResponse response;
-    response.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
-    response.HouseGuid = houseGuid;
-    response.NeighborhoodGuid = neighborhoodGuid;
-    SendPacket(response.Write());
-
-    if (plotRefund > 0 && !houseGuid.IsEmpty())
+    // Missing plot data must not turn a paid house into a zero-value relinquishment.
+    NeighborhoodPlotData const* currentPlot = nullptr;
+    for (NeighborhoodPlotData const* plot : sHousingMgr.GetPlotsForMap(neighborhood->GetNeighborhoodMapID()))
     {
-        player->ModifyMoney(static_cast<int64>(plotRefund));
+        if (plot->PlotIndex == plotIndex)
+        {
+            currentPlot = plot;
+            break;
+        }
     }
+    if (!currentPlot)
+        return reject(HOUSING_RESULT_PLOT_NOT_FOUND);
 
-    // Request client to reload housing data
-    WorldPackets::Housing::HousingSvcRequestPlayerReloadData reloadData;
-    SendPacket(reloadData.Write());
+    ObjectGuid const owner = housing->GetOwnerGuid();
+    ObjectGuid const houseGuid = housing->GetHouseGuid();
+    if (housing->NativeMutationBlocked() || Housing::PaymentPending(owner) || Housing::PaymentPending(player->GetGUID())
+        || !player->BeginPlotPayment(owner, currentPlot->Cost, true, plotIndex))
+        return reject(HOUSING_RESULT_TRANSACTION_FAILURE);
 
-    ClearHousingHouseContext(houseGuid);
+    CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+    player->AppendPlotPayment(trans);
+    Housing::DeleteFromDB(owner.GetCounter(), trans);
+    // The neighborhood founder remains a member after giving up their plot.
+    bool const keepMember = neighborhood->IsOwner(owner);
+    CharacterDatabasePreparedStatement* clearPlot = CharacterDatabase.GetPreparedStatement(
+        keepMember ? CHAR_UPD_NEIGHBORHOOD_MEMBER_PLOT : CHAR_DEL_NEIGHBORHOOD_MEMBER);
+    uint8 index = 0;
+    if (keepMember)
+        clearPlot->setUInt8(index++, INVALID_PLOT_INDEX);
+    clearPlot->setUInt64(index++, neighborhoodGuid.GetCounter());
+    clearPlot->setUInt64(index, owner.GetCounter());
+    trans->Append(clearPlot);
 
+    Housing::CommitPayment(trans, owner, player->GetGUID(), neighborhoodGuid, plotIndex, INVALID_PLOT_INDEX,
+        [owner, houseGuid, neighborhoodGuid, keepMember](Player* seller, bool committed)
+    {
+        if (committed)
+        {
+            if (Neighborhood* district = sNeighborhoodMgr.GetNeighborhood(neighborhoodGuid))
+            {
+                if (keepMember)
+                    district->ReleasePlot(owner, true);
+                else
+                    district->EvictPlayer(owner, true);
+            }
+        }
+        if (!seller)
+            return;
+
+        WorldSession* session = seller->GetSession();
+        WorldPackets::Housing::HousingSvcsRelinquishHouseResponse response;
+        response.HouseGuid = houseGuid;
+        response.NeighborhoodGuid = neighborhoodGuid;
+        response.Result = static_cast<uint8>(committed ? HOUSING_RESULT_SUCCESS : HOUSING_RESULT_DB_ERROR);
+        if (committed)
+        {
+            // The player may have changed maps while the transaction was running.
+            session->ForceExitHousingEditorModes(houseGuid);
+            DestroyPlayerHousing(seller, houseGuid);
+        }
+        session->SendPacket(response.Write());
+        if (committed)
+        {
+            WorldPackets::Housing::HousingSvcRequestPlayerReloadData reloadData;
+            session->SendPacket(reloadData.Write());
+            session->ClearHousingHouseContext(houseGuid);
+        }
+    });
 }
 
 // Owner-list grey-out / owner-change refusal reasons.
@@ -3337,7 +3639,7 @@ void WorldSession::HandleHousingSvcsUpdateHouseSettings(WorldPackets::Housing::H
     Housing* housing = player->GetHousingByHouseGuid(housingSvcsUpdateHouseSettings.HouseGuid);
     if (!housing)
         housing = player->GetHousing();
-    if (!housing)
+    if (player->GetActivePropertyId() || !housing || housing->GetPropertyId())
     {
         WorldPackets::Housing::HousingSvcsUpdateHouseSettingsResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_HOUSE_NOT_FOUND);
@@ -3361,6 +3663,75 @@ void WorldSession::HandleHousingSvcsUpdateHouseSettings(WorldPackets::Housing::H
     // Owner change (the settings owner dropdown): the house goes to another character of the account
     HousingResult ownerResult = HOUSING_RESULT_SUCCESS;
     ObjectGuid const oldOwnerGuid = housing->GetOwnerGuid();
+    auto finish = [oldOwnerGuid, settings = housingSvcsUpdateHouseSettings.PlotSettingsID]
+        (Player& livePlayer, Housing& liveHouse, HousingResult result)
+    {
+        if (result == HOUSING_RESULT_SUCCESS && oldOwnerGuid != liveHouse.GetOwnerGuid())
+        {
+            ObjectGuid const newOwnerGuid = liveHouse.GetOwnerGuid();
+            // The interior instance goes by the owner: whoever is inside stays in the house
+            if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(livePlayer.GetMap()); interiorMap && interiorMap->GetOwnerGuid() == oldOwnerGuid)
+                interiorMap->SetOwnerGuid(newOwnerGuid);
+            // The neighborhood map finds the loaded house of a plot by its owner
+            if (HousingMap* ownerMap = dynamic_cast<HousingMap*>(livePlayer.GetMap()); ownerMap && ownerMap->GetHousingForPlayer(oldOwnerGuid) == &liveHouse)
+            {
+                ownerMap->RemovePlayerHousing(oldOwnerGuid);
+                ownerMap->AddPlayerHousing(newOwnerGuid, &liveHouse);
+            }
+
+            WorldPackets::Housing::HousingSvcsChangeHouseCosmeticOwner cosmeticOwner;
+            cosmeticOwner.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
+            cosmeticOwner.HouseGuid = liveHouse.GetHouseGuid();
+            cosmeticOwner.NewOwnerGuid = newOwnerGuid;
+            livePlayer.GetSession()->SendPacket(cosmeticOwner.Write());
+        }
+
+        if (settings && result == HOUSING_RESULT_SUCCESS)
+        {
+            uint32 newFlags = *settings & HOUSE_SETTING_VALID_MASK;
+            liveHouse.SaveSettings(newFlags);
+        }
+
+        WorldPackets::Housing::HousingSvcsUpdateHouseSettingsResponse response;
+        response.Result = static_cast<uint8>(result);
+        response.House.HouseGUID = liveHouse.GetHouseGuid();
+        response.House.OwnerGUID = liveHouse.GetOwnerGuid();
+        response.House.NeighborhoodGUID = liveHouse.GetNeighborhoodGuid();
+        response.House.HouseSettingFlags = liveHouse.GetSettingsFlags();
+        response.House.PlotIndex = liveHouse.GetPlotIndex();
+        response.SettingsFlags = liveHouse.GetSettingsFlags();
+        livePlayer.GetSession()->SendPacket(response.Write());
+
+        // Settings changes (visibility, permissions) require house finder data refresh
+        WorldPackets::Housing::HousingSvcsHouseFinderForceRefresh forceRefresh;
+        livePlayer.GetSession()->SendPacket(forceRefresh.Write());
+
+        // Broadcast updated house info to other players on the same map so they see the new AccessFlags
+        HousingMap* housingMap = dynamic_cast<HousingMap*>(livePlayer.GetMap());
+        if (housingMap)
+        {
+            WorldPackets::Housing::HousingGetCurrentHouseInfoResponse houseInfoUpdate;
+            houseInfoUpdate.House.HouseGUID = liveHouse.GetHouseGuid();
+            houseInfoUpdate.House.OwnerGUID = liveHouse.GetOwnerGuid();
+            houseInfoUpdate.House.NeighborhoodGUID = liveHouse.GetNeighborhoodGuid();
+            houseInfoUpdate.House.PlotIndex = liveHouse.GetPlotIndex();
+            houseInfoUpdate.House.HouseSettingFlags = liveHouse.GetSettingsFlags();
+            houseInfoUpdate.Result = 0;
+            WorldPacket const* updatePkt = houseInfoUpdate.Write();
+
+            Map::PlayerList const& players = housingMap->GetPlayers();
+            for (auto const& pair : players)
+            {
+                if (Player* otherPlayer = pair.GetSource())
+                {
+                    if (otherPlayer != &livePlayer)
+                        otherPlayer->SendDirectMessage(updatePkt);
+                }
+            }
+        }
+    };
+    if (sHousingMgr.IsOwnerChanging(oldOwnerGuid))
+        return finish(*player, *housing, HOUSING_RESULT_TRANSACTION_FAILURE);
     if (housingSvcsUpdateHouseSettings.NewOwnerGuid && *housingSvcsUpdateHouseSettings.NewOwnerGuid != oldOwnerGuid)
     {
         ObjectGuid const newOwnerGuid = *housingSvcsUpdateHouseSettings.NewOwnerGuid;
@@ -3377,80 +3748,15 @@ void WorldSession::HandleHousingSvcsUpdateHouseSettings(WorldPackets::Housing::H
                 case HOUSE_OWNER_ERROR_FACTION: ownerResult = HOUSING_RESULT_INCORRECT_FACTION; break;
                 case HOUSE_OWNER_ERROR_GUILD: ownerResult = HOUSING_RESULT_OWNER_NOT_IN_GUILD; break;
                 case HOUSE_OWNER_ERROR_GENERIC_PERMISSION: ownerResult = HOUSING_RESULT_PERMISSION_DENIED; break;
-                default: ownerResult = housing->ChangeOwner(newOwnerGuid); break;
-            }
-        }
-
-        if (ownerResult == HOUSING_RESULT_SUCCESS)
-        {
-            // The interior instance goes by the owner: whoever is inside stays in the house
-            if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(player->GetMap()); interiorMap && interiorMap->GetOwnerGuid() == oldOwnerGuid)
-                interiorMap->SetOwnerGuid(newOwnerGuid);
-            // The neighborhood map finds the loaded house of a plot by its owner
-            if (HousingMap* ownerMap = dynamic_cast<HousingMap*>(player->GetMap()); ownerMap && ownerMap->GetHousingForPlayer(oldOwnerGuid) == housing)
-            {
-                ownerMap->RemovePlayerHousing(oldOwnerGuid);
-                ownerMap->AddPlayerHousing(newOwnerGuid, housing);
-            }
-
-            if (Neighborhood* ownerNeighborhood = sNeighborhoodMgr.GetNeighborhood(housing->GetNeighborhoodGuid()))
-            {
-                ownerNeighborhood->BroadcastRoster();
-                ownerNeighborhood->RefreshMirrorDataForOnlineMembers();
-            }
-
-            WorldPackets::Housing::HousingSvcsChangeHouseCosmeticOwner cosmeticOwner;
-            cosmeticOwner.Result = static_cast<uint8>(HOUSING_RESULT_SUCCESS);
-            cosmeticOwner.HouseGuid = housing->GetHouseGuid();
-            cosmeticOwner.NewOwnerGuid = newOwnerGuid;
-            SendPacket(cosmeticOwner.Write());
-        }
-    }
-
-    if (housingSvcsUpdateHouseSettings.PlotSettingsID)
-    {
-        uint32 newFlags = *housingSvcsUpdateHouseSettings.PlotSettingsID & HOUSE_SETTING_VALID_MASK;
-        housing->SaveSettings(newFlags);
-    }
-
-    WorldPackets::Housing::HousingSvcsUpdateHouseSettingsResponse response;
-    response.Result = static_cast<uint8>(ownerResult);
-    response.House.HouseGUID = housingSvcsUpdateHouseSettings.HouseGuid;
-    response.House.OwnerGUID = housing->GetOwnerGuid();
-    response.House.NeighborhoodGUID = housing->GetNeighborhoodGuid();
-    response.House.HouseSettingFlags = housing->GetSettingsFlags();
-    response.House.PlotIndex = housing->GetPlotIndex();
-    response.SettingsFlags = housing->GetSettingsFlags();
-    SendPacket(response.Write());
-
-    // Settings changes (visibility, permissions) require house finder data refresh
-    WorldPackets::Housing::HousingSvcsHouseFinderForceRefresh forceRefresh;
-    SendPacket(forceRefresh.Write());
-
-    // Broadcast updated house info to other players on the same map so they see the new AccessFlags
-    HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap());
-    if (housingMap)
-    {
-        WorldPackets::Housing::HousingGetCurrentHouseInfoResponse houseInfoUpdate;
-        houseInfoUpdate.House.HouseGUID = housing->GetHouseGuid();
-        houseInfoUpdate.House.OwnerGUID = housing->GetOwnerGuid();
-        houseInfoUpdate.House.NeighborhoodGUID = housing->GetNeighborhoodGuid();
-        houseInfoUpdate.House.PlotIndex = housing->GetPlotIndex();
-        houseInfoUpdate.House.HouseSettingFlags = housing->GetSettingsFlags();
-        houseInfoUpdate.Result = 0;
-        WorldPacket const* updatePkt = houseInfoUpdate.Write();
-
-        Map::PlayerList const& players = housingMap->GetPlayers();
-        for (auto const& pair : players)
-        {
-            if (Player* otherPlayer = pair.GetSource())
-            {
-                if (otherPlayer != player)
-                    otherPlayer->SendDirectMessage(updatePkt);
+                default:
+                    ownerResult = housing->ChangeOwner(newOwnerGuid, finish);
+                    if (ownerResult == HOUSING_RESULT_SUCCESS)
+                        return;
+                    break;
             }
         }
     }
-
+    finish(*player, *housing, ownerResult);
 }
 
 void WorldSession::HandleHousingSvcsPlayerViewHousesByPlayer(WorldPackets::Housing::HousingSvcsPlayerViewHousesByPlayer const& housingSvcsPlayerViewHousesByPlayer)
@@ -3519,6 +3825,7 @@ void WorldSession::HandleHousingSvcsGetPlayerHousesInfo(WorldPackets::Housing::H
         return;
 
     WorldPackets::Housing::HousingSvcsGetPlayerHousesInfoResponse response;
+    AppendActiveProperty(player, response);
     for (Housing const* housing : player->GetAllHousings())
     {
         WorldPackets::Housing::JamCliHouse house;
@@ -3537,6 +3844,17 @@ void WorldSession::HandleHousingSvcsTeleportToPlot(WorldPackets::Housing::Housin
     Player* player = GetPlayer();
     if (!player)
         return;
+
+    // Reject stale editor destinations before changing interior state or
+    // resolving an unknown GUID against the player's current neighborhood.
+    if (player->GetActivePropertyId() || RpsWorldDecor::Plot::IsSynthetic(housingSvcsTeleportToPlot.NeighborhoodGuid)
+        || RpsWorldDecor::Plot::IsSynthetic(housingSvcsTeleportToPlot.OwnerGuid))
+    {
+        WorldPackets::Housing::HousingSvcsNotifyPermissionsFailure response;
+        response.FailureType = static_cast<uint8>(HOUSING_RESULT_PERMISSION_DENIED);
+        SendPacket(response.Write());
+        return;
+    }
 
     // Inside an interior, emit the same HOUSE_STATUS exit flip as the interior-door path.
     if (dynamic_cast<HouseInteriorMap*>(player->GetMap()))
@@ -3617,9 +3935,8 @@ void WorldSession::HandleHousingSvcsTeleportToPlot(WorldPackets::Housing::Housin
             if (plotInfo && plotInfo->IsOccupied())
             {
                 Player* ownerPlayer = ObjectAccessor::FindPlayer(plotInfo->OwnerGuid);
-                uint32 settingsFlags = (ownerPlayer && ownerPlayer->GetHousing())
-                    ? ownerPlayer->GetHousing()->GetSettingsFlags()
-                    : plotInfo->HouseSettingsFlags;
+                Housing const* ownerHouse = ownerPlayer ? GetPlotOwnerHouse(ownerPlayer, plotInfo->HouseGuid) : nullptr;
+                uint32 settingsFlags = ownerHouse ? ownerHouse->GetSettingsFlags() : plotInfo->HouseSettingsFlags;
 
                 if (!sHousingMgr.CanVisitorAccessPlot(player, plotInfo->OwnerGuid, settingsFlags, false))
                 {
@@ -3668,7 +3985,7 @@ void WorldSession::HandleHousingSvcsStartTutorial(WorldPackets::Housing::Housing
         return;
     }
 
-    if (!sWorld->getBoolConfig(CONFIG_HOUSING_TUTORIALS_ENABLED))
+    if (player->GetActivePropertyId() || !sWorld->getBoolConfig(CONFIG_HOUSING_TUTORIALS_ENABLED))
     {
         WorldPackets::Housing::HousingSvcsNotifyPermissionsFailure failResponse;
         failResponse.FailureType = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
@@ -3721,7 +4038,8 @@ void WorldSession::HandleHousingSvcsAcceptNeighborhoodOwnership(WorldPackets::Ho
     if (!player)
         return;
 
-    Neighborhood* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(housingSvcsAcceptNeighborhoodOwnership.NeighborhoodGuid, player);
+    Neighborhood* neighborhood = player->GetActivePropertyId() ? nullptr
+        : sNeighborhoodMgr.ResolveNeighborhood(housingSvcsAcceptNeighborhoodOwnership.NeighborhoodGuid, player);
     if (!neighborhood)
     {
         WorldPackets::Housing::HousingSvcsAcceptNeighborhoodOwnershipResponse response;
@@ -3773,7 +4091,8 @@ void WorldSession::HandleHousingSvcsRejectNeighborhoodOwnership(WorldPackets::Ho
     if (!player)
         return;
 
-    Neighborhood* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(housingSvcsRejectNeighborhoodOwnership.NeighborhoodGuid, player);
+    Neighborhood* neighborhood = player->GetActivePropertyId() ? nullptr
+        : sNeighborhoodMgr.ResolveNeighborhood(housingSvcsRejectNeighborhoodOwnership.NeighborhoodGuid, player);
     HousingResult result = HOUSING_RESULT_NEIGHBORHOOD_NOT_FOUND;
     if (neighborhood)
         result = neighborhood->RejectOwnershipTransfer(player->GetGUID());
@@ -3816,6 +4135,17 @@ void WorldSession::HandleHousingSvcsGetPotentialHouseOwners(WorldPackets::Housin
         realmSuffix = "-" + currentRealm->NormalizedName;
 
     WorldPackets::Housing::HousingSvcsGetPotentialHouseOwnersResponse response;
+    // A personal property has one fixed owner. Never offer the account's other characters.
+    if (player->GetActivePropertyId())
+    {
+        auto& current = response.PotentialOwners.emplace_back();
+        current.PlayerGuid = player->GetGUID();
+        current.ClassID = player->GetClass();
+        current.CharacterName = player->GetName() + realmSuffix;
+        SendPacket(response.Write());
+        return;
+    }
+
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_CHARS_BY_ACCOUNT_ID);
     stmt->setUInt32(0, GetAccountId());
     if (PreparedQueryResult result = CharacterDatabase.Query(stmt))
@@ -4097,12 +4427,41 @@ void WorldSession::HandleHousingHouseStatus(WorldPackets::Housing::HousingHouseS
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (RpsWorldDecor::Status(*player))
+        return;
+    if (RpsWorldDecor::View::Ready(*player))
+    {
+        WorldPackets::Housing::HousingHouseStatusResponse empty;
+        SendPacket(empty.Write());
+        return;
+    }
 
     bool isInterior = player->GetMap() && dynamic_cast<HouseInteriorMap*>(player->GetMap());
 
     WorldPackets::Housing::HousingHouseStatusResponse response;
 
     Housing* ownHousing = player->GetHousing();
+
+    if (player->GetActivePropertyId())
+    {
+        if (PlayerCanEditHousing(player, ownHousing))
+        {
+            response.HouseGuid = ownHousing->GetHouseGuid();
+            response.AccountGuid = GetBattlenetAccountGUID();
+            response.OwnerPlayerGuid = ownHousing->GetOwnerGuid();
+            response.EditModeFlags = ownHousing->GetEditModeStatusFlags();
+        }
+        else if (Housing const* guest = GetVisitedProperty(player))
+        {
+            response.HouseGuid = guest->GetHouseGuid();
+            response.AccountGuid = ObjectGuid::Create<HighGuid::BNetAccount>(guest->GetPropertySnapshotAccount());
+            response.OwnerPlayerGuid = guest->GetOwnerGuid();
+            if (RpsCollection::GuestEditor::Active(*player))
+                response.EditModeFlags = 0x80; // DECOR context, not a permission bit.
+        }
+        SendPacket(response.Write());
+        return;
+    }
 
     // Inside an interior the answer is always about THAT interior's house.
     if (isInterior)
@@ -4185,6 +4544,38 @@ void WorldSession::HandleHousingGetPlayerPermissions(WorldPackets::Housing::Hous
 
     WorldPackets::Housing::HousingGetPlayerPermissionsResponse response;
 
+    if (RpsWorldDecor::Active(*player))
+    {
+        ObjectGuid const house = RpsWorldDecor::Render::HouseGuid(player->GetGUID().GetCounter());
+        response.HouseGuid = housingGetPlayerPermissions.HouseGuid.value_or(house);
+        if ((response.HouseGuid.IsEmpty() || response.HouseGuid == house) && RpsWorldDecor::CanEdit(*player, player->GetPosition()))
+        {
+            response.HouseGuid = house;
+            response.PermissionFlags = HOUSING_PERMISSIONS_OWNER;
+        }
+        SendPacket(response.Write());
+        return;
+    }
+
+    if (player->GetActivePropertyId())
+    {
+        Housing const* active = player->GetHousing();
+        response.HouseGuid = housingGetPlayerPermissions.HouseGuid.value_or(ObjectGuid::Empty);
+        if (PlayerCanEditHousing(player, active) && (response.HouseGuid.IsEmpty() || response.HouseGuid == active->GetHouseGuid()))
+        {
+            response.HouseGuid = active->GetHouseGuid();
+            response.PermissionFlags = HOUSING_PERMISSIONS_OWNER;
+        }
+        else if (Housing const* guest = GetVisitedProperty(player);
+            guest && (response.HouseGuid.IsEmpty() || response.HouseGuid == guest->GetHouseGuid()))
+        {
+            response.HouseGuid = guest->GetHouseGuid();
+            response.PermissionFlags = RpsCollection::GuestMirror::Flags(RpsCollection::GuestEditor::Allowed(*player));
+        }
+        SendPacket(response.Write());
+        return;
+    }
+
     // Resolve whose place this is BEFORE the owner lookup; a houseless visitor must
     // still get a visitor answer or the client hides its visitor UI.
     ObjectGuid visitedOwnerGuid;
@@ -4214,7 +4605,7 @@ void WorldSession::HandleHousingGetPlayerPermissions(WorldPackets::Housing::Hous
 
         // Live flags when the owner is online (the PlotInfo mirror covers an offline owner).
         if (Player* owner = ObjectAccessor::FindPlayer(visitedOwnerGuid))
-            if (Housing const* ownerHousing = owner->GetHousing())
+            if (Housing const* ownerHousing = GetPlotOwnerHouse(owner, visitedHouseGuid))
                 visitedSettingsFlags = ownerHousing->GetSettingsFlags();
 
         // Inside that house's interior the house-entry bits gate the visitor, not the plot bits.
@@ -4234,7 +4625,7 @@ void WorldSession::HandleHousingGetPlayerPermissions(WorldPackets::Housing::Hous
                 isInteriorVisit = true;
 
                 if (Player* owner = ObjectAccessor::FindPlayer(visitedOwnerGuid))
-                    if (Housing const* ownerHousing = owner->GetHousing())
+                    if (Housing const* ownerHousing = GetPlotOwnerHouse(owner))
                     {
                         visitedSettingsFlags = ownerHousing->GetSettingsFlags();
                         visitedHouseGuid = ownerHousing->GetHouseGuid();
@@ -4271,7 +4662,7 @@ void WorldSession::HandleHousingGetPlayerPermissions(WorldPackets::Housing::Hous
                         visitedHouseGuid = plotInfo->HouseGuid;
                         // Live flags from the loaded housing; the PlotInfo mirror covers an offline owner.
                         if (Player* owner = ObjectAccessor::FindPlayer(visitedOwnerGuid))
-                            if (Housing const* ownerHousing = owner->GetHousing())
+                            if (Housing const* ownerHousing = GetPlotOwnerHouse(owner, visitedHouseGuid))
                                 visitedSettingsFlags = ownerHousing->GetSettingsFlags();
                     }
                 }
@@ -4319,6 +4710,40 @@ void WorldSession::HandleHousingGetCurrentHouseInfo(WorldPackets::Housing::Housi
     Player* player = GetPlayer();
     if (!player)
         return;
+    if (RpsWorldDecor::Active(*player))
+    {
+        WorldPackets::Housing::HousingGetCurrentHouseInfoResponse response;
+        response.House = { RpsWorldDecor::Render::HouseGuid(player->GetGUID().GetCounter()), player->GetGUID(),
+            RpsWorldDecor::Plot::NeighborhoodGuid(*player), RpsWorldDecor::Plot::MovingIndex };
+        response.Result = HOUSING_RESULT_SUCCESS;
+        SendPacket(response.Write());
+        return;
+    }
+    if (RpsWorldDecor::View::Ready(*player))
+    {
+        // A district resident outside the plot has no current house. The
+        // account's normal house list and travel destination stay intact.
+        WorldPackets::Housing::HousingGetCurrentHouseInfoResponse response;
+        response.House.OwnerGUID = player->GetGUID();
+        response.House.NeighborhoodGUID = RpsWorldDecor::Plot::NeighborhoodGuid(*player);
+        response.Result = HOUSING_RESULT_SUCCESS;
+        SendPacket(response.Write());
+        return;
+    }
+
+    if (player->GetActivePropertyId())
+    {
+        WorldPackets::Housing::HousingGetCurrentHouseInfoResponse response;
+        Housing const* active = player->GetHousing();
+        if (PlayerCanEditHousing(player, active))
+            response.House = BuildHouseInfo(active);
+        else if (Housing const* guest = GetVisitedProperty(player))
+            response.House = BuildHouseInfo(guest);
+        else
+            response.Result = HOUSING_RESULT_HOUSE_NOT_FOUND;
+        SendPacket(response.Write());
+        return;
+    }
 
     // Visitors must get the VISITED house with its owner's accessFlags.
     ObjectGuid visitedOwnerGuid;
@@ -4383,7 +4808,7 @@ void WorldSession::HandleHousingGetCurrentHouseInfo(WorldPackets::Housing::Housi
         // Live flags from the loaded housing; the PlotInfo mirror covers an offline owner.
         uint32 visitedFlags = visitedPlotInfo ? visitedPlotInfo->HouseSettingsFlags : 0;
         if (Player* owner = ObjectAccessor::FindPlayer(visitedOwnerGuid))
-            if (Housing const* ownerHousing = owner->GetHousing())
+            if (Housing const* ownerHousing = GetPlotOwnerHouse(owner, response.House.HouseGUID))
                 visitedFlags = ownerHousing->GetSettingsFlags();
         response.House.HouseSettingFlags = visitedFlags;
     }
@@ -4414,8 +4839,10 @@ void WorldSession::HandleHousingResetKioskMode(WorldPackets::Housing::HousingRes
     if (!player)
         return;
 
-    // Same CONFIG_HOUSING_ENABLE_DELETE_HOUSE gate as the relinquish path.
-    if (!sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_DELETE_HOUSE))
+    // The kiosk must not destroy the scene of a pending charge or refund.
+    if (player->IsPlotPaymentPending() || (player->GetHousing() && (Housing::PaymentPending(player->GetHousing()->GetOwnerGuid())
+        || player->GetHousing()->NativeMutationBlocked()))
+        || player->GetActivePropertyId() || RpsWorldDecor::Active(*player) || !sWorld->getBoolConfig(CONFIG_HOUSING_ENABLE_DELETE_HOUSE))
     {
         WorldPackets::Housing::HousingResetKioskModeResponse response;
         response.Result = static_cast<uint8>(HOUSING_RESULT_SERVICE_NOT_AVAILABLE);
@@ -4458,7 +4885,7 @@ void WorldSession::HandleHousingResetHouse(WorldPackets::Housing::HousingResetHo
         SendPacket(response.Write());
     };
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         sendResult(HOUSING_RESULT_HOUSE_NOT_FOUND);
@@ -4505,9 +4932,13 @@ void WorldSession::HandleHousingResetHouse(WorldPackets::Housing::HousingResetHo
             else if (interiorMap)
                 interiorMap->DespawnDecorItem(rd.Guid);
             // Return the decor to storage (HouseGUID=Empty), matching the single-remove flow.
-            account.SetHousingDecorStorageEntry(rd.Guid, ObjectGuid::Empty, rd.SourceType, rd.SourceValue);
+            if (!housing->TracksNativeDyes())
+                account.SetHousingDecorStorageEntry(rd.Guid, ObjectGuid::Empty, rd.SourceType, rd.SourceValue);
         }
-        account.SendUpdateToPlayer(player);
+        if (housing->TracksNativeDyes())
+            housing->PopulateCatalogStorageEntries();
+        else
+            account.SendUpdateToPlayer(player);
     }
 
     sendResult(result);
@@ -4521,7 +4952,7 @@ void WorldSession::HandleHousingDecorSetBattlePet(WorldPackets::Housing::Housing
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
         return;
 
@@ -4605,6 +5036,8 @@ void WorldSession::HandleQueryNeighborhoodInfo(WorldPackets::Housing::QueryNeigh
 
     WorldPackets::Housing::QueryNeighborhoodNameResponse response;
 
+    if (RpsWorldDecor::Plot::SendName(*player, queryNeighborhoodInfo.NeighborhoodGuid))
+        return;
     Neighborhood const* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(queryNeighborhoodInfo.NeighborhoodGuid, player);
     if (neighborhood)
     {
@@ -4635,7 +5068,7 @@ void WorldSession::HandleInvitePlayerToNeighborhood(WorldPackets::Housing::Invit
     if (Housing const* housing = player->GetHousing())
         neighborhoodGuid = housing->GetNeighborhoodGuid();
 
-    Neighborhood* neighborhood = sNeighborhoodMgr.ResolveNeighborhood(neighborhoodGuid, player);
+    Neighborhood* neighborhood = player->GetActivePropertyId() ? nullptr : sNeighborhoodMgr.ResolveNeighborhood(neighborhoodGuid, player);
     if (!neighborhood)
     {
         WorldPackets::Neighborhood::NeighborhoodInviteResidentResponse response;
@@ -4734,7 +5167,7 @@ void WorldSession::HandleHousingPhotoSharingCompleteAuthorization(WorldPackets::
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     WorldPackets::Housing::HousingPhotoSharingAuthorizationResult response;
 
     // The result byte is the authorized flag, not a HousingResult.
@@ -4758,7 +5191,7 @@ void WorldSession::HandleHousingPhotoSharingClearAuthorization(WorldPackets::Hou
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     WorldPackets::Housing::HousingPhotoSharingAuthorizationClearedResult response;
 
     if (!housing || housing->GetHouseGuid().IsEmpty())
@@ -4822,7 +5255,7 @@ void WorldSession::HandleBulkRefund(WorldPackets::Housing::BulkRefund const& bul
     if (!player)
         return;
 
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
     if (!housing)
     {
         WorldPackets::Housing::BulkRefundResponse response;
@@ -4864,6 +5297,7 @@ void WorldSession::HandleBulkRefund(WorldPackets::Housing::BulkRefund const& bul
     }
 
     // Each decor is removed and returned to catalog (as in individual remove).
+    Housing::NativeBatch batch(*housing);
     uint8 plotIndex = housing->GetPlotIndex();
     uint32 refundedCount = 0;
     HousingMap* housingMap = dynamic_cast<HousingMap*>(player->GetMap());
@@ -4881,7 +5315,8 @@ void WorldSession::HandleBulkRefund(WorldPackets::Housing::BulkRefund const& bul
             removedSourceValue = placedDecor->SourceValue;
         }
 
-        HousingResult result = housing->RemoveDecor(decorGuid);
+        std::vector<Housing::RemovedDecor> children;
+        HousingResult result = housing->RemoveDecor(decorGuid, housing->TracksNativeDyes() ? &children : nullptr);
         if (result != HOUSING_RESULT_SUCCESS)
         {
             TC_LOG_WARN("housing", "CMSG_BULK_REFUND: RemoveDecor failed for {} with result {} (after validation passed)",
@@ -4896,13 +5331,23 @@ void WorldSession::HandleBulkRefund(WorldPackets::Housing::BulkRefund const& bul
             interiorMap->DespawnDecorItem(decorGuid);
 
         // Return to storage in Account entity (same as individual remove)
-        account.SetHousingDecorStorageEntry(decorGuid, ObjectGuid::Empty, removedSourceType, removedSourceValue);
+        if (!housing->TracksNativeDyes())
+            account.SetHousingDecorStorageEntry(decorGuid, ObjectGuid::Empty, removedSourceType, removedSourceValue);
+        for (auto const& child : children)
+        {
+            if (housingMap)
+                housingMap->DespawnDecorItem(plotIndex, child.Guid);
+            else if (interiorMap)
+                interiorMap->DespawnDecorItem(child.Guid);
+        }
 
         ++refundedCount;
     }
 
     // Send single batch update to client after all removals
-    if (refundedCount > 0)
+    if (refundedCount > 0 && housing->TracksNativeDyes())
+        housing->PopulateCatalogStorageEntries();
+    else if (refundedCount > 0)
         account.SendUpdateToPlayer(player);
 
     WorldPackets::Housing::BulkRefundResponse response;
@@ -4993,6 +5438,9 @@ void WorldSession::HandleHousingBlueprintExport(WorldPackets::Housing::HousingBl
 
     auto result = [&]() -> HousingResult
     {
+        if (player->GetActivePropertyId())
+            return HOUSING_RESULT_BLUEPRINT_LOCATION_INVALID;
+
         if (!IsImportableBlueprintType(packet.BlueprintType))
             return HOUSING_RESULT_BLUEPRINT_TYPE_INVALID;
 
@@ -5108,7 +5556,7 @@ void WorldSession::HandleHousingBlueprintImport(WorldPackets::Housing::HousingBl
     response.Uuid = packet.Uuid;
 
     HousingBlueprintApplyResult applied;
-    Housing* housing = player->GetHousing();
+    Housing* housing = GetNeighborhoodHouse(player);
 
     auto result = [&]() -> HousingResult
     {
@@ -5123,9 +5571,10 @@ void WorldSession::HandleHousingBlueprintImport(WorldPackets::Housing::HousingBl
             return HOUSING_RESULT_BLUEPRINT_TYPE_INVALID;
 
         // Imports only ever change the player's own house, from inside it or its plot.
-        if (!housing || !PlayerCanEditHousing(player, housing))
+        if (!housing || !PlayerCanEditHousing(player, housing) || housing->NativeMutationBlocked())
             return HOUSING_RESULT_BLUEPRINT_LOCATION_INVALID;
 
+        Housing::NativeBatch batch(*housing);
         if (blueprint->Type != HousingBlueprintType::Room)
             return sHousingBlueprintMgr.ApplyLayout(player, housing, *blueprint, applied);
 
@@ -5173,7 +5622,7 @@ void WorldSession::RespawnHousingAfterBlueprintImport(Player* player, Housing* h
     {
         if (HouseInteriorMap* interiorMap = dynamic_cast<HouseInteriorMap*>(map))
         {
-            if (!interiorChanged || interiorMap->GetOwnerGuid() != ownerGuid)
+            if (!interiorChanged || interiorMap->GetOwnerGuid() != ownerGuid || interiorMap->GetPropertyId() != housing->GetPropertyId())
                 return;
 
             for (ObjectGuid const& decorGuid : removedDecor)

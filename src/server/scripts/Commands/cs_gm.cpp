@@ -32,6 +32,7 @@ EndScriptData */
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "RealmList.h"
+#include "RoleplayCollectionMode.h"
 #include "World.h"
 #include "WorldSession.h"
 
@@ -44,6 +45,19 @@ using namespace Trinity::ChatCommands;
 namespace
 {
     using StaffLevels = std::bitset<256>;
+
+    // A MAP script can invoke these commands through Player:RunCommand.
+    // Refuse before the cosmetic aura or a success notification is sent.
+    bool AllowGameMasterChange(ChatHandler* handler, bool on)
+    {
+        if (!RpsCollection::Enabled() || RpsCollection::IsWorldThread()
+            || RpsCollection::PrepareGameMasterChange(*handler->GetPlayer(), on))
+            return true;
+
+        handler->SendSysMessage("Закройте редактор дома или участок и повторите смену режима ГМ.");
+        handler->SetSentErrorMessage(true);
+        return false;
+    }
 
     bool ParseStaffLevels(std::string_view input, StaffLevels& levels)
     {
@@ -112,6 +126,7 @@ public:
             { "visible",    HandleGMVisibleCommand,     rbac::RBAC_PERM_COMMAND_GM_VISIBLE,     Console::No },
             { "on",         HandleGMOnCommand,          rbac::RBAC_PERM_COMMAND_GM,             Console::No },
             { "off",        HandleGMOffCommand,         rbac::RBAC_PERM_COMMAND_GM,             Console::No },
+            { "world",      HandleGMWorldCommand,       rbac::RBAC_PERM_COMMAND_GM,             Console::No },
             { "commentator",HandleGMCommentatorCommand, rbac::RBAC_PERM_COMMAND_GM,             Console::Yes },
             { "camera",     HandleGMCameraCommand,      rbac::RBAC_PERM_COMMAND_GM,             Console::Yes },
         };
@@ -278,6 +293,9 @@ public:
         }
         else
         {
+            if (!AllowGameMasterChange(handler, true))
+                return false;
+
             _player->AddAura(VISUAL_AURA, _player);
             _player->SetGMVisible(false);
             _player->UpdateObjectVisibility();
@@ -289,6 +307,9 @@ public:
 
     static bool HandleGMOnCommand(ChatHandler* handler)
     {
+        if (!AllowGameMasterChange(handler, true))
+            return false;
+
         handler->GetPlayer()->SetGameMaster(true);
         handler->GetPlayer()->UpdateTriggerVisibility();
         handler->GetSession()->SendNotification(LANG_GM_ON);
@@ -297,9 +318,35 @@ public:
 
     static bool HandleGMOffCommand(ChatHandler* handler)
     {
+        if (!AllowGameMasterChange(handler, false))
+            return false;
+
         handler->GetPlayer()->SetGameMaster(false);
         handler->GetPlayer()->UpdateTriggerVisibility();
         handler->GetSession()->SendNotification(LANG_GM_OFF);
+        return true;
+    }
+
+    static bool HandleGMWorldCommand(ChatHandler* handler, Optional<bool> enable)
+    {
+        Player* player = handler->GetPlayer();
+        if (!player || !RpsCollection::IsWorldThread() || !player->IsInWorld() || player->IsBeingTeleported())
+        {
+            handler->SendSysMessage("Повторите команду в игре после загрузки карты.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+        if (enable && !player->SetGMWorldEnabled(*enable))
+        {
+            handler->SendSysMessage("Для просмотра чужих объектов нужны единая коллекция, уровень ГМ и права на настройку мира и строительство.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        handler->PSendSysMessage("Отдельный режим просмотра (.gm world on/off) %s. В настройке мира ПКМ по чужим объектам и постройкам ГМ %s.",
+            player->IsGMWorldEnabled() ? "включён до выхода из игры" : "выключен",
+            player->CanInspectWorldObjects() ? "доступен" : "недоступен");
+        handler->SendSysMessage("Просмотр не меняет владельца и не даёт бесплатные предметы или краски.");
         return true;
     }
 

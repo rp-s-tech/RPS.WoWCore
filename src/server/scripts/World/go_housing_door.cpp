@@ -128,7 +128,7 @@ public:
                 // Prefer the owner's live settings when online; fall back to the PlotInfo mirror.
                 uint32 settingsFlags = plotInfo->HouseSettingsFlags;
                 if (Player* owner = ObjectAccessor::FindPlayer(plotInfo->OwnerGuid))
-                    if (Housing const* oh = owner->GetHousing())
+                    if (Housing const* oh = owner->GetActivePropertyId() ? owner->GetHousingByHouseGuid(plotInfo->HouseGuid) : owner->GetHousing())
                         settingsFlags = oh->GetSettingsFlags();
 
                 if (!sHousingMgr.CanVisitorAccessPlot(player, plotInfo->OwnerGuid, settingsFlags, true))

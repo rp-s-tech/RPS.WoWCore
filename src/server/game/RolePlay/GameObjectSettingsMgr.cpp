@@ -1,6 +1,8 @@
 #include "GameObjectSettingsMgr.h"
 #include "GameObjectNoteText.h"
 #include "Log.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "Timer.h"
 
 #include <algorithm>
@@ -8,6 +10,14 @@
 
 using GameObjectSettings::Behavior;
 using GameObjectSettingsPolicy::ActionResult;
+
+namespace
+{
+    bool ProtectedSpawn(ObjectGuid::LowType id)
+    {
+        return RpsCollection::GoLock::Busy(id) || RpsCollection::Spawn::Bound(id);
+    }
+}
 
 GameObjectSettingsMgr::GameObjectSettingsMgr(IGameObjectSettingsStorage& storage) : _storage(storage)
 {
@@ -104,6 +114,8 @@ void GameObjectSettingsMgr::Load(std::function<bool(ObjectGuid::LowType)> const&
 
 void GameObjectSettingsMgr::RecordAuthor(ObjectGuid::LowType spawnId, GameObjectAuthor const& author)
 {
+    if (ProtectedSpawn(spawnId))
+        return;
     {
         // The write is queued under the lock, so the cache and the write queue change in the same order.
         std::unique_lock lock(_lock);
@@ -117,6 +129,8 @@ void GameObjectSettingsMgr::RecordAuthor(ObjectGuid::LowType spawnId, GameObject
 
 void GameObjectSettingsMgr::OnAuthorSaved(ObjectGuid::LowType spawnId, GameObjectAuthor const& author)
 {
+    if (ProtectedSpawn(spawnId))
+        return;
     {
         std::unique_lock lock(_lock);
         _authors[spawnId] = author;
@@ -128,6 +142,8 @@ void GameObjectSettingsMgr::OnAuthorSaved(ObjectGuid::LowType spawnId, GameObjec
 
 void GameObjectSettingsMgr::OnSpawnDeleted(ObjectGuid::LowType spawnId)
 {
+    if (ProtectedSpawn(spawnId))
+        return;
     std::unique_lock lock(_lock);
     // The author row is always deleted from storage: one may exist that this cache never saw
     // (written by hand or by another process).
@@ -135,6 +151,24 @@ void GameObjectSettingsMgr::OnSpawnDeleted(ObjectGuid::LowType spawnId)
     _authors.erase(spawnId);
     EraseBehavior(spawnId);
     std::erase_if(_selectedSpawns, [spawnId](auto const& selected) { return selected.second == spawnId; });
+}
+
+void GameObjectSettingsMgr::ApplyCommittedSpawn(ObjectGuid::LowType spawnId, GameObjectAuthor const* author)
+{
+    if (!RpsCollection::GoLock::Busy(spawnId))
+        return;
+    std::unique_lock lock(_lock);
+    if (author)
+        _authors[spawnId] = *author;
+    else
+        _authors.erase(spawnId);
+    // EraseBehavior can issue additional storage writes. The transaction has
+    // already verified that no click behaviour belongs to this spawn.
+    _teleports.erase(spawnId);
+    _notes.erase(spawnId);
+    _undeletedSpawnIds.erase(spawnId);
+    std::erase_if(_selectedSpawns, [spawnId](auto const& selected) { return selected.second == spawnId; });
+    std::erase_if(_uiEvents, [spawnId](UiEvent const& event) { return event.SpawnId == spawnId; });
 }
 
 GameObjectAuthor GameObjectSettingsMgr::GetAuthor(ObjectGuid::LowType spawnId) const
@@ -193,6 +227,22 @@ GameObjectSettingsPolicy::UseDecision GameObjectSettingsMgr::DecideUse(GameObjec
         QueueUiEvent(UiEventKind::Note, actor.PlayerGuid, spawn.SpawnId);
 
     return decision;
+}
+
+bool GameObjectSettingsMgr::OpenPassiveWmoMenu(GameObjectSettings::ActorFacts const& actor, ObjectGuid::LowType spawnId)
+{
+    if (!spawnId || !actor.PlayerGuid || !actor.BnetAccountId || !actor.ModeActive)
+        return false;
+
+    std::unique_lock lock(_lock);
+    auto const author = _authors.find(spawnId);
+    if (author == _authors.end() || author->second.BnetAccountId != actor.BnetAccountId
+        || author->second.PlayerGuid != actor.PlayerGuid || GetBehavior(spawnId) != Behavior::None)
+        return false;
+
+    _selectedSpawns[actor.PlayerGuid] = spawnId;
+    QueueUiEvent(UiEventKind::Menu, actor.PlayerGuid, spawnId);
+    return true;
 }
 
 void GameObjectSettingsMgr::SelectSpawn(ObjectGuid::LowType playerGuid, ObjectGuid::LowType spawnId)
@@ -363,6 +413,8 @@ ActionResult GameObjectSettingsMgr::SetTeleportAsStaff(GameObjectSettings::Actor
 {
     if (!spawn.SpawnId || !spawn.Exists)
         return ActionResult::NoTarget;
+    if (ProtectedSpawn(spawn.SpawnId))
+        return ActionResult::Busy;
 
     std::unique_lock lock(_lock);
     // Staff do not wipe the note of an author without a word: the command explains and stops.
@@ -425,6 +477,8 @@ std::vector<GameObjectSettingsMgr::UiEvent> GameObjectSettingsMgr::DrainUiEvents
 ActionResult GameObjectSettingsMgr::CheckMenuAction(GameObjectSettings::ActorFacts const& actor,
     GameObjectSettings::SpawnFacts const& spawn) const
 {
+    if (ProtectedSpawn(spawn.SpawnId))
+        return ActionResult::Busy;
     auto selected = _selectedSpawns.find(actor.PlayerGuid);
     return GameObjectSettingsPolicy::CheckMenuAction(actor, spawn, _allowedTypes,
         GetAuthorBnetAccountId(spawn.SpawnId), selected != _selectedSpawns.end() ? selected->second : 0);

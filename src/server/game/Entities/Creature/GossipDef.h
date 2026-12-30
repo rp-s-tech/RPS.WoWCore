@@ -22,11 +22,13 @@
 #include "Duration.h"
 #include "ObjectGuid.h"
 #include "Optional.h"
+#include <memory>
 #include <variant>
 
 class Object;
 class Quest;
 class WorldSession;
+namespace RpsProperty::Market { struct GossipPage; }
 struct GossipMenuItems;
 enum class PlayerInteractionType : int32;
 enum class QuestGiverStatus : uint64;
@@ -205,6 +207,9 @@ class TC_GAME_API GossipMenu
         bool IsMenuItemCoded(uint32 orderIndex) const;
 
         void ClearMenu();
+
+        // Server-issued actions live only as long as this exact menu.
+        std::shared_ptr<RpsProperty::Market::GossipPage> PropertyPage;
 
         GossipMenuItemContainer const& GetMenuItems() const
         {

@@ -8,7 +8,9 @@
 #include "noble_next_gobblueprint_mgr.h"
 #include "../GobGroup/noble_next_gobgroup_protocol.h"
 
+#include "AsyncCallbackProcessor.h"
 #include "Chat.h"
+#include "Config.h"
 #include "DB2Stores.h"
 #include "GameObject.h"
 #include "GameObjectData.h"
@@ -20,6 +22,8 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "RBAC.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayPhaseMgr.h"
 #include "StringFormat.h"
 #include "Timer.h"
@@ -30,6 +34,7 @@
 #include <cctype>
 #include <cmath>
 #include <sstream>
+#include <unordered_set>
 
 namespace RoleplayCore::NobleNext
 {
@@ -83,7 +88,7 @@ namespace
     }
 
     GameObjectData const& FillStagedGameObjectData(ObjectGuid::LowType spawnId, uint32 entry, uint32 mapId,
-        Difficulty difficulty, Position const& pos, QuaternionData const& rot)
+        Difficulty difficulty, Position const& pos, QuaternionData const& rot, float size)
     {
         GameObjectData& data = sObjectMgr->NewOrExistGameObjectData(spawnId);
         data.spawnId = spawnId;
@@ -96,7 +101,7 @@ namespace
         data.goState = GO_STATE_READY;
         data.spawnDifficulties = { difficulty };
         data.artKit = 0;
-        data.size = -1.0f;
+        data.size = size;
         if (!data.spawnGroupData)
             data.spawnGroupData = sObjectMgr->GetDefaultSpawnGroup();
         return data;
@@ -170,9 +175,10 @@ namespace
         return world;
     }
 
-    QuaternionData MemberWorldRot(QuaternionData const& centerRot, MemberRelativeTransform const& rel)
+    QuaternionData MemberWorldRot(QuaternionData const& centerRot, MemberRelativeTransform const& rel,
+        GobGroupTransform::Version version)
     {
-        return GobGroupTransform::ApplyRelativeRotation(rel.RelativeRotation, centerRot);
+        return GobGroupTransform::ApplyRelativeRotation(rel.RelativeRotation, centerRot, version);
     }
 
     struct SynthPose
@@ -185,7 +191,8 @@ namespace
         bool IsRoot = false;
     };
 
-    std::vector<SynthPose> SynthesizeWorldPoses(std::vector<GobBlueprintMember> const& members)
+    std::vector<SynthPose> SynthesizeWorldPoses(std::vector<GobBlueprintMember> const& members,
+        GobGroupTransform::Version version)
     {
         std::vector<SynthPose> poses;
         poses.reserve(members.size());
@@ -205,7 +212,7 @@ namespace
             root = &members.front();
 
         QuaternionData const centerRot = GobGroupTransform::ApplyRelativeRotation(
-            root->Relative.RelativeRotation, GobGroupTransform::YawQuat(0.f));
+            root->Relative.RelativeRotation, GobGroupTransform::YawQuat(0.f), version);
         Position const centerPos(0.f, 0.f, 0.f, 0.f);
 
         for (GobBlueprintMember const& m : members)
@@ -223,29 +230,68 @@ namespace
             else
             {
                 pose.Pos = MemberWorldPos(centerPos, centerRot, m.Relative);
-                pose.Rot = MemberWorldRot(centerRot, m.Relative);
+                pose.Rot = MemberWorldRot(centerRot, m.Relative, version);
             }
             poses.push_back(pose);
         }
         return poses;
     }
 
-    void AppendMemberInsertChunks(RoleplayDatabaseTransaction& trans, uint32 blueprintId, uint32 partId,
-        std::vector<GobBlueprintMember> const& members)
+    // A single edit per owner keeps account and staff operations ordered until readback.
+    AsyncCallbackProcessor<TransactionCallback> TemplateCommits;
+    QueryCallbackProcessor TemplateChecks;
+    std::unordered_set<uint32> WritingOwners;
+    bool TemplateSchemaReady = false;
+
+    GobGroupTransform::Version CaptureVersion()
     {
+        return GobBlueprintMgr::HierarchyEnabled() ? GobGroupTransform::Version::Rigid : GobGroupTransform::Version::Legacy;
+    }
+
+    bool ValidSize(float value)
+    {
+        return std::isfinite(value) && (value == -1.f || value > 0.f);
+    }
+
+    // Optional columns permit a v1 server configuration on both pre- and post-migration databases.
+    bool HasColumn(QueryResult const& result, std::string_view column)
+    {
+        for (uint32 i = 0; i < result->GetFieldCount(); ++i)
+            if (column == result->GetFieldMetadata(i).Alias)
+                return true;
+        return false;
+    }
+
+    RoleplayDatabaseTransaction BeginEdit(GobBlueprintRecord const& bp)
+    {
+        RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
+        trans->RequireSession();
+        if (GobBlueprintMgr::HierarchyEnabled())
+        {
+            // The positive revision constraint aborts stale edits before any members change.
+            trans->PAppend("UPDATE gameobject_blueprint SET revision = IF(revision = {} AND deleted = 0, "
+                "revision + 1, 0) WHERE id = {}", bp.Revision, bp.Id);
+        }
+        trans->PAppend("SET @nn_bp_id = {}", bp.Id);
+        return trans;
+    }
+
+    void AppendMemberInsertChunks(RoleplayDatabaseTransaction& trans, std::vector<GobBlueprintMember> const& members)
+    {
+        bool const extended = GobBlueprintMgr::HierarchyEnabled();
         for (size_t offset = 0; offset < members.size(); offset += GOBGROUP_SQL_CHUNK_SIZE)
         {
             size_t const end = std::min(offset + GOBGROUP_SQL_CHUNK_SIZE, members.size());
             std::ostringstream oss;
             oss << "INSERT INTO gameobject_blueprint_member "
                 "(blueprint_id, part_id, sort_order, is_root, entry, offset_x, offset_y, offset_z, offset_o, "
-                "rotation0, rotation1, rotation2, rotation3) VALUES ";
+                "rotation0, rotation1, rotation2, rotation3" << (extended ? ", size_override" : "") << ") VALUES ";
             for (size_t i = offset; i < end; ++i)
             {
                 GobBlueprintMember const& m = members[i];
                 if (i != offset)
                     oss << ',';
-                oss << '(' << blueprintId << ',' << partId << ',' << m.SortOrder << ','
+                oss << "(@nn_bp_id,@nn_bp_part," << m.SortOrder << ','
                     << (m.IsRoot ? 1 : 0) << ',' << m.Entry << ','
                     << GobGroupTransform::FormatSqlFloat(m.Relative.OffsetX) << ','
                     << GobGroupTransform::FormatSqlFloat(m.Relative.OffsetY) << ','
@@ -254,10 +300,23 @@ namespace
                     << GobGroupTransform::FormatSqlFloat(m.Relative.RelativeRotation.x) << ','
                     << GobGroupTransform::FormatSqlFloat(m.Relative.RelativeRotation.y) << ','
                     << GobGroupTransform::FormatSqlFloat(m.Relative.RelativeRotation.z) << ','
-                    << GobGroupTransform::FormatSqlFloat(m.Relative.RelativeRotation.w) << ')';
+                    << GobGroupTransform::FormatSqlFloat(m.Relative.RelativeRotation.w);
+                if (extended)
+                    oss << ',' << GobGroupTransform::FormatSqlFloat(m.Size);
+                oss << ')';
             }
             trans->Append(oss.str().c_str());
         }
+    }
+
+    void AppendPart(RoleplayDatabaseTransaction& trans, GobBlueprintPartType type,
+        ObjectGuid::LowType source, std::vector<GobBlueprintMember> const& members)
+    {
+        trans->PAppend("INSERT INTO gameobject_blueprint_part (blueprint_id, part_type, label, source_root_guid) "
+            "VALUES (@nn_bp_id, '{}', '', {})", PartTypeToSql(type), uint64(source));
+        // Each multi-row insert changes LAST_INSERT_ID. Pin both parent IDs on this connection.
+        trans->Append("SET @nn_bp_part = LAST_INSERT_ID()");
+        AppendMemberInsertChunks(trans, members);
     }
 
     std::vector<GobBlueprintMember> SnapshotToMembers(GobGroupRelativeSnapshot const& snap, QuaternionData const& rootTilt)
@@ -270,6 +329,8 @@ namespace
             row.SortOrder = uint32(i);
             row.IsRoot = (i == 0);
             row.Entry = snap.Members[i].Entry;
+            if (GameObjectData const* data = sObjectMgr->GetGameObjectData(snap.Members[i].SpawnId))
+                row.Size = data->size > 0.f ? data->size : -1.f;
             row.Relative = snap.Members[i].Relative;
             if (i == 0)
             {
@@ -282,24 +343,31 @@ namespace
         return members;
     }
 
-    bool CleanupEmptyPart(uint32 partId, uint32 blueprintId)
+    GobBlueprintMember ReadMember(QueryResult const& result, bool extended)
     {
-        QueryResult still = RoleplayDatabase.PQuery(
-            "SELECT COUNT(*) FROM gameobject_blueprint_member WHERE part_id = {} AND blueprint_id = {}",
-            partId, blueprintId);
-        uint32 count = 0;
-        if (still)
-            if (Field* f = still->Fetch())
-                count = f[0].GetUInt32();
-        if (count == 0)
-        {
-            RoleplayDatabase.DirectPExecute(
-                "DELETE FROM gameobject_blueprint_part WHERE id = {} AND blueprint_id = {} AND part_type <> 'base'",
-                partId, blueprintId);
-            return true;
-        }
-        return false;
+        auto const& row = *result;
+        GobBlueprintMember m;
+        m.Id = row["id"].GetUInt32();
+        m.PartId = row["part_id"].GetUInt32();
+        m.SortOrder = row["sort_order"].GetUInt32();
+        m.IsRoot = row["is_root"].GetUInt8() != 0;
+        m.Entry = row["entry"].GetUInt32();
+        m.Size = extended ? row["size_override"].GetFloat() : -1.f;
+        m.Relative.OffsetX = row["offset_x"].GetFloat();
+        m.Relative.OffsetY = row["offset_y"].GetFloat();
+        m.Relative.OffsetZ = row["offset_z"].GetFloat();
+        m.Relative.OffsetO = row["offset_o"].GetFloat();
+        m.Relative.RelativeRotation = QuaternionData(row["rotation0"].GetFloat(), row["rotation1"].GetFloat(),
+            row["rotation2"].GetFloat(), row["rotation3"].GetFloat());
+        return m;
     }
+}
+
+bool GobBlueprintMgr::HierarchyEnabled()
+{
+    static bool const enabled = sConfigMgr->GetBoolDefault("Roleplay.GobBlueprint.Hierarchy.Enable",
+            sConfigMgr->GetBoolDefault("Roleplay.GobBlueprint.V2.Enable", false, true), true);
+    return enabled;
 }
 
 GobBlueprintMgr& GobBlueprintMgr::Instance()
@@ -334,6 +402,12 @@ bool GobBlueprintMgr::NormalizeName(std::string& name, std::string& error) const
     if (name.empty())
     {
         error = "Нужно указать имя шаблона";
+        return false;
+    }
+    uint32 owner = 0, id = 0;
+    if (HierarchyEnabled() && ParseKey(name, owner, id))
+    {
+        error = "Имя не должно совпадать с форматом ключа шаблона";
         return false;
     }
     return true;
@@ -444,25 +518,28 @@ bool GobBlueprintMgr::LoadMembersAndParts(GobBlueprintRecord& out, std::string& 
     }
 
     if (QueryResult members = RoleplayDatabase.PQuery(
-        "SELECT id, part_id, sort_order, is_root, entry, offset_x, offset_y, offset_z, offset_o, "
-        "rotation0, rotation1, rotation2, rotation3 "
-        "FROM gameobject_blueprint_member WHERE blueprint_id = {} "
+        "SELECT * FROM gameobject_blueprint_member WHERE blueprint_id = {} "
         "ORDER BY is_root DESC, sort_order ASC, id ASC", out.Id))
     {
+        bool const extended = HasColumn(members, "size_override");
+        if (HierarchyEnabled() && !extended)
+        {
+            error = "Не установлена схема связей объектов в шаблонах";
+            return false;
+        }
         do
         {
-            Field* m = members->Fetch();
-            GobBlueprintMember row;
-            row.Id = m[0].GetUInt32();
-            row.PartId = m[1].GetUInt32();
-            row.SortOrder = m[2].GetUInt32();
-            row.IsRoot = m[3].GetUInt8() != 0;
-            row.Entry = m[4].GetUInt32();
-            row.Relative.OffsetX = m[5].GetFloat();
-            row.Relative.OffsetY = m[6].GetFloat();
-            row.Relative.OffsetZ = m[7].GetFloat();
-            row.Relative.OffsetO = m[8].GetFloat();
-            row.Relative.RelativeRotation = QuaternionData(m[9].GetFloat(), m[10].GetFloat(), m[11].GetFloat(), m[12].GetFloat());
+            GobBlueprintMember row = ReadMember(members, extended);
+            if (!row.IsRoot && !row.Entry)
+            {
+                error = "Виртуальным может быть только центр шаблона";
+                return false;
+            }
+            if (!ValidSize(row.Size) || (!HierarchyEnabled() && row.Size > 0.f))
+            {
+                error = "Проверьте масштаб объектов и настройку Roleplay.GobBlueprint.Hierarchy.Enable";
+                return false;
+            }
             out.Members.push_back(row);
         } while (members->NextRow());
     }
@@ -471,7 +548,12 @@ bool GobBlueprintMgr::LoadMembersAndParts(GobBlueprintRecord& out, std::string& 
     for (GobBlueprintMember const& m : out.Members)
         if (m.IsRoot)
             ++rootCount;
-    if (!out.Members.empty() && rootCount != 1)
+    if (out.PhysicalMemberCount() > GOBGROUP_MAX_MEMBERS)
+    {
+        error = "Шаблон превышает лимит объектов";
+        return false;
+    }
+    if (rootCount != 1)
     {
         error = Trinity::StringFormat("Шаблон {} повреждён: ожидался ровно один root, найдено {}", out.Id, rootCount);
         return false;
@@ -483,21 +565,30 @@ bool GobBlueprintMgr::LoadBlueprintById(uint32 blueprintId, GobBlueprintRecord& 
 {
     out = {};
     QueryResult result = RoleplayDatabase.PQuery(
-        "SELECT id, owner_account_id, name, description, is_public, deleted "
-        "FROM gameobject_blueprint WHERE id = {} LIMIT 1", blueprintId);
+        "SELECT * FROM gameobject_blueprint WHERE id = {} LIMIT 1", blueprintId);
     if (!result)
     {
         error = Trinity::StringFormat("Шаблон id={} не найден", blueprintId);
         return false;
     }
 
-    Field* fields = result->Fetch();
-    out.Id = fields[0].GetUInt32();
-    out.OwnerAccountId = fields[1].GetUInt32();
-    out.Name = fields[2].GetString();
-    out.Description = fields[3].GetString();
-    out.IsPublic = fields[4].GetUInt8() != 0;
-    out.Deleted = fields[5].GetUInt8() != 0;
+    auto const& row = *result;
+    out.Id = row["id"].GetUInt32();
+    out.OwnerAccountId = row["owner_account_id"].GetUInt32();
+    out.Name = row["name"].GetString();
+    out.Description = row["description"].GetString();
+    out.IsPublic = row["is_public"].GetUInt8() != 0;
+    out.Deleted = row["deleted"].GetUInt8() != 0;
+    if (HasColumn(result, "transform_version"))
+        out.TransformVersion = GobGroupTransform::Version(row["transform_version"].GetUInt8());
+    if (HasColumn(result, "revision"))
+        out.Revision = row["revision"].GetUInt64();
+    if ((HierarchyEnabled() && !out.Revision) || (out.TransformVersion != GobGroupTransform::Version::Legacy
+        && (!HierarchyEnabled() || out.TransformVersion != GobGroupTransform::Version::Rigid)))
+    {
+        error = "Версия шаблона или схема БД несовместима с текущим режимом";
+        return false;
+    }
     if (out.Deleted)
     {
         error = Trinity::StringFormat("Шаблон «{}» удалён", out.Name);
@@ -513,6 +604,11 @@ bool GobBlueprintMgr::ResolveBlueprint(Player* player, std::string const& keyOrN
     if (!player)
     {
         error = "Нужен игрок";
+        return false;
+    }
+    if (HierarchyEnabled() && !TemplateSchemaReady)
+    {
+        error = "Недоступна схема шаблонов. Проверьте миграции roleplay и world.";
         return false;
     }
 
@@ -551,6 +647,11 @@ bool GobBlueprintMgr::ResolveBlueprint(Player* player, std::string const& keyOrN
     if (!CanDiscover(player, out))
     {
         error = "Нет доступа к этому шаблону";
+        return false;
+    }
+    if (HierarchyEnabled() && WritingOwners.contains(out.OwnerAccountId))
+    {
+        error = "Дождитесь сохранения предыдущего шаблона владельца";
         return false;
     }
     if (forMutate && !CanMutate(player, out))
@@ -610,8 +711,27 @@ bool GobBlueprintMgr::CaptureActiveGroup(Player* player, GobGroupRelativeSnapsho
         return false;
     }
 
+    for (GobGroupRelativeMember& member : snap.Members)
+    {
+        GameObjectData const* data = sObjectMgr->GetGameObjectData(member.SpawnId);
+        if (!data || !std::isfinite(data->size) || data->id != member.Entry)
+        {
+            error = "Данные объекта изменились или масштаб некорректен";
+            return false;
+        }
+        member.Relative = GobGroupTransform::ConvertRelative(member.Relative, rootData->rotation,
+            GobGroupTransform::CurrentVersion(), CaptureVersion());
+        auto const& rel = member.Relative;
+        if (!GobGroupTransform::IsFinite(Position(rel.OffsetX, rel.OffsetY, rel.OffsetZ, rel.OffsetO))
+            || !GobGroupTransform::IsFinite(rel.RelativeRotation))
+        {
+            error = "Некорректное положение объекта в группе";
+            return false;
+        }
+    }
+
     float const rootO = rootData->spawnPoint.GetOrientation();
-    rootTilt = GobGroupTransform::ComputeRelativeRotation(rootData->rotation, GobGroupTransform::YawQuat(rootO));
+    rootTilt = GobGroupTransform::ComputeRelativeRotation(rootData->rotation, GobGroupTransform::YawQuat(rootO), CaptureVersion());
     if (!GobGroupTransform::IsFinite(rootTilt))
     {
         error = "Некорректный tilt корня активной группы";
@@ -630,84 +750,138 @@ bool GobBlueprintMgr::CaptureActiveGroup(Player* player, GobGroupRelativeSnapsho
     return true;
 }
 
-bool GobBlueprintMgr::PersistMembers(RoleplayDatabaseTransaction& trans, uint32 blueprintId, uint32 partId,
-    std::vector<GobBlueprintMember> const& members)
+void GobBlueprintMgr::PollTemplateWrites()
 {
-    if (members.empty())
-        return true;
-    AppendMemberInsertChunks(trans, blueprintId, partId, members);
-    return true;
+    if (!HierarchyEnabled())
+        return;
+
+    // Unknown column errors are fatal in MySQLConnection. Probe once without referencing
+    // any extended columns directly, including on an empty pre-migration installation.
+    static bool checked = false;
+    if (!checked)
+    {
+        checked = true;
+        TemplateChecks.AddCallback(RoleplayDatabase.AsyncQuery(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=DATABASE() AND "
+            "((table_name='gameobject_blueprint' AND column_name IN ('revision','transform_version','active_name')) "
+            "OR (table_name='gameobject_blueprint_member' AND column_name='size_override'))").WithCallback(
+            [](QueryResult result)
+            {
+                TemplateSchemaReady = result && result->GetRowCount() == 4;
+                if (!TemplateSchemaReady)
+                    TC_LOG_ERROR("scripts", "GobBlueprint hierarchy writes disabled: check Roleplay migration 2026_12_26_20_gobblueprint_hierarchy.sql");
+            }));
+    }
+    TemplateCommits.ProcessReadyCallbacks();
+    TemplateChecks.ProcessReadyCallbacks();
 }
 
-bool GobBlueprintMgr::ReplaceComposition(uint32 blueprintId, std::vector<GobBlueprintMember> const& members,
-    ObjectGuid::LowType sourceRootGuid, std::string& error)
+bool GobBlueprintMgr::SubmitTemplateWrite(Player* player, GobBlueprintRecord const& bp, RoleplayDatabaseTransaction trans,
+    std::string verb, bool silent, std::string& error)
 {
-    if (members.empty() || members.size() > 1 + GOBGROUP_MAX_MEMBERS)
+    if (!HierarchyEnabled())
     {
-        error = Trinity::StringFormat("Число members в шаблоне должно быть 1..{}", 1 + GOBGROUP_MAX_MEMBERS);
+        RoleplayDatabase.DirectCommitTransaction(trans);
+        // DirectCommitTransaction returns void. A replacement must have a fresh base part even
+        // when the old and new compositions have exactly the same number of rows.
+        if (verb == "new" || verb == "update")
+        {
+            QueryResult result = RoleplayDatabase.PQuery(
+                "SELECT p.id FROM gameobject_blueprint b JOIN gameobject_blueprint_part p ON p.blueprint_id=b.id "
+                "WHERE b.owner_account_id={} AND b.name='{}' AND b.deleted=0 AND p.part_type='base' LIMIT 1",
+                bp.OwnerAccountId, EscapeSql(bp.Name));
+            if (!result || std::any_of(bp.Parts.begin(), bp.Parts.end(), [&](GobBlueprintPart const& part)
+                { return part.Id == result->Fetch()[0].GetUInt32(); }))
+            {
+                error = "Не удалось подтвердить запись состава шаблона";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (!TemplateSchemaReady)
+    {
+        error = "Недоступна схема шаблонов. Проверьте миграции roleplay и world.";
+        return false;
+    }
+    uint32 const owner = bp.OwnerAccountId;
+    if (!WritingOwners.insert(owner).second)
+    {
+        error = "Дождитесь сохранения предыдущего шаблона владельца";
         return false;
     }
 
-    uint32 physical = 0;
-    uint32 roots = 0;
-    for (GobBlueprintMember const& m : members)
+    // Do not retain a player or session across either asynchronous boundary.
+    ObjectGuid const guid = player->GetGUID();
+    GobGroupProtocol::SendBlueprintResult(player, verb, "queued", bp.Id ? bp.Key() : bp.Name);
+    auto finish = [this, guid, login = player->GetInGameTime(), owner, verb, silent, revision = bp.Revision + 1](QueryResult result)
     {
-        if (m.IsRoot)
-            ++roots;
-        if (m.Entry != 0)
-            ++physical;
-    }
-    if (roots != 1)
-    {
-        error = "В составе шаблона должен быть ровно один root";
-        return false;
-    }
-    if (physical > GOBGROUP_MAX_MEMBERS)
-    {
-        error = Trinity::StringFormat("Слишком много физических GO (лимит {})", GOBGROUP_MAX_MEMBERS);
-        return false;
-    }
+        WritingOwners.erase(owner);
+        Player* actor = ObjectAccessor::FindPlayer(guid);
+        if (!actor || !actor->GetSession() || actor->GetInGameTime() != login)
+            return;
+        auto reject = [&]()
+        {
+            std::string const message = "Запись не подтверждена. Обновите список шаблонов перед повтором.";
+            if (!silent)
+                ChatHandler(actor->GetSession()).SendSysMessage(message.c_str());
+            GobGroupProtocol::SendBlueprintResult(actor, verb, "error", message);
+        };
+        if (!result || (*result)["revision"].GetUInt64() != revision
+            || ((*result)["deleted"].GetUInt8() != 0) != (verb == "delete"))
+            return reject();
 
-    RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
-    trans->PAppend("DELETE FROM gameobject_blueprint_member WHERE blueprint_id = {}", blueprintId);
-    trans->PAppend("DELETE FROM gameobject_blueprint_part WHERE blueprint_id = {}", blueprintId);
-    trans->PAppend(
-        "INSERT INTO gameobject_blueprint_part (blueprint_id, part_type, label, source_root_guid) "
-        "VALUES ({}, 'base', '', {})",
-        blueprintId, uint64(sourceRootGuid));
-    RoleplayDatabase.DirectCommitTransaction(trans);
+        GobBlueprintRecord record;
+        record.Id = (*result)["blueprint_id"].GetUInt32();
+        record.OwnerAccountId = owner;
+        record.Name = (*result)["name"].GetString();
+        record.Description = (*result)["description"].GetString();
+        record.IsPublic = (*result)["is_public"].GetUInt8() != 0;
+        record.TransformVersion = GobGroupTransform::Version((*result)["transform_version"].GetUInt8());
+        record.Revision = revision;
+        if (!CanDiscover(actor, record))
+            return reject();
+        FillCapabilities(actor, record);
+        std::unordered_set<uint32> seenParts;
+        do
+        {
+            GobBlueprintMember const member = ReadMember(result, true);
+            record.Members.push_back(member);
+            if (seenParts.insert(member.PartId).second)
+                record.Parts.push_back({ member.PartId, PartTypeFromSql((*result)["part_type"].GetString()),
+                    (*result)["label"].GetString(), (*result)["source_root_guid"].GetUInt64() });
+        } while (result->NextRow());
 
-    QueryResult partResult = RoleplayDatabase.PQuery(
-        "SELECT id FROM gameobject_blueprint_part WHERE blueprint_id = {} AND part_type = 'base' "
-        "ORDER BY id DESC LIMIT 1", blueprintId);
-    if (!partResult)
-    {
-        error = "Не удалось создать base-part шаблона";
-        return false;
-    }
-    uint32 const partId = partResult->Fetch()[0].GetUInt32();
+        std::string detail = record.Key();
+        if (verb == "new" || verb == "update")
+            detail += ":" + std::to_string(record.PhysicalMemberCount());
+        else if (verb == "set-public")
+            detail += record.IsPublic ? ":1" : ":0";
+        else if (verb == "rename")
+            detail += "->" + record.Name;
+        if (!silent)
+            ChatHandler(actor->GetSession()).PSendSysMessage("Шаблон %s: изменения сохранены.", record.Key().c_str());
+        GobGroupProtocol::SendBlueprintResult(actor, verb, "ok", detail);
+        if (verb != "delete")
+            GobGroupProtocol::SendBlueprintInfo(actor, record);
+    };
 
-    RoleplayDatabaseTransaction memberTrans = RoleplayDatabase.BeginTransaction();
-    if (!PersistMembers(memberTrans, blueprintId, partId, members))
-    {
-        error = "Не удалось подготовить INSERT members";
-        return false;
-    }
-    RoleplayDatabase.DirectCommitTransaction(memberTrans);
-
-    QueryResult countResult = RoleplayDatabase.PQuery(
-        "SELECT COUNT(*) FROM gameobject_blueprint_member WHERE blueprint_id = {}", blueprintId);
-    uint32 actual = 0;
-    if (countResult)
-        if (Field* f = countResult->Fetch())
-            actual = f[0].GetUInt32();
-    if (actual != members.size())
-    {
-        error = Trinity::StringFormat(
-            "Не удалось записать members шаблона id={} (ожидали {}, получили {})",
-            blueprintId, members.size(), actual);
-        return false;
-    }
+    std::string const predicate = bp.Id ? Trinity::StringFormat("b.id={}", bp.Id)
+        : Trinity::StringFormat("b.name='{}' AND b.deleted=0", EscapeSql(bp.Name));
+    std::string const query = Trinity::StringFormat(
+        "SELECT m.*, b.name, b.description, b.is_public, b.deleted, b.revision, b.transform_version, "
+        "p.part_type, p.label, p.source_root_guid FROM gameobject_blueprint b "
+        "JOIN gameobject_blueprint_member m ON m.blueprint_id=b.id "
+        "JOIN gameobject_blueprint_part p ON p.id=m.part_id AND p.blueprint_id=b.id "
+        "WHERE b.owner_account_id={} AND {} ORDER BY m.is_root DESC,m.sort_order,m.id", owner, predicate);
+    TemplateCommits.AddCallback(RoleplayDatabase.AsyncCommitTransaction(trans)).AfterComplete(
+        [finish, query](bool ok)
+        {
+            if (!ok)
+                return finish(nullptr);
+            TemplateChecks.AddCallback(RoleplayDatabase.AsyncQuery(query.c_str()).WithCallback(finish));
+        });
     return true;
 }
 
@@ -720,7 +894,9 @@ bool GobBlueprintMgr::HasBusySpawn(uint32 accountId) const
     return phase == SpawnPhase::WorldPending
         || phase == SpawnPhase::RoleplayPending
         || phase == SpawnPhase::RoleplayWriting
-        || phase == SpawnPhase::RuntimePending;
+        || phase == SpawnPhase::RuntimePending
+        || phase == SpawnPhase::Compensating
+        || phase == SpawnPhase::Reconcile;
 }
 
 bool GobBlueprintMgr::List(Player* player, GobBlueprintListScope scope, std::string const& filter,
@@ -802,7 +978,7 @@ bool GobBlueprintMgr::Info(Player* player, std::string const& keyOrName, GobBlue
     return ResolveBlueprint(player, keyOrName, false, false, out, error);
 }
 
-bool GobBlueprintMgr::NewFromActiveGroup(Player* player, std::string const& name, std::string& error)
+bool GobBlueprintMgr::NewFromActiveGroup(Player* player, std::string const& name, std::string& error, bool silent)
 {
     if (!player)
     {
@@ -831,7 +1007,7 @@ bool GobBlueprintMgr::NewFromActiveGroup(Player* player, std::string const& name
 
     uint32 const owner = GetAccountId(player);
     std::string const escaped = EscapeSql(normalized);
-    if (RoleplayDatabase.PQuery(
+    if (!HierarchyEnabled() && RoleplayDatabase.PQuery(
         "SELECT id FROM gameobject_blueprint WHERE owner_account_id = {} AND name = '{}' AND deleted = 0 LIMIT 1",
         owner, escaped))
     {
@@ -841,75 +1017,20 @@ bool GobBlueprintMgr::NewFromActiveGroup(Player* player, std::string const& name
 
     std::vector<GobBlueprintMember> const members = SnapshotToMembers(snap, rootTilt);
 
-    // Step 1: header → known blueprint id
-    RoleplayDatabase.DirectPExecute(
-        "INSERT INTO gameobject_blueprint (owner_account_id, name, description, is_public, deleted) "
-        "VALUES ({}, '{}', '', 0, 0)",
-        owner, escaped);
-
-    QueryResult idResult = RoleplayDatabase.PQuery(
-        "SELECT id FROM gameobject_blueprint WHERE owner_account_id = {} AND name = '{}' AND deleted = 0 LIMIT 1",
-        owner, escaped);
-    if (!idResult)
-    {
-        error = "Не удалось записать шаблон в БД";
-        return false;
-    }
-    uint32 const blueprintId = idResult->Fetch()[0].GetUInt32();
-
-    // Step 2: base part → known part id
-    RoleplayDatabase.DirectPExecute(
-        "INSERT INTO gameobject_blueprint_part (blueprint_id, part_type, label, source_root_guid) "
-        "VALUES ({}, 'base', '', {})",
-        blueprintId, uint64(snap.RootGuid));
-
-    QueryResult partResult = RoleplayDatabase.PQuery(
-        "SELECT id FROM gameobject_blueprint_part WHERE blueprint_id = {} ORDER BY id DESC LIMIT 1",
-        blueprintId);
-    if (!partResult)
-    {
-        RoleplayDatabase.DirectPExecute("DELETE FROM gameobject_blueprint WHERE id = {}", blueprintId);
-        error = "Не удалось создать base-part шаблона";
-        return false;
-    }
-    uint32 const partId = partResult->Fetch()[0].GetUInt32();
-
-    // Step 3: members with known ids
+    GobBlueprintRecord bp;
+    bp.OwnerAccountId = owner;
+    bp.Name = normalized;
     RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
-    PersistMembers(trans, blueprintId, partId, members);
-    RoleplayDatabase.DirectCommitTransaction(trans);
-
-    QueryResult countResult = RoleplayDatabase.PQuery(
-        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN entry <> 0 THEN 1 ELSE 0 END), 0) "
-        "FROM gameobject_blueprint_member WHERE blueprint_id = {}", blueprintId);
-    uint32 actualTotal = 0;
-    uint32 actualPhysical = 0;
-    if (countResult)
-    {
-        Field* f = countResult->Fetch();
-        actualTotal = f[0].GetUInt32();
-        actualPhysical = f[1].GetUInt32();
-    }
-
-    uint32 expectedPhysical = 0;
-    for (GobBlueprintMember const& m : members)
-        if (m.Entry != 0)
-            ++expectedPhysical;
-
-    if (actualTotal != members.size() || actualPhysical != expectedPhysical)
-    {
-        RoleplayDatabase.DirectPExecute("DELETE FROM gameobject_blueprint_member WHERE blueprint_id = {}", blueprintId);
-        RoleplayDatabase.DirectPExecute("DELETE FROM gameobject_blueprint_part WHERE blueprint_id = {}", blueprintId);
-        RoleplayDatabase.DirectPExecute("DELETE FROM gameobject_blueprint WHERE id = {}", blueprintId);
-        error = Trinity::StringFormat(
-            "Не удалось записать members шаблона «{}» (ожидали {} / физ. {}, получили {} / физ. {})",
-            normalized, members.size(), expectedPhysical, actualTotal, actualPhysical);
-        return false;
-    }
-    return true;
+    trans->RequireSession();
+    trans->PAppend("INSERT INTO gameobject_blueprint (owner_account_id, name, description, is_public, deleted{}) "
+        "VALUES ({}, '{}', '', 0, 0{})", HierarchyEnabled() ? ", transform_version" : "", owner, escaped,
+        HierarchyEnabled() ? ", 2" : "");
+    trans->Append("SET @nn_bp_id = LAST_INSERT_ID()");
+    AppendPart(trans, GobBlueprintPartType::Base, snap.RootGuid, members);
+    return SubmitTemplateWrite(player, bp, trans, "new", silent, error);
 }
 
-bool GobBlueprintMgr::UpdateFromActiveGroup(Player* player, std::string const& keyOrName, std::string& error)
+bool GobBlueprintMgr::UpdateFromActiveGroup(Player* player, std::string const& keyOrName, std::string& error, bool silent)
 {
     if (!player)
     {
@@ -937,25 +1058,27 @@ bool GobBlueprintMgr::UpdateFromActiveGroup(Player* player, std::string const& k
     }
 
     std::vector<GobBlueprintMember> const members = SnapshotToMembers(snap, rootTilt);
-    if (!ReplaceComposition(existing.Id, members, snap.RootGuid, error))
-        return false;
-
-    RoleplayDatabase.DirectPExecute(
-        "UPDATE gameobject_blueprint SET updated_at = CURRENT_TIMESTAMP WHERE id = {}", existing.Id);
-    return true;
+    RoleplayDatabaseTransaction trans = BeginEdit(existing);
+    trans->PAppend("DELETE FROM gameobject_blueprint_member WHERE blueprint_id = {}", existing.Id);
+    trans->PAppend("DELETE FROM gameobject_blueprint_part WHERE blueprint_id = {}", existing.Id);
+    AppendPart(trans, GobBlueprintPartType::Base, snap.RootGuid, members);
+    trans->PAppend("UPDATE gameobject_blueprint SET updated_at = CURRENT_TIMESTAMP{} WHERE id = {}",
+        HierarchyEnabled() ? ", transform_version = 2" : "", existing.Id);
+    return SubmitTemplateWrite(player, existing, trans, "update", silent, error);
 }
 
-bool GobBlueprintMgr::Delete(Player* player, std::string const& keyOrName, std::string& error)
+bool GobBlueprintMgr::Delete(Player* player, std::string const& keyOrName, std::string& error, bool silent)
 {
     GobBlueprintRecord existing;
     if (!ResolveBlueprint(player, keyOrName, true, false, existing, error))
         return false;
 
-    RoleplayDatabase.DirectPExecute("UPDATE gameobject_blueprint SET deleted = 1 WHERE id = {}", existing.Id);
-    return true;
+    auto trans = BeginEdit(existing);
+    trans->PAppend("UPDATE gameobject_blueprint SET deleted = 1 WHERE id = {}", existing.Id);
+    return SubmitTemplateWrite(player, existing, trans, "delete", silent, error);
 }
 
-bool GobBlueprintMgr::Rename(Player* player, std::string const& keyOrName, std::string const& newName, std::string& error)
+bool GobBlueprintMgr::Rename(Player* player, std::string const& keyOrName, std::string const& newName, std::string& error, bool silent)
 {
     GobBlueprintRecord existing;
     if (!ResolveBlueprint(player, keyOrName, true, false, existing, error))
@@ -965,24 +1088,28 @@ bool GobBlueprintMgr::Rename(Player* player, std::string const& keyOrName, std::
     if (!NormalizeName(normalized, error))
         return false;
     if (normalized == existing.Name)
-        return true;
+    {
+        error = "У шаблона уже это имя";
+        return false;
+    }
 
     std::string const escapedNew = EscapeSql(normalized);
     if (RoleplayDatabase.PQuery(
-        "SELECT id FROM gameobject_blueprint WHERE owner_account_id = {} AND name = '{}' AND deleted = 0 LIMIT 1",
-        existing.OwnerAccountId, escapedNew))
+        "SELECT id FROM gameobject_blueprint WHERE owner_account_id = {} AND name = '{}' AND deleted = 0 AND id <> {} LIMIT 1",
+        existing.OwnerAccountId, escapedNew, existing.Id))
     {
         error = Trinity::StringFormat("Шаблон «{}» уже существует у этого владельца", normalized);
         return false;
     }
 
-    RoleplayDatabase.DirectPExecute(
+    auto trans = BeginEdit(existing);
+    trans->PAppend(
         "UPDATE gameobject_blueprint SET name = '{}' WHERE id = {}",
         escapedNew, existing.Id);
-    return true;
+    return SubmitTemplateWrite(player, existing, trans, "rename", silent, error);
 }
 
-bool GobBlueprintMgr::SetPublic(Player* player, std::string const& keyOrName, bool isPublic, std::string& error)
+bool GobBlueprintMgr::SetPublic(Player* player, std::string const& keyOrName, bool isPublic, std::string& error, bool silent)
 {
     GobBlueprintRecord existing;
     if (!ResolveBlueprint(player, keyOrName, true, false, existing, error))
@@ -993,15 +1120,28 @@ bool GobBlueprintMgr::SetPublic(Player* player, std::string const& keyOrName, bo
         return false;
     }
 
-    RoleplayDatabase.DirectPExecute(
+    auto trans = BeginEdit(existing);
+    trans->PAppend(
         "UPDATE gameobject_blueprint SET is_public = {} WHERE id = {}",
         isPublic ? 1 : 0, existing.Id);
-    return true;
+    return SubmitTemplateWrite(player, existing, trans, "set-public", silent, error);
 }
 
 bool GobBlueprintMgr::MemberAddObject(Player* player, std::string const& keyOrName,
-    ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType objectGuid, std::string& error)
+    ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType objectGuid, std::string& error, bool silent)
 {
+    if (RpsCollection::Spawn::Bound(objectGuid))
+    {
+        error = "GO из коллекции декора нельзя добавить в шаблон.";
+        return false;
+    }
+
+    if (RpsCollection::GoLock::Busy(objectGuid))
+    {
+        error = "Объект открыт в редакторе участка.";
+        return false;
+    }
+
     GobBlueprintRecord bp;
     if (!ResolveBlueprint(player, keyOrName, true, false, bp, error))
         return false;
@@ -1049,7 +1189,7 @@ bool GobBlueprintMgr::MemberAddObject(Player* player, std::string const& keyOrNa
     }
 
     MemberRelativeTransform rel = GobGroupTransform::ComputeRelative(
-        anchorData->spawnPoint, anchorData->rotation, objectData->spawnPoint, objectData->rotation);
+        anchorData->spawnPoint, anchorData->rotation, objectData->spawnPoint, objectData->rotation, bp.TransformVersion);
     if (!GobGroupTransform::IsFinite(Position(rel.OffsetX, rel.OffsetY, rel.OffsetZ, rel.OffsetO))
         || !GobGroupTransform::IsFinite(rel.RelativeRotation))
     {
@@ -1061,38 +1201,23 @@ bool GobBlueprintMgr::MemberAddObject(Player* player, std::string const& keyOrNa
     for (GobBlueprintMember const& m : bp.Members)
         sortOrder = std::max(sortOrder, m.SortOrder + 1);
 
-    RoleplayDatabase.DirectPExecute(
-        "INSERT INTO gameobject_blueprint_part (blueprint_id, part_type, label, source_root_guid) "
-        "VALUES ({}, 'object', '', {})",
-        bp.Id, uint64(objectGuid));
-    QueryResult partResult = RoleplayDatabase.PQuery(
-        "SELECT id FROM gameobject_blueprint_part WHERE blueprint_id = {} ORDER BY id DESC LIMIT 1", bp.Id);
-    if (!partResult)
+    if (!std::isfinite(objectData->size))
     {
-        error = "Не удалось создать object-part";
+        error = "Некорректный масштаб объекта";
         return false;
     }
-    uint32 const partId = partResult->Fetch()[0].GetUInt32();
-
-    RoleplayDatabase.DirectPExecute(
-        "INSERT INTO gameobject_blueprint_member "
-        "(blueprint_id, part_id, sort_order, is_root, entry, offset_x, offset_y, offset_z, offset_o, "
-        "rotation0, rotation1, rotation2, rotation3) VALUES "
-        "({}, {}, {}, 0, {}, {}, {}, {}, {}, {}, {}, {}, {})",
-        bp.Id, partId, sortOrder, objectData->id,
-        GobGroupTransform::FormatSqlFloat(rel.OffsetX),
-        GobGroupTransform::FormatSqlFloat(rel.OffsetY),
-        GobGroupTransform::FormatSqlFloat(rel.OffsetZ),
-        GobGroupTransform::FormatSqlFloat(rel.OffsetO),
-        GobGroupTransform::FormatSqlFloat(rel.RelativeRotation.x),
-        GobGroupTransform::FormatSqlFloat(rel.RelativeRotation.y),
-        GobGroupTransform::FormatSqlFloat(rel.RelativeRotation.z),
-        GobGroupTransform::FormatSqlFloat(rel.RelativeRotation.w));
-    return true;
+    GobBlueprintMember row;
+    row.SortOrder = sortOrder;
+    row.Entry = objectData->id;
+    row.Size = objectData->size > 0.f ? objectData->size : -1.f;
+    row.Relative = rel;
+    auto trans = BeginEdit(bp);
+    AppendPart(trans, GobBlueprintPartType::Object, objectGuid, { row });
+    return SubmitTemplateWrite(player, bp, trans, "member-add", silent, error);
 }
 
 bool GobBlueprintMgr::MemberAddGroup(Player* player, std::string const& keyOrName,
-    ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType groupGuid, std::string& error)
+    ObjectGuid::LowType anchorGroupGuid, ObjectGuid::LowType groupGuid, std::string& error, bool silent)
 {
     GobBlueprintRecord bp;
     if (!ResolveBlueprint(player, keyOrName, true, false, bp, error))
@@ -1170,8 +1295,14 @@ bool GobBlueprintMgr::MemberAddGroup(Player* player, std::string const& keyOrNam
         row.SortOrder = sortOrder++;
         row.IsRoot = false;
         row.Entry = data->id;
+        if (!std::isfinite(data->size))
+        {
+            error = "Некорректный масштаб объекта группы";
+            return false;
+        }
+        row.Size = data->size > 0.f ? data->size : -1.f;
         row.Relative = GobGroupTransform::ComputeRelative(
-            anchorData->spawnPoint, anchorData->rotation, data->spawnPoint, data->rotation);
+            anchorData->spawnPoint, anchorData->rotation, data->spawnPoint, data->rotation, bp.TransformVersion);
         if (!GobGroupTransform::IsFinite(Position(row.Relative.OffsetX, row.Relative.OffsetY, row.Relative.OffsetZ, row.Relative.OffsetO))
             || !GobGroupTransform::IsFinite(row.Relative.RelativeRotation))
         {
@@ -1181,26 +1312,12 @@ bool GobBlueprintMgr::MemberAddGroup(Player* player, std::string const& keyOrNam
         toInsert.push_back(row);
     }
 
-    RoleplayDatabase.DirectPExecute(
-        "INSERT INTO gameobject_blueprint_part (blueprint_id, part_type, label, source_root_guid) "
-        "VALUES ({}, 'group', '', {})",
-        bp.Id, uint64(addRoot));
-    QueryResult partResult = RoleplayDatabase.PQuery(
-        "SELECT id FROM gameobject_blueprint_part WHERE blueprint_id = {} ORDER BY id DESC LIMIT 1", bp.Id);
-    if (!partResult)
-    {
-        error = "Не удалось создать group-part";
-        return false;
-    }
-    uint32 const partId = partResult->Fetch()[0].GetUInt32();
-
-    RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
-    PersistMembers(trans, bp.Id, partId, toInsert);
-    RoleplayDatabase.DirectCommitTransaction(trans);
-    return true;
+    auto trans = BeginEdit(bp);
+    AppendPart(trans, GobBlueprintPartType::Group, addRoot, toInsert);
+    return SubmitTemplateWrite(player, bp, trans, "member-add", silent, error);
 }
 
-bool GobBlueprintMgr::MemberRemoveObject(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error)
+bool GobBlueprintMgr::MemberRemoveObject(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error, bool silent)
 {
     GobBlueprintRecord bp;
     if (!ResolveBlueprint(player, keyOrName, true, false, bp, error))
@@ -1227,24 +1344,22 @@ bool GobBlueprintMgr::MemberRemoveObject(Player* player, std::string const& keyO
         return false;
     }
 
-    if (target->IsRoot && target->Entry != 0)
+    auto trans = BeginEdit(bp);
+    if (target->IsRoot)
     {
-        // Convert physical root → virtual center, keep pose/tilt.
-        RoleplayDatabase.DirectPExecute(
-            "UPDATE gameobject_blueprint_member SET entry = 0 WHERE id = {} AND blueprint_id = {}",
-            memberId, bp.Id);
-        return true;
+        trans->PAppend("UPDATE gameobject_blueprint_member SET entry = 0{} WHERE id = {} AND blueprint_id = {}",
+            HierarchyEnabled() ? ", size_override = -1" : "", memberId, bp.Id);
     }
-
-    uint32 const partId = target->PartId;
-    RoleplayDatabase.DirectPExecute(
-        "DELETE FROM gameobject_blueprint_member WHERE id = {} AND blueprint_id = {}",
-        memberId, bp.Id);
-    CleanupEmptyPart(partId, bp.Id);
-    return true;
+    else
+    {
+        trans->PAppend("DELETE FROM gameobject_blueprint_member WHERE id = {} AND blueprint_id = {}", memberId, bp.Id);
+        trans->PAppend("DELETE FROM gameobject_blueprint_part WHERE id = {} AND blueprint_id = {} AND part_type <> 'base' "
+            "AND NOT EXISTS (SELECT 1 FROM gameobject_blueprint_member WHERE part_id = {})", target->PartId, bp.Id, target->PartId);
+    }
+    return SubmitTemplateWrite(player, bp, trans, "member-remove", silent, error);
 }
 
-bool GobBlueprintMgr::MemberRemoveGroup(Player* player, std::string const& keyOrName, uint32 partId, std::string& error)
+bool GobBlueprintMgr::MemberRemoveGroup(Player* player, std::string const& keyOrName, uint32 partId, std::string& error, bool silent)
 {
     GobBlueprintRecord bp;
     if (!ResolveBlueprint(player, keyOrName, true, false, bp, error))
@@ -1279,17 +1394,18 @@ bool GobBlueprintMgr::MemberRemoveGroup(Player* player, std::string const& keyOr
         }
     }
 
-    RoleplayDatabase.DirectPExecute(
+    auto trans = BeginEdit(bp);
+    trans->PAppend(
         "DELETE FROM gameobject_blueprint_member WHERE blueprint_id = {} AND part_id = {}",
         bp.Id, partId);
-    RoleplayDatabase.DirectPExecute(
+    trans->PAppend(
         "DELETE FROM gameobject_blueprint_part WHERE blueprint_id = {} AND id = {}",
         bp.Id, partId);
-    return true;
+    return SubmitTemplateWrite(player, bp, trans, "member-remove", silent, error);
 }
 
 bool GobBlueprintMgr::MemberReplace(Player* player, std::string const& keyOrName, uint32 memberId, uint32 newEntry,
-    std::string& error)
+    std::string& error, bool silent)
 {
     GobBlueprintRecord bp;
     if (!ResolveBlueprint(player, keyOrName, true, false, bp, error))
@@ -1317,13 +1433,14 @@ bool GobBlueprintMgr::MemberReplace(Player* player, std::string const& keyOrName
         return false;
     }
 
-    RoleplayDatabase.DirectPExecute(
+    auto trans = BeginEdit(bp);
+    trans->PAppend(
         "UPDATE gameobject_blueprint_member SET entry = {} WHERE id = {} AND blueprint_id = {}",
         newEntry, memberId, bp.Id);
-    return true;
+    return SubmitTemplateWrite(player, bp, trans, "member-replace", silent, error);
 }
 
-bool GobBlueprintMgr::MemberSetRoot(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error)
+bool GobBlueprintMgr::MemberSetRoot(Player* player, std::string const& keyOrName, uint32 memberId, std::string& error, bool silent)
 {
     GobBlueprintRecord bp;
     if (!ResolveBlueprint(player, keyOrName, true, false, bp, error))
@@ -1349,9 +1466,12 @@ bool GobBlueprintMgr::MemberSetRoot(Player* player, std::string const& keyOrName
         return false;
     }
     if (bp.Members[newRootIdx].IsRoot)
-        return true;
+    {
+        error = "Объект уже выбран корнем";
+        return false;
+    }
 
-    std::vector<SynthPose> poses = SynthesizeWorldPoses(bp.Members);
+    std::vector<SynthPose> poses = SynthesizeWorldPoses(bp.Members, bp.TransformVersion);
     if (poses.size() != bp.Members.size())
     {
         error = "Не удалось синтезировать world-pose состава";
@@ -1360,7 +1480,7 @@ bool GobBlueprintMgr::MemberSetRoot(Player* player, std::string const& keyOrName
 
     SynthPose const& newCenter = poses[newRootIdx];
     QuaternionData const newTilt = GobGroupTransform::ComputeRelativeRotation(
-        newCenter.Rot, GobGroupTransform::YawQuat(newCenter.Pos.GetOrientation()));
+        newCenter.Rot, GobGroupTransform::YawQuat(newCenter.Pos.GetOrientation()), bp.TransformVersion);
 
     std::vector<GobBlueprintMember> rebuilt;
     rebuilt.reserve(bp.Members.size());
@@ -1385,12 +1505,12 @@ bool GobBlueprintMgr::MemberSetRoot(Player* player, std::string const& keyOrName
             row.IsRoot = false;
             row.SortOrder = sort++;
             row.Relative = GobGroupTransform::ComputeRelative(
-                newCenter.Pos, newCenter.Rot, poses[i].Pos, poses[i].Rot);
+                newCenter.Pos, newCenter.Rot, poses[i].Pos, poses[i].Rot, bp.TransformVersion);
         }
         rebuilt.push_back(row);
     }
 
-    RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
+    auto trans = BeginEdit(bp);
     trans->PAppend(
         "UPDATE gameobject_blueprint_member SET sort_order = sort_order + 100000 WHERE blueprint_id = {}",
         bp.Id);
@@ -1418,11 +1538,10 @@ bool GobBlueprintMgr::MemberSetRoot(Player* player, std::string const& keyOrName
         if (m.IsRoot && m.Entry == 0)
             trans->PAppend("DELETE FROM gameobject_blueprint_member WHERE id = {} AND blueprint_id = {}", m.Id, bp.Id);
     }
-    RoleplayDatabase.DirectCommitTransaction(trans);
-    return true;
+    return SubmitTemplateWrite(player, bp, trans, "member-setroot", silent, error);
 }
 
-bool GobBlueprintMgr::MemberSetCenter(Player* player, std::string const& keyOrName, bool fromPlayerPose, std::string& error)
+bool GobBlueprintMgr::MemberSetCenter(Player* player, std::string const& keyOrName, bool fromPlayerPose, std::string& error, bool silent)
 {
     GobBlueprintRecord bp;
     if (!ResolveBlueprint(player, keyOrName, true, false, bp, error))
@@ -1450,13 +1569,26 @@ bool GobBlueprintMgr::MemberSetCenter(Player* player, std::string const& keyOrNa
 
     if (!fromPlayerPose)
     {
-        // Convert physical root to virtual center, keeping current center pose/tilt.
-        if (root->Entry == 0)
-            return true;
-        RoleplayDatabase.DirectPExecute(
-            "UPDATE gameobject_blueprint_member SET entry = 0 WHERE id = {} AND blueprint_id = {}",
-            root->Id, bp.Id);
-        return true;
+        if (!HierarchyEnabled() || !root->Entry)
+        {
+            error = "Выберите корневой объект и включите поддержку иерархии шаблонов";
+            return false;
+        }
+
+        // Keep the original root, including its part, ID and size. Only the pivot is new.
+        uint32 next = 0;
+        for (auto const& member : bp.Members)
+            next = std::max(next, member.SortOrder + 1);
+        auto trans = BeginEdit(bp);
+        trans->PAppend("UPDATE gameobject_blueprint_member SET is_root=0, sort_order={}, "
+            "offset_x=0,offset_y=0,offset_z=0,offset_o=0,rotation0=0,rotation1=0,rotation2=0,rotation3=1 "
+            "WHERE blueprint_id={} AND id={}", next, bp.Id, root->Id);
+        GobBlueprintMember center;
+        center.IsRoot = true;
+        center.Relative = root->Relative;
+        trans->PAppend("SET @nn_bp_part = {}", root->PartId);
+        AppendMemberInsertChunks(trans, { center });
+        return SubmitTemplateWrite(player, bp, trans, "member-setcenter", silent, error);
     }
 
     if (!player)
@@ -1490,20 +1622,20 @@ bool GobBlueprintMgr::MemberSetCenter(Player* player, std::string const& keyOrNa
     MemberRelativeTransform demotedRel;
     bool const demotePhysicalRoot = oldRootEntry != 0;
     if (demotePhysicalRoot)
-        demotedRel = GobGroupTransform::ComputeRelative(newCenterPos, newCenterRot, oldCenterPos, oldCenterRot);
+        demotedRel = GobGroupTransform::ComputeRelative(newCenterPos, newCenterRot, oldCenterPos, oldCenterRot, bp.TransformVersion);
 
-    RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
+    auto trans = BeginEdit(bp);
     trans->PAppend(
         "UPDATE gameobject_blueprint_member SET sort_order = sort_order + 100000 WHERE blueprint_id = {}",
         bp.Id);
 
     // Existing root row becomes virtual center at player (identity tilt).
     trans->PAppend(
-        "UPDATE gameobject_blueprint_member SET entry = 0, sort_order = 0, is_root = 1, "
+        "UPDATE gameobject_blueprint_member SET entry = 0, sort_order = 0, is_root = 1{}, "
         "offset_x = 0, offset_y = 0, offset_z = 0, offset_o = 0, "
         "rotation0 = 0, rotation1 = 0, rotation2 = 0, rotation3 = 1 "
         "WHERE id = {} AND blueprint_id = {}",
-        root->Id, bp.Id);
+        HierarchyEnabled() ? ", size_override = -1" : "", root->Id, bp.Id);
 
     uint32 sort = 1;
     for (GobBlueprintMember const& m : bp.Members)
@@ -1512,9 +1644,9 @@ bool GobBlueprintMgr::MemberSetCenter(Player* player, std::string const& keyOrNa
             continue;
 
         Position const memberPos = MemberWorldPos(oldCenterPos, oldCenterRot, m.Relative);
-        QuaternionData const memberRot = MemberWorldRot(oldCenterRot, m.Relative);
+        QuaternionData const memberRot = MemberWorldRot(oldCenterRot, m.Relative, bp.TransformVersion);
         MemberRelativeTransform const rel = GobGroupTransform::ComputeRelative(
-            newCenterPos, newCenterRot, memberPos, memberRot);
+            newCenterPos, newCenterRot, memberPos, memberRot, bp.TransformVersion);
 
         trans->PAppend(
             "UPDATE gameobject_blueprint_member SET sort_order = {}, is_root = 0, "
@@ -1533,28 +1665,17 @@ bool GobBlueprintMgr::MemberSetCenter(Player* player, std::string const& keyOrNa
             m.Id, bp.Id);
     }
 
-    // Former physical root becomes a new non-root member (new DB row).
     if (demotePhysicalRoot)
     {
-        trans->PAppend(
-            "INSERT INTO gameobject_blueprint_member "
-            "(blueprint_id, part_id, sort_order, is_root, entry, offset_x, offset_y, offset_z, offset_o, "
-            "rotation0, rotation1, rotation2, rotation3) VALUES "
-            "({}, {}, {}, 0, {}, {}, {}, {}, {}, {}, {}, {}, {})",
-            bp.Id, oldRootPartId, sort,
-            oldRootEntry,
-            GobGroupTransform::FormatSqlFloat(demotedRel.OffsetX),
-            GobGroupTransform::FormatSqlFloat(demotedRel.OffsetY),
-            GobGroupTransform::FormatSqlFloat(demotedRel.OffsetZ),
-            GobGroupTransform::FormatSqlFloat(demotedRel.OffsetO),
-            GobGroupTransform::FormatSqlFloat(demotedRel.RelativeRotation.x),
-            GobGroupTransform::FormatSqlFloat(demotedRel.RelativeRotation.y),
-            GobGroupTransform::FormatSqlFloat(demotedRel.RelativeRotation.z),
-            GobGroupTransform::FormatSqlFloat(demotedRel.RelativeRotation.w));
+        GobBlueprintMember former;
+        former.Entry = oldRootEntry;
+        former.Size = root->Size;
+        former.SortOrder = sort;
+        former.Relative = demotedRel;
+        trans->PAppend("SET @nn_bp_part = {}", oldRootPartId);
+        AppendMemberInsertChunks(trans, { former });
     }
-
-    RoleplayDatabase.DirectCommitTransaction(trans);
-    return true;
+    return SubmitTemplateWrite(player, bp, trans, "member-setcenter", silent, error);
 }
 
 bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::string& error)
@@ -1565,12 +1686,25 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
         return false;
     }
 
+    if (sGobGroupMgr.MaintenancePending())
+    {
+        error = "Дождитесь завершения обслуживания групп объектов.";
+        return false;
+    }
+
     uint32 const accountId = player->GetSession()->GetAccountId();
+    if (HierarchyEnabled())
+    {
+        error = GobBlueprintLedger::Blocked(accountId);
+        if (!error.empty())
+            return false;
+    }
     {
         std::scoped_lock lock(_mutex);
         if (HasBusySpawn(accountId))
         {
-            error = "Для этого аккаунта уже идёт постановка шаблона";
+            SpawnJob const& job = *_spawnJobs.at(accountId);
+            error = job.Phase == SpawnPhase::Reconcile ? job.Error : "Для этого аккаунта уже идёт постановка шаблона";
             return false;
         }
     }
@@ -1594,8 +1728,19 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
         return false;
     }
 
+    if (player->GetActivePropertyId())
+    {
+        error = "В доме нельзя размещать шаблоны постоянных объектов мира.";
+        return false;
+    }
+
     auto const creator = sRoleplayPhaseMgr.GetPlayerContext(player->GetGUID().GetCounter(), player->GetMapId());
     uint64 const phaseId = creator.PhaseId;
+    if (!creator.LayerMask)
+    {
+        error = "Нельзя поставить шаблон без активного слоя.";
+        return false;
+    }
     bool const staffAccess = player->GetSession()->HasPermission(rbac::RBAC_PERM_COMMAND_RP_PHASE_ALL_PHASES);
     bool const serverStaff = sRoleplayPhaseMgr.CanMutateCommonWorld(player->GetSession()->GetSecurity());
     if (!phaseId && !serverStaff)
@@ -1612,39 +1757,37 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
 
     for (GobBlueprintMember const& m : bp.Members)
     {
-        if (m.Entry == 0)
-            continue;
-        if (!ValidateEntry(m.Entry, error))
-            return false;
-    }
-
-    GobBlueprintMember const* rootMember = nullptr;
-    for (GobBlueprintMember const& m : bp.Members)
-    {
-        if (m.IsRoot)
+        // The group publisher requires the physical root to be first.
+        if (m.IsRoot != (&m == &bp.Members.front()) || (!m.IsRoot && !m.Entry))
         {
-            rootMember = &m;
-            break;
+            error = "Шаблон должен содержать один центр и только физические объекты после него.";
+            return false;
+        }
+        if (m.Entry && !ValidateEntry(m.Entry, error))
+            return false;
+        if (!ValidSize(m.Size)
+            || !GobGroupTransform::IsFinite(m.Relative.RelativeRotation) || !m.Relative.RelativeRotation.isUnit()
+            || !GobGroupTransform::IsFinite(Position(m.Relative.OffsetX, m.Relative.OffsetY, m.Relative.OffsetZ, m.Relative.OffsetO)))
+        {
+            error = Trinity::StringFormat("У элемента {} неверный размер или положение.", m.Id);
+            return false;
         }
     }
-    if (!rootMember)
-    {
-        error = "В шаблоне нет root";
-        return false;
-    }
 
-    bool const virtualRoot = (rootMember->Entry == 0);
-    QuaternionData const rootTilt = rootMember->Relative.RelativeRotation;
+    QuaternionData const rootTilt = bp.Members.front().Relative.RelativeRotation;
     Position const playerPos = *player;
     QuaternionData const playerYaw = GobGroupTransform::YawQuat(player->GetOrientation());
-    QuaternionData const centerRot = GobGroupTransform::ApplyRelativeRotation(rootTilt, playerYaw);
+    QuaternionData const centerRot = GobGroupTransform::ApplyRelativeRotation(rootTilt, playerYaw, bp.TransformVersion);
     Position centerPos = playerPos;
     centerPos.SetOrientation(player->GetOrientation());
 
     auto job = std::make_unique<SpawnJob>();
+    job->Ticket = HierarchyEnabled() ? GobBlueprintLedger::NewTicket() : 0;
+    job->BlueprintRevision = bp.Revision;
     job->AccountId = accountId;
     job->BnetAccountId = GetBnetAccountId(player);
     job->PlayerGuid = player->GetGUID();
+    job->PlayerLogin = player->GetInGameTime();
     job->MapId = player->GetMapId();
     job->Difficulty = player->GetMap()->GetDifficultyID();
     job->PhaseId = phaseId;
@@ -1662,22 +1805,23 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
 
         StagedSpawn staged;
         staged.Entry = m.Entry;
-        staged.SpawnId = sObjectMgr->GenerateGameObjectSpawnId();
-        staged.RelativeToRoot = m.Relative;
+        staged.Size = m.Size;
 
         if (m.IsRoot)
         {
-            staged.IsRoot = true;
             staged.WorldPos = centerPos;
             staged.WorldRot = centerRot;
-            staged.RelativeToRoot = IdentityRelative();
-            job->RootGuid = staged.SpawnId;
         }
         else
         {
-            staged.IsRoot = false;
             staged.WorldPos = MemberWorldPos(centerPos, centerRot, m.Relative);
-            staged.WorldRot = MemberWorldRot(centerRot, m.Relative);
+            staged.WorldRot = MemberWorldRot(centerRot, m.Relative, bp.TransformVersion);
+        }
+        if (!MapManager::IsValidMapCoord(job->MapId, staged.WorldPos)
+            || !GobGroupTransform::IsFinite(staged.WorldRot) || !staged.WorldRot.isUnit())
+        {
+            error = Trinity::StringFormat("Неверное положение элемента {} на карте {}.", m.Id, job->MapId);
+            return false;
         }
 
         job->Staged.push_back(staged);
@@ -1689,29 +1833,19 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
         return false;
     }
 
-    if (virtualRoot)
+    // A virtual center has no spawn. In either case the first physical object
+    // anchors the live group, whose rotation convention can differ from the template.
+    StagedSpawn& groupRoot = job->Staged.front();
+    groupRoot.IsRoot = true;
+    groupRoot.RelativeToRoot = IdentityRelative();
+    for (StagedSpawn& s : job->Staged)
     {
-        // First physical staged becomes GobGroup root; recompute relatives from world poses.
-        StagedSpawn& groupRoot = job->Staged.front();
-        groupRoot.IsRoot = true;
-        groupRoot.RelativeToRoot = IdentityRelative();
-        job->RootGuid = groupRoot.SpawnId;
-
-        for (size_t i = 1; i < job->Staged.size(); ++i)
-        {
-            StagedSpawn& s = job->Staged[i];
-            s.IsRoot = false;
-            s.RelativeToRoot = GobGroupTransform::ComputeRelative(
-                groupRoot.WorldPos, groupRoot.WorldRot, s.WorldPos, s.WorldRot);
-        }
+        s.SpawnId = sObjectMgr->GenerateGameObjectSpawnId();
+        if (!s.IsRoot)
+            s.RelativeToRoot = GobGroupTransform::ComputeRelative(groupRoot.WorldPos, groupRoot.WorldRot,
+                s.WorldPos, s.WorldRot, GobGroupTransform::CurrentVersion());
     }
-    else if (!job->RootGuid)
-    {
-        error = "Не удалось назначить root спавна";
-        for (StagedSpawn const& s : job->Staged)
-            sObjectMgr->DeleteGameObjectData(s.SpawnId);
-        return false;
-    }
+    job->RootGuid = groupRoot.SpawnId;
 
     job->SqlChunks = uint32((job->Staged.size() + GOBGROUP_SQL_CHUNK_SIZE - 1) / GOBGROUP_SQL_CHUNK_SIZE);
     if (!StartWorldTransaction(*job))
@@ -1730,6 +1864,23 @@ bool GobBlueprintMgr::Spawn(Player* player, std::string const& keyOrName, std::s
 bool GobBlueprintMgr::StartWorldTransaction(SpawnJob& job)
 {
     WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
+    trans->RequireSession();
+    if (job.Ticket)
+    {
+        std::string ids;
+        for (auto const& spawn : job.Staged)
+        {
+            if (!ids.empty())
+                ids += ',';
+            ids += std::to_string(spawn.SpawnId);
+        }
+        // The key consists only of numeric owner and blueprint IDs.
+        trans->PAppend("INSERT INTO gameobject_blueprint_spawn (ticket,root_guid,account_id,open_account,"
+            "owner_guid,bnet_id,map_id,phase_id,layer_mask,blueprint_key,blueprint_revision,spawn_ids,state) "
+            "VALUES ({},{},{},{},{},{},{},{},{},'{}',{},'{}','pending')",
+            job.Ticket, job.RootGuid, job.AccountId, job.AccountId, job.PlayerGuid.GetCounter(), job.BnetAccountId,
+            job.MapId, job.PhaseId, job.LayerMask, job.BlueprintKey, job.BlueprintRevision, ids);
+    }
 
     for (size_t offset = 0; offset < job.Staged.size(); offset += GOBGROUP_SQL_CHUNK_SIZE)
     {
@@ -1737,7 +1888,8 @@ bool GobBlueprintMgr::StartWorldTransaction(SpawnJob& job)
         for (size_t i = offset; i < end; ++i)
         {
             StagedSpawn const& s = job.Staged[i];
-            GameObjectData const& data = FillStagedGameObjectData(s.SpawnId, s.Entry, job.MapId, job.Difficulty, s.WorldPos, s.WorldRot);
+            GameObjectData const& data = FillStagedGameObjectData(s.SpawnId, s.Entry, job.MapId, job.Difficulty,
+                s.WorldPos, s.WorldRot, s.Size);
             AppendGameObjectInsert(trans, data, job.Difficulty);
         }
     }
@@ -1754,7 +1906,9 @@ bool GobBlueprintMgr::StartWorldTransaction(SpawnJob& job)
     {
         if (s.IsRoot)
             continue;
-        relativeRows.emplace_back(s.SpawnId, s.RelativeToRoot);
+        // World rows retain the legacy convention for old binaries and reload.
+        relativeRows.emplace_back(s.SpawnId, GobGroupTransform::ConvertRelative(s.RelativeToRoot,
+            job.Staged.front().WorldRot, GobGroupTransform::CurrentVersion(), GobGroupTransform::Version::Legacy));
     }
     if (!relativeRows.empty())
         GobGroupTransform::AppendRelativeUpsertChunks(trans, job.RootGuid, relativeRows);
@@ -1766,24 +1920,69 @@ bool GobBlueprintMgr::StartWorldTransaction(SpawnJob& job)
     TransactionCallback callback = WorldDatabase.AsyncCommitTransaction(trans);
     // AfterComplete runs from Update() while _mutex is already held — do not lock again
     // and do not call DirectCommit / map callbacks here (would deadlock or stall world).
-    callback.AfterComplete([accountId](bool success)
+    callback.AfterComplete([accountId, root = job.RootGuid](bool success)
     {
         GobBlueprintMgr& mgr = GobBlueprintMgr::Instance();
         auto it = mgr._spawnJobs.find(accountId);
-        if (it == mgr._spawnJobs.end() || !it->second)
+        if (it == mgr._spawnJobs.end() || !it->second || it->second->RootGuid != root)
             return;
 
         SpawnJob& active = *it->second;
         active.DbElapsedMs = GetMSTimeDiffToNow(active.DbStartMs);
         if (!success)
         {
-            active.Error = "Ошибка записи World DB";
-            active.Phase = SpawnPhase::Failed;
-            for (StagedSpawn const& s : active.Staged)
-                sObjectMgr->DeleteGameObjectData(s.SpawnId);
-            GobGroupBatch::FinalizeTelemetry(active.Telemetry, uint32(active.Staged.size()),
-                active.SqlChunks, active.DbElapsedMs, 0, 0, GobGroupBatchTelemetry::Result::Failed);
-            mgr.NotifySpawnResult(active, false);
+            // A lost COMMIT reply is not proof of rollback. Check the reserved
+            // IDs and root on the primary before allowing a second spawn.
+            std::string ids;
+            for (StagedSpawn const& spawn : active.Staged)
+            {
+                if (!ids.empty())
+                    ids += ',';
+                ids += std::to_string(spawn.SpawnId);
+            }
+            std::string sql = Trinity::StringFormat(
+                "SELECT (SELECT COUNT(*) FROM gameobject WHERE guid IN ({})),"
+                "(SELECT COUNT(*) FROM gameobject_group_root WHERE root_guid={} AND created_by={}),"
+                "(SELECT COUNT(*) FROM gameobject_group WHERE root_guid={} AND member_guid IN ({})),"
+                "(SELECT COUNT(*) FROM gameobject_extra_data WHERE guid IN ({}))",
+                ids, root, accountId, root, ids, ids);
+            if (active.Ticket)
+                sql += Trinity::StringFormat(",(SELECT COUNT(*) FROM gameobject_blueprint_spawn "
+                    "WHERE ticket={} AND root_guid={} AND open_account={} AND state='pending' AND spawn_ids='{}')",
+                    active.Ticket, root, accountId, ids);
+            active.WorldCheck = WorldDatabase.AsyncQuery(sql.c_str()).WithCallback([accountId, root](QueryResult result)
+            {
+                GobBlueprintMgr& owner = GobBlueprintMgr::Instance();
+                SpawnJob& pending = *owner._spawnJobs.at(accountId);
+                if (pending.RootGuid != root || pending.Phase != SpawnPhase::WorldPending)
+                    return;
+                bool absent = false;
+                if (result)
+                {
+                    Field* row = result->Fetch();
+                    uint64 const count = pending.Staged.size();
+                    if (row[0].GetUInt64() == count && row[1].GetUInt64() == 1
+                        && row[2].GetUInt64() == count - 1 && row[3].GetUInt64() == count
+                        && (!pending.Ticket || row[4].GetUInt64() == 1))
+                    {
+                        pending.Phase = SpawnPhase::RoleplayPending;
+                        return;
+                    }
+                    absent = !row[0].GetUInt64() && !row[1].GetUInt64() && !row[2].GetUInt64() && !row[3].GetUInt64()
+                        && (!pending.Ticket || !row[4].GetUInt64());
+                }
+                pending.Phase = absent ? SpawnPhase::Failed : SpawnPhase::Reconcile;
+                pending.Error = absent ? "Не удалось записать объекты в базу мира."
+                    : Trinity::StringFormat("Проверьте запись группы {} в базе мира. Не повторяйте установку.", root);
+                if (absent)
+                    for (StagedSpawn const& spawn : pending.Staged)
+                        sObjectMgr->DeleteGameObjectData(spawn.SpawnId);
+                else
+                    TC_LOG_ERROR("scripts", "GobBlueprint {} world commit unresolved for root {}", pending.BlueprintKey, root);
+                GobGroupBatch::FinalizeTelemetry(pending.Telemetry, uint32(pending.Staged.size()),
+                    pending.SqlChunks, pending.DbElapsedMs, 0, 0, GobGroupBatchTelemetry::Result::Failed);
+                owner.NotifySpawnResult(pending, false);
+            });
             return;
         }
 
@@ -1796,6 +1995,7 @@ bool GobBlueprintMgr::StartWorldTransaction(SpawnJob& job)
 void GobBlueprintMgr::ContinueSpawnAfterWorld(uint32 accountId)
 {
     RoleplayDatabaseTransaction trans = RoleplayDatabase.BeginTransaction();
+    trans->RequireSession();
     std::vector<uint64> ids;
     RoleplayLayer::Context creator;
     uint64 rootGuid;
@@ -1825,7 +2025,38 @@ void GobBlueprintMgr::ContinueSpawnAfterWorld(uint32 accountId)
         [this, accountId, rootGuid](bool success) { FinishRoleplay(accountId, rootGuid, success); }, std::move(trans));
 }
 
-void GobBlueprintMgr::FinishRoleplay(uint32 accountId, uint64 rootGuid, bool success)
+void GobBlueprintMgr::CloseSpawnLedger(SpawnJob& job, bool compensated)
+{
+    GobBlueprintLedger::Close(job.Ticket, job.RootGuid, job.AccountId, compensated,
+        [this, account = job.AccountId, ticket = job.Ticket, root = job.RootGuid, compensated](bool confirmed)
+    {
+        {
+            std::scoped_lock lock(_mutex);
+            auto it = _spawnJobs.find(account);
+            if (it == _spawnJobs.end() || !it->second || it->second->Ticket != ticket)
+                return;
+            SpawnJob& active = *it->second;
+            if (!confirmed)
+            {
+                active.Phase = SpawnPhase::Reconcile;
+                active.Error = Trinity::StringFormat("Проверьте журнал группы {} (операция {}). Не повторяйте установку.", root, ticket);
+                TC_LOG_ERROR("scripts", "GobBlueprint Reconcile account={} root={} ticket={} compensated={}",
+                    account, root, ticket, compensated);
+                NotifySpawnResult(active, false);
+                return;
+            }
+            if (compensated)
+            {
+                active.Phase = SpawnPhase::Compensated;
+                NotifySpawnResult(active, false);
+                return;
+            }
+        }
+        FinishRoleplay(account, root, true, true);
+    });
+}
+
+void GobBlueprintMgr::FinishRoleplay(uint32 accountId, uint64 rootGuid, bool success, bool verified)
 {
     SpawnJob* job;
     {
@@ -1835,23 +2066,18 @@ void GobBlueprintMgr::FinishRoleplay(uint32 accountId, uint64 rootGuid, bool suc
             || it->second->Phase != SpawnPhase::RoleplayWriting)
             return;
         job = it->second.get();
-        if (success)
-            job->Phase = SpawnPhase::RuntimePending;
-    }
-
-    if (!success)
-    {
-        job->Error = "Не удалось сохранить автора, RP-фазу и слои объектов чертежа";
-        if (job->PhaseId || job->LayerMask != 1)
+        if (success && job->Ticket && !verified)
         {
-            std::vector<uint64> ids;
-            for (StagedSpawn const& spawn : job->Staged)
-                ids.push_back(spawn.SpawnId);
-            sRoleplayPhaseMgr.ClearPersistentSpawns(RoleplayPhaseSpawnType::GameObject, ids, true);
+            CloseSpawnLedger(*job, false);
+            return;
         }
-        CompensateWorld(*job);
-        NotifySpawnResult(*job, false);
-        return;
+        job->Phase = success ? SpawnPhase::RuntimePending : SpawnPhase::Compensating;
+        job->DbElapsedMs = GetMSTimeDiffToNow(job->DbStartMs);
+        if (!success)
+        {
+            CompensateWorld(*job);
+            return;
+        }
     }
 
     for (StagedSpawn const& spawn : job->Staged)
@@ -1867,6 +2093,7 @@ void GobBlueprintMgr::FinishRoleplay(uint32 accountId, uint64 rootGuid, bool suc
 void GobBlueprintMgr::CompensateWorld(SpawnJob& job)
 {
     WorldDatabaseTransaction trans = WorldDatabase.BeginTransaction();
+    trans->RequireSession();
     for (StagedSpawn const& s : job.Staged)
     {
         WorldDatabasePreparedStatement* stmt = WorldDatabase.GetPreparedStatement(WORLD_DEL_GAMEOBJECT);
@@ -1878,34 +2105,79 @@ void GobBlueprintMgr::CompensateWorld(SpawnJob& job)
     }
     trans->PAppend("DELETE FROM gameobject_group WHERE root_guid = {}", job.RootGuid);
     trans->PAppend("DELETE FROM gameobject_group_root WHERE root_guid = {}", job.RootGuid);
-    WorldDatabase.DirectCommitTransaction(trans);
-
-    for (StagedSpawn const& s : job.Staged)
+    auto rollback = WorldDatabase.AsyncCommitTransaction(trans);
+    rollback.AfterComplete([this, accountId = job.AccountId, root = job.RootGuid](bool removed)
     {
-        sGameObjectSettingsMgr.OnSpawnDeleted(s.SpawnId);
-        sObjectMgr->DeleteGameObjectData(s.SpawnId);
-    }
-
-    job.Phase = SpawnPhase::Compensated;
-    if (job.Error.empty())
-        job.Error = "Ошибка Roleplay commit; world-спавн откатан";
-    GobGroupBatch::FinalizeTelemetry(job.Telemetry, uint32(job.Staged.size()), job.SqlChunks,
-        job.DbElapsedMs, 0, 0, GobGroupBatchTelemetry::Result::Compensated);
+        SpawnJob& pending = *_spawnJobs.at(accountId);
+        if (pending.RootGuid != root || pending.Phase != SpawnPhase::Compensating)
+            return;
+        if (!removed)
+        {
+            pending.Phase = SpawnPhase::Reconcile;
+            pending.Error = Trinity::StringFormat("Откат группы {} не подтверждён. Не повторяйте установку.", root);
+            TC_LOG_ERROR("scripts", "GobBlueprint {} world rollback unresolved for root {}", pending.BlueprintKey, root);
+            NotifySpawnResult(pending, false);
+            return;
+        }
+        // InitializeStagedSpawns publishes no phase snapshot on failure. Its
+        // transaction may still have committed, e.g. if the phase was closed.
+        // Clean only the newly allocated IDs, after removing their world rows.
+        auto cleanup = RoleplayDatabase.BeginTransaction();
+        cleanup->RequireSession();
+        for (StagedSpawn const& spawn : pending.Staged)
+        {
+            sObjectMgr->DeleteGameObjectData(spawn.SpawnId);
+            auto* author = RoleplayDatabase.GetPreparedStatement(Roleplay_DEL_GAMEOBJECTEXTRA);
+            author->setUInt64(0, spawn.SpawnId);
+            cleanup->Append(author);
+            if (pending.PhaseId)
+                cleanup->PAppend("DELETE FROM rp_phase_spawn WHERE spawn_type='gameobject' AND spawn_id={} AND phase_id={}",
+                    spawn.SpawnId, pending.PhaseId);
+            if (pending.LayerMask > 1)
+                cleanup->PAppend("DELETE FROM rp_phase_layer WHERE subject_type={} AND subject_id={} AND phase_id={}",
+                    uint32(RoleplayLayer::Kind::GameObject), spawn.SpawnId, pending.PhaseId);
+        }
+        auto clear = RoleplayDatabase.AsyncCommitTransaction(cleanup);
+        clear.AfterComplete([this, accountId, root](bool ok)
+        {
+            SpawnJob& finished = *_spawnJobs.at(accountId);
+            if (finished.RootGuid != root || finished.Phase != SpawnPhase::Compensating)
+                return;
+            finished.Phase = ok ? SpawnPhase::Compensated : SpawnPhase::Reconcile;
+            finished.Error = ok ? "Не удалось сохранить автора, фазу или слой. Установка отменена."
+                : Trinity::StringFormat("Объекты группы {} удалены. Проверьте записи автора и фазы.", root);
+            if (!ok)
+                TC_LOG_ERROR("scripts", "GobBlueprint {} RP cleanup unresolved for root {}", finished.BlueprintKey, root);
+            GobGroupBatch::FinalizeTelemetry(finished.Telemetry, uint32(finished.Staged.size()), finished.SqlChunks,
+                GetMSTimeDiffToNow(finished.DbStartMs), 0, 0, ok ? GobGroupBatchTelemetry::Result::Compensated
+                                                              : GobGroupBatchTelemetry::Result::Failed);
+            if (ok && finished.Ticket)
+            {
+                finished.Phase = SpawnPhase::Compensating;
+                CloseSpawnLedger(finished, true);
+            }
+            else
+                NotifySpawnResult(finished, false);
+        });
+        pending.CleanupCallback = std::move(clear);
+    });
+    job.WorldCallback = std::move(rollback);
 }
 
 void GobBlueprintMgr::NotifySpawnResult(SpawnJob& job, bool ok)
 {
     Player* player = ObjectAccessor::FindPlayer(job.PlayerGuid);
-    if (!player)
+    if (!player || !player->GetSession() || player->GetSession()->GetAccountId() != job.AccountId
+        || player->GetInGameTime() != job.PlayerLogin)
         return;
 
     if (ok)
     {
-        ChatHandler(player->GetSession()).PSendSysMessage(
-            "Поставлен шаблон «%s» как группа %u — |cffffffff|Hgameobject:%u|h[%u]|h|r. "
-            "Возьмите группу: .gobject group use %u",
-            job.BlueprintName.c_str(), uint32(job.RootGuid), uint32(job.RootGuid),
-            uint32(job.RootGuid), uint32(job.RootGuid));
+        if (player->GetMapId() == job.MapId)
+            player->SetLastTargetedGO(job.RootGuid);
+        ChatHandler(player->GetSession()).SendSysMessage(Trinity::StringFormat(
+            "Поставлен шаблон «{0}» как группа {1} — |cffffffff|Hgameobject:{1}|h[{1}]|h|r. "
+            "Возьмите группу: .gobject group use {1}", job.BlueprintName, job.RootGuid));
         GobGroupProtocol::SendBlueprintResult(player, "spawn", "ok",
             Trinity::StringFormat("{}:{}", job.BlueprintKey, job.RootGuid));
         GobGroupProtocol::SendBlueprintStatus(player,
@@ -1914,9 +2186,11 @@ void GobBlueprintMgr::NotifySpawnResult(SpawnJob& job, bool ok)
     else
     {
         std::string const msg = job.Error.empty() ? "Ошибка постановки шаблона" : job.Error;
+        char const* result = job.Phase == SpawnPhase::SavedWithWarnings ? "saved"
+            : job.Phase == SpawnPhase::Reconcile ? "check" : "error";
         ChatHandler(player->GetSession()).SendSysMessage(msg.c_str());
-        GobGroupProtocol::SendBlueprintResult(player, "spawn", "error", msg);
-        GobGroupProtocol::SendBlueprintStatus(player, Trinity::StringFormat("Ошибка: {}", msg));
+        GobGroupProtocol::SendBlueprintResult(player, "spawn", result, msg);
+        GobGroupProtocol::SendBlueprintStatus(player, msg);
     }
 }
 
@@ -1925,53 +2199,30 @@ void GobBlueprintMgr::ScheduleRuntimePublish(SpawnJob& job)
     Map* map = sMapMgr->FindMap(job.MapId, 0);
     if (!map)
     {
-        // Map unloaded: publish group cache only; GO appear on grid load.
-        std::vector<ObjectGuid::LowType> ordered;
-        std::unordered_map<ObjectGuid::LowType, MemberRelativeTransform> relatives;
-        ordered.reserve(job.Staged.size());
-        for (StagedSpawn const& s : job.Staged)
-        {
-            ordered.push_back(s.SpawnId);
-            if (!s.IsRoot)
-                relatives[s.SpawnId] = s.RelativeToRoot;
-            sObjectMgr->AddGameobjectToGrid(const_cast<GameObjectData*>(sObjectMgr->GetGameObjectData(s.SpawnId)));
-        }
-
-        Player* player = ObjectAccessor::FindPlayer(job.PlayerGuid);
-        std::string publishError;
-        if (player)
-            sGobGroupMgr.PublishSpawnedGroup(player, job.RootGuid, job.GroupName, ordered, relatives, publishError);
-        else
-            publishError = "Игрок оффлайн во время публикации шаблона";
-
-        job.Phase = publishError.empty() ? SpawnPhase::Completed : SpawnPhase::Failed;
-        job.Error = publishError;
-        GobGroupBatch::FinalizeTelemetry(job.Telemetry, uint32(job.Staged.size()), job.SqlChunks,
-            job.DbElapsedMs, 0, 0,
-            publishError.empty() ? GobGroupBatchTelemetry::Result::Completed : GobGroupBatchTelemetry::Result::Failed);
-        NotifySpawnResult(job, publishError.empty());
+        // A map can unload between the commits and this callback.
+        ProcessRuntimePublish(nullptr, job.AccountId);
         return;
     }
 
-    uint32 const accountId = job.AccountId;
-    map->AddFarSpellCallback([accountId](Map* mapCtx)
+    // Map destruction discards queued callbacks without invoking them. The
+    // ticket expires in that case, so WORLD can schedule the same job again.
+    auto ticket = std::make_shared<uint32>(job.AccountId);
+    job.RuntimeTicket = ticket;
+    map->AddFarSpellCallback([ticket](Map* mapCtx)
     {
-        GobBlueprintMgr::Instance().ProcessRuntimePublish(mapCtx, accountId);
+        GobBlueprintMgr::Instance().ProcessRuntimePublish(mapCtx, *ticket);
     });
 }
 
 void GobBlueprintMgr::ProcessRuntimePublish(Map* map, uint32 accountId)
 {
-    if (!map)
-        return;
-
     std::scoped_lock lock(_mutex);
     auto it = _spawnJobs.find(accountId);
     if (it == _spawnJobs.end() || !it->second)
         return;
 
     SpawnJob& job = *it->second;
-    if (job.Phase != SpawnPhase::RuntimePending)
+    if (job.Phase != SpawnPhase::RuntimePending || job.RuntimeReady)
         return;
 
     uint32 const startMs = getMSTime();
@@ -1986,37 +2237,60 @@ void GobBlueprintMgr::ProcessRuntimePublish(Map* map, uint32 accountId)
     }
 
     std::string runtimeError;
-    GobGroupBatch::SpawnNew(map, ordered, runtimeError);
-
-    Player* player = ObjectAccessor::FindPlayer(job.PlayerGuid);
-    std::string publishError;
-    if (player)
+    // Both databases have committed. The player's presence only affects
+    // notification, never indexing the group or making the spawns visible.
+    if (!sGobGroupMgr.PublishSpawnedGroup(job.AccountId, job.RootGuid, job.GroupName, ordered, relatives, runtimeError))
     {
-        if (!sGobGroupMgr.PublishSpawnedGroup(player, job.RootGuid, job.GroupName, ordered, relatives, publishError))
-            runtimeError = publishError.empty() ? "Не удалось опубликовать группу" : publishError;
-        else
-            player->SetLastTargetedGO(job.RootGuid);
+        if (runtimeError.empty())
+            runtimeError = "Group registration failed";
     }
-    else if (runtimeError.empty())
-        runtimeError = "Игрок оффлайн во время публикации шаблона";
+    else if (map)
+        GobGroupBatch::SpawnNew(map, ordered, runtimeError);
+    else
+    {
+        for (ObjectGuid::LowType spawnId : ordered)
+        {
+            if (GameObjectData const* data = sObjectMgr->GetGameObjectData(spawnId))
+                sObjectMgr->AddGameobjectToGrid(const_cast<GameObjectData*>(data));
+            else if (runtimeError.empty())
+                runtimeError = Trinity::StringFormat("Missing spawn {} during grid registration", spawnId);
+        }
+    }
 
     job.RuntimeElapsedMs = GetMSTimeDiffToNow(startMs);
-    job.Error = runtimeError;
-    job.Phase = runtimeError.empty() ? SpawnPhase::Completed : SpawnPhase::Failed;
-    uint32 const queueWait = job.QueuedAtMs ? getMSTimeDiff(job.QueuedAtMs, startMs) : 0;
+    uint32 const elapsed = getMSTimeDiff(job.QueuedAtMs, startMs);
+    uint32 const queueWait = elapsed > job.DbElapsedMs ? elapsed - job.DbElapsedMs : 0;
     GobGroupBatch::FinalizeTelemetry(job.Telemetry, uint32(job.Staged.size()), job.SqlChunks,
         job.DbElapsedMs, job.RuntimeElapsedMs, queueWait,
         runtimeError.empty() ? GobGroupBatchTelemetry::Result::Completed : GobGroupBatchTelemetry::Result::Failed);
 
     if (!runtimeError.empty())
-        TC_LOG_ERROR("scripts", "GobBlueprint spawn runtime issue for account {}: {}", accountId, runtimeError);
+    {
+        job.Error = Trinity::StringFormat("Группа {} сохранена. Проверьте её показ в мире. Не повторяйте установку.", job.RootGuid);
+        TC_LOG_ERROR("scripts", "GobBlueprint {} saved root {} for account {}, publication issue: {}",
+            job.BlueprintKey, job.RootGuid, accountId, runtimeError);
+    }
 
-    NotifySpawnResult(job, runtimeError.empty());
+    // Re-resolve the player and send the reply on WORLD, even after a map change.
+    job.RuntimeReady = true;
+}
+
+bool GobBlueprintMgr::HasPendingSpawn() const
+{
+    std::scoped_lock lock(_mutex);
+    for (auto const& [accountId, job] : _spawnJobs)
+        if (job && job->Phase != SpawnPhase::Reconcile && HasBusySpawn(accountId))
+            return true;
+    return false;
 }
 
 void GobBlueprintMgr::Update(uint32 /*diff*/)
 {
+    if (HierarchyEnabled())
+        GobBlueprintLedger::Poll();
+    PollTemplateWrites();
     std::vector<uint32> roleplayReady;
+    std::vector<SpawnJob*> reschedule;
     {
         std::scoped_lock lock(_mutex);
         for (auto& [accountId, jobPtr] : _spawnJobs)
@@ -2024,11 +2298,20 @@ void GobBlueprintMgr::Update(uint32 /*diff*/)
             if (!jobPtr)
                 continue;
 
-            if (jobPtr->WorldCallback && jobPtr->Phase == SpawnPhase::WorldPending)
+            if (jobPtr->WorldCallback && jobPtr->WorldCallback->InvokeIfReady())
+                jobPtr->WorldCallback.reset();
+            if (jobPtr->WorldCheck && jobPtr->WorldCheck->InvokeIfReady())
+                jobPtr->WorldCheck.reset();
+            if (jobPtr->CleanupCallback && jobPtr->CleanupCallback->InvokeIfReady())
+                jobPtr->CleanupCallback.reset();
+            if (jobPtr->Phase == SpawnPhase::RuntimePending && jobPtr->RuntimeReady)
             {
-                if (jobPtr->WorldCallback->InvokeIfReady())
-                    jobPtr->WorldCallback.reset();
+                bool const ok = jobPtr->Error.empty();
+                jobPtr->Phase = ok ? SpawnPhase::Completed : SpawnPhase::SavedWithWarnings;
+                NotifySpawnResult(*jobPtr, ok);
             }
+            else if (jobPtr->Phase == SpawnPhase::RuntimePending && jobPtr->RuntimeTicket.expired())
+                reschedule.push_back(jobPtr.get());
 
             if (jobPtr->Phase == SpawnPhase::RoleplayPending)
                 roleplayReady.push_back(accountId);
@@ -2037,6 +2320,8 @@ void GobBlueprintMgr::Update(uint32 /*diff*/)
 
     for (uint32 accountId : roleplayReady)
         ContinueSpawnAfterWorld(accountId);
+    for (SpawnJob* job : reschedule)
+        ScheduleRuntimePublish(*job);
 }
 
 std::string GobBlueprintMgr::BuildStatus(Player* player) const
@@ -2044,10 +2329,19 @@ std::string GobBlueprintMgr::BuildStatus(Player* player) const
     if (!player || !player->GetSession())
         return "Нет задачи";
 
+    if (HierarchyEnabled())
+        if (std::string status = GobBlueprintLedger::Blocked(player->GetSession()->GetAccountId()); !status.empty())
+            return status;
+
     std::scoped_lock lock(_mutex);
     auto it = _spawnJobs.find(player->GetSession()->GetAccountId());
     if (it == _spawnJobs.end() || !it->second)
+    {
+        if (HierarchyEnabled() && HasStaffOverride(player))
+            if (std::string status = GobBlueprintLedger::StaffStatus(); !status.empty())
+                return status;
         return "Нет задачи";
+    }
 
     SpawnJob const& job = *it->second;
     switch (job.Phase)
@@ -2058,6 +2352,11 @@ std::string GobBlueprintMgr::BuildStatus(Player* player) const
             return "Создание шаблона…";
         case SpawnPhase::RuntimePending:
             return "Создание группы…";
+        case SpawnPhase::Compensating:
+            return "Отмена установки после ошибки записи…";
+        case SpawnPhase::Reconcile:
+        case SpawnPhase::SavedWithWarnings:
+            return job.Error;
         case SpawnPhase::Completed:
             return Trinity::StringFormat("Готово: группа {}", job.RootGuid);
         case SpawnPhase::Failed:

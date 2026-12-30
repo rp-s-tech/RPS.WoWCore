@@ -26,6 +26,7 @@
 #include "Player.h"
 #include "QuestDef.h"
 #include "QuestPackets.h"
+#include "RoleplayPropertyGossip.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "Util.h"
@@ -200,6 +201,7 @@ bool GossipMenu::IsMenuItemCoded(uint32 orderIndex) const
 
 void GossipMenu::ClearMenu()
 {
+    PropertyPage.reset();
     _menuItems.clear();
 }
 
@@ -219,6 +221,11 @@ void PlayerMenu::ClearMenus()
 
 void PlayerMenu::SendGossipMenu(uint32 titleTextId, ObjectGuid objectGUID)
 {
+    // AI and Eluna may send their own root menu during OnGossipHello.
+    if (!_gossipMenu.PropertyPage && objectGUID.IsCreatureOrVehicle())
+        if (Player* player = _session->GetPlayer())
+            RpsProperty::Market::AppendScriptedEntrance(*player, objectGUID);
+
     _interactionData.StartInteraction(objectGUID, PlayerInteractionType::Gossip);
 
     WorldPackets::NPC::GossipMessage packet;
@@ -291,6 +298,7 @@ void PlayerMenu::SendGossipMenu(uint32 titleTextId, ObjectGuid objectGUID)
 
 void PlayerMenu::SendCloseGossip()
 {
+    _gossipMenu.PropertyPage.reset();
     _interactionData.Reset();
 
     WorldPackets::NPC::GossipComplete packet;

@@ -68,6 +68,9 @@ public:
     // The spawn row is gone: forget everything stored for this spawn id.
     void OnSpawnDeleted(ObjectGuid::LowType spawnId);
 
+    // Cache only for a locked, committed collection spawn. Null removes the author.
+    void ApplyCommittedSpawn(ObjectGuid::LowType spawnId, GameObjectAuthor const* author);
+
     // Unknown author (zeros) when nothing is recorded for the spawn.
     GameObjectAuthor GetAuthor(ObjectGuid::LowType spawnId) const;
 
@@ -87,6 +90,10 @@ public:
     // player. No other decision changes state.
     GameObjectSettingsPolicy::UseDecision DecideUse(GameObjectSettings::ActorFacts const& actor,
         GameObjectSettings::SpawnFacts const& spawn);
+
+    // The adapter verifies template and feature eligibility. Unlike regular settings,
+    // the spawn bridge requires the character that placed the object.
+    bool OpenPassiveWmoMenu(GameObjectSettings::ActorFacts const& actor, ObjectGuid::LowType spawnId);
 
     // Makes the spawn the player's selection without a click: the player has just placed it.
     // The caller answers for the player being its author.

@@ -46,12 +46,15 @@ HousingRoomEntity::HousingRoomEntity(bool exteriorRoot /*= false*/)
     m_entityFragments.Add(WowCS::EntityFragment::Tag_HousingRoom, false);
 }
 
-bool HousingRoomEntity::Create(ObjectGuid guid, Map* map, Position const& pos)
+bool HousingRoomEntity::Create(ObjectGuid guid, Map* map, Position const& pos, bool addToMap)
 {
     _Create(guid);
     SetMap(map);
     Relocate(pos);
     SetObjectScale(1.0f);
+
+    if (!addToMap)
+        return true;
 
     if (!GetMap()->AddToMap(this))
         return false;

@@ -71,6 +71,10 @@ class TC_DATABASE_API TransactionBase
 
         std::size_t GetSize() const { return m_queries.size(); }
 
+        // A reconnect replaces the transaction with an autocommit session.
+        // Opt in when the caller can reconcile an uncertain commit by receipt.
+        void RequireSession() { _requireSession = true; }
+
     protected:
         void AppendPreparedStatement(PreparedStatementBase* statement);
         void Cleanup();
@@ -78,6 +82,7 @@ class TC_DATABASE_API TransactionBase
 
     private:
         bool _cleanedUp;
+        bool _requireSession = false;
 };
 
 template<typename T>

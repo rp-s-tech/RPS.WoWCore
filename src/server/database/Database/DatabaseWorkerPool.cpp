@@ -402,7 +402,7 @@ void DatabaseWorkerPool<T>::DirectCommitTransaction(SQLTransaction<T>& transacti
         uint8 loopBreaker = 5;
         for (uint8 i = 0; i < loopBreaker; ++i)
         {
-            if (!connection->ExecuteTransaction(transaction))
+            if (connection->ExecuteTransaction(transaction) != ER_LOCK_DEADLOCK)
                 break;
         }
     }

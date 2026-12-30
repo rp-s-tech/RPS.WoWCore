@@ -13,7 +13,11 @@
 #include "Player.h"
 #include "QueryPackets.h"
 #include "RBAC.h"
+#include "RoleplayCollectionGoLock.h"
+#include "RoleplayCollectionMode.h"
+#include "RoleplayCollectionSpawnRegistry.h"
 #include "RoleplayPhaseMgr.h"
+#include "RoleplayPropertyMarket.h"
 #include "SpellMgr.h"
 #include "WorldSession.h"
 
@@ -114,6 +118,10 @@ namespace
     {
         GameObjectCollectionMgr::SelectedFacts selected;
         selected.SelectedSpawnId = sGameObjectSettingsMgr.GetSelectedSpawn(actor);
+        // The author may still have the collection window or a move reticle
+        // open when staff bind the selected spawn to a property.
+        if (selected.SelectedSpawnId && RpsProperty::Market::IsEntrance(1, selected.SelectedSpawnId))
+            return {};
         selected.Spawn.SpawnId = selected.SelectedSpawnId;
 
         GameObjectData const* data = sObjectMgr->GetGameObjectData(selected.SelectedSpawnId);
@@ -140,7 +148,10 @@ namespace
 
     bool CanEditSpawn(ObjectGuid::LowType spawnId)
     {
-        return !Hooks.CanEdit || Hooks.CanEdit(spawnId);
+        // The legacy adapter identifies the account only. Bound copies must
+        // go through the character-aware .gobject or .gdecor handlers.
+        return !RpsCollection::GoLock::Busy(spawnId) && !RpsCollection::Spawn::Bound(spawnId)
+            && (!Hooks.CanEdit || Hooks.CanEdit(spawnId));
     }
 
     void WriteAudit(GameObjectSettings::ActorFacts const& actor, std::string_view action, uint64 rpPhaseId, ObjectGuid::LowType spawnId, uint32 entry)
@@ -187,6 +198,8 @@ namespace
     // The checks every edit of the selected gameobject starts with. On Ok `object` is its live instance.
     Result BeginEdit(Player* player, GameObject*& object)
     {
+        if (RpsCollection::ResolveWorldMode(*player) == RpsCollection::WorldMode::Denied)
+            return Result::Disabled;
         GameObjectSettings::ActorFacts const actor = GatherActorFacts(player);
         GameObjectCollectionMgr::SelectedFacts const selected = GatherSelectedFacts(actor);
 
@@ -202,8 +215,10 @@ namespace
         // The player edits where they may place: on this map, in this RP phase.
         GameObjectCollection::PlaceFacts const place = GatherPlaceFacts(player);
         GameObjectData const* data = sObjectMgr->GetGameObjectData(spawnId);
-        if (!GameObjectCollectionPolicy::IsPlaceAllowed(place) || data->mapId != place.MapId
-            || sRoleplayPhaseMgr.GetSpawnPhaseId(RoleplayPhaseSpawnType::GameObject, spawnId, data->mapId) != place.RpPhaseId)
+        if (!data || !GameObjectCollectionPolicy::IsPlaceAllowed(place) || data->mapId != place.MapId)
+            return Result::BadPlace;
+        auto const scope = sRoleplayPhaseMgr.GetSpawnContext(RoleplayPhaseSpawnType::GameObject, spawnId, data->mapId);
+        if (scope.PhaseId != place.RpPhaseId || (RpsCollection::Enabled() && !(scope.LayerMask & place.LayerMask)))
             return Result::BadPlace;
 
         object = FindLiveGameObject(player->GetMap(), *data);
@@ -337,12 +352,15 @@ namespace GameObjectCollectionAdapter
 
     void OnLogin(Player* player)
     {
-        // Entries the collection cannot hold (a type off the list, no model) are left out of the set.
-        std::vector<std::pair<uint32, uint32>> starterSet;
-        for (auto const& item : StarterSet)
-            if (sGameObjectCollectionMgr.CheckItem(GatherItemFacts(item.first)) == Result::Ok)
-                starterSet.push_back(item);
-        sGameObjectCollectionMgr.GrantStarterSet(player->GetSession()->GetBattlenetAccountId(), starterSet);
+        if (RpsCollection::LegacyGoEnabled())
+        {
+            // Entries the collection cannot hold (a type off the list, no model) are left out of the set.
+            std::vector<std::pair<uint32, uint32>> starterSet;
+            for (auto const& item : StarterSet)
+                if (sGameObjectCollectionMgr.CheckItem(GatherItemFacts(item.first)) == Result::Ok)
+                    starterSet.push_back(item);
+            sGameObjectCollectionMgr.GrantStarterSet(player->GetSession()->GetBattlenetAccountId(), starterSet);
+        }
 
         // A secure button casts only a spell the character knows. A missing spell is reported once at
         // startup and is not taught: an unknown spell id would only be thrown away on the next login.
@@ -357,6 +375,9 @@ namespace GameObjectCollectionAdapter
 
     StateView GetState(uint32 bnetAccountId, LocaleConstant locale)
     {
+        if (RpsCollection::Enabled())
+            return {};
+
         GameObjectCollectionMgr::AccountState const state = sGameObjectCollectionMgr.GetState(bnetAccountId);
 
         StateView view;
@@ -462,6 +483,9 @@ namespace GameObjectCollectionAdapter
 
     void ShowReticleModel(Player const* player, uint32 entry)
     {
+        if (entry && RpsCollection::Enabled())
+            return;
+
         if (!entry)
             entry = GatherSelectedFacts(GatherActorFacts(player)).Spawn.Entry;
         SendReticleModel(player, entry);
@@ -480,6 +504,8 @@ namespace GameObjectCollectionAdapter
             outcome.Outcome = Result::BadPlace;
         else if (intent->Kind == GameObjectCollectionMgr::IntentKind::PlaceNew)
             outcome.Outcome = PlaceAt(player, intent->Entry, request.Point);
+        else if (RpsCollection::Enabled() && intent->SpawnId != sGameObjectSettingsMgr.GetSelectedSpawn(GatherActorFacts(player)))
+            outcome.Outcome = Result::NoTarget;
         else
             outcome.Outcome = MoveSelectedTo(player, request.Point);
         return outcome;
@@ -556,6 +582,9 @@ namespace GameObjectCollectionAdapter
 
     Result PickUp(Player* player)
     {
+        if (RpsCollection::Enabled())
+            return Result::Disabled;
+
         GameObjectSettings::ActorFacts const actor = GatherActorFacts(player);
         GameObjectCollectionMgr::SelectedFacts const selected = GatherSelectedFacts(actor);
         ObjectGuid::LowType const spawnId = selected.Spawn.SpawnId;

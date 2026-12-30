@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -103,6 +104,11 @@ public:
     // WORLD only. The completion belongs to the world, not the command sender's session.
     RoleplayLayer::Result QueueLayerChange(Player* actor, RoleplayLayer::Kind kind, uint64 id, RoleplayLayer::Context expected, uint32 mask);
     void ProcessLayerChanges();
+    // Check after taking the spawn lock, before submitting the conversion.
+    bool HasPendingGameObjectLayer(uint64 spawnId) const;
+    // Cache only, after a confirmed collection transaction. Null removes this spawn in every phase.
+    bool ApplyCommittedGameObject(uint64 spawnId, uint32 mapId, RoleplayLayer::Context const* context);
+    bool ApplyCommittedGameObjects(std::span<uint64 const> spawnIds, uint32 mapId, RoleplayLayer::Context const* context);
 
     // Persistent world spawns retain their native phase data. These methods
     // assign only the separate logical RP phase mapping and publish it

@@ -3,6 +3,7 @@
  */
 
 #include "noble_next_gobblueprint_mgr.h"
+#include "noble_next_gobblueprint_decor.h"
 
 #include "ScriptMgr.h"
 
@@ -16,6 +17,7 @@ namespace RoleplayCore::NobleNext
         void OnUpdate(uint32 diff) override
         {
             sGobBlueprintMgr.Update(diff);
+            DecorBlueprint::Update();
         }
     };
 }

@@ -3,9 +3,9 @@
  *
  * Relative poses use a full root quaternion frame:
  *   localXYZ = inv(rootRot) * (memberXYZ - rootXYZ)
- *   RelativeRotation = memberRot * inv(rootRot)
- * Legacy yaw-only captured offsets remain valid while the root is yaw-aligned;
- * `.gobject group recalc` upgrades rows to the full-quat representation.
+ *   Legacy rotation = memberRot * inv(rootRot)
+ *   Rigid rotation  = inv(rootRot) * memberRot
+ * Spawn facing (OffsetO) is stored separately from model rotation in both formats.
  */
 
 #pragma once
@@ -68,6 +68,15 @@ namespace RoleplayCore::NobleNext
 
     namespace GobGroupTransform
     {
+        // Persisted blueprint values. Live groups choose one convention for the process lifetime.
+        enum class Version : uint8
+        {
+            Legacy = 1,
+            Rigid = 2
+        };
+
+        Version CurrentVersion();
+
         QuaternionData Unitize(QuaternionData const& q);
         bool IsFinite(QuaternionData const& q);
         bool IsFinite(Position const& pos);
@@ -77,19 +86,25 @@ namespace RoleplayCore::NobleNext
 
         QuaternionData YawQuat(float orientation);
 
-        // Full-quaternion relative rotation: member * inv(root)
-        QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, QuaternionData const& rootWorld);
-        // Full-quaternion apply: relative * newRoot
-        QuaternionData ApplyRelativeRotation(QuaternionData const& relative, QuaternionData const& newRootWorld);
+        QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, QuaternionData const& rootWorld,
+            Version version = CurrentVersion());
+        QuaternionData ApplyRelativeRotation(QuaternionData const& relative, QuaternionData const& newRootWorld,
+            Version version = CurrentVersion());
+        QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, float rootOrientation,
+            Version version = CurrentVersion());
+        QuaternionData ApplyRelativeRotation(QuaternionData const& relative, float newRootOrientation,
+            Version version = CurrentVersion());
 
-        // Thin yaw wrappers (legacy / yaw-aligned roots)
-        QuaternionData ComputeRelativeRotation(QuaternionData const& memberWorld, float rootOrientation);
-        QuaternionData ApplyRelativeRotation(QuaternionData const& relative, float newRootOrientation);
-
-        QuaternionData ApplyRootTilt(QuaternionData const& rootWorld, float oldRootOrientation, float newRootOrientation);
+        QuaternionData ApplyRootTilt(QuaternionData const& rootWorld, float oldRootOrientation, float newRootOrientation,
+            Version version = CurrentVersion());
+        QuaternionData ComposeLocalDelta(QuaternionData const& base, QuaternionData const& delta);
 
         MemberRelativeTransform ComputeRelative(Position const& rootPos, QuaternionData const& rootRot,
-            Position const& memberPos, QuaternionData const& memberRot);
+            Position const& memberPos, QuaternionData const& memberRot, Version version = CurrentVersion());
+
+        // Both formats must describe the same world pose at the supplied root rotation.
+        MemberRelativeTransform ConvertRelative(MemberRelativeTransform const& relative, QuaternionData const& rootWorld,
+            Version from, Version to);
 
         Position ApplyLocalOffset(Position const& rootPos, QuaternionData const& rootRot,
             MemberRelativeTransform const& local);
@@ -106,13 +121,13 @@ namespace RoleplayCore::NobleNext
             std::unordered_map<ObjectGuid::LowType, MemberRelativeTransform> const& relatives,
             std::unordered_map<ObjectGuid::LowType, Position> const& oldPositions,
             std::unordered_map<ObjectGuid::LowType, QuaternionData> const& oldRotations,
-            GroupTransformPlan& outPlan, std::string& error);
+            GroupTransformPlan& outPlan, std::string& error, Version version = CurrentVersion());
 
         bool ValidatePlan(GroupTransformPlan const& plan, std::string& error);
 
         std::string FormatSqlFloat(double value);
         void AppendTransformUpdateChunks(WorldDatabaseTransaction trans, GroupTransformPlan const& plan, bool updateMap);
         void AppendRelativeUpsertChunks(WorldDatabaseTransaction trans, ObjectGuid::LowType rootGuid,
-            std::vector<std::pair<ObjectGuid::LowType, MemberRelativeTransform>> const& rows);
+            std::vector<std::pair<ObjectGuid::LowType, MemberRelativeTransform>> const& rows, bool replace = true);
     }
 }

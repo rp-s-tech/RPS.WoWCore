@@ -131,7 +131,7 @@ public:
     HousingResult CancelInvitation(ObjectGuid inviteeGuid);
     HousingResult AcceptInvitation(ObjectGuid playerGuid);
     HousingResult DeclineInvitation(ObjectGuid playerGuid);
-    HousingResult EvictPlayer(ObjectGuid plotGuid);
+    HousingResult EvictPlayer(ObjectGuid playerGuid, bool alreadyDeleted = false);
     HousingResult TransferOwnership(ObjectGuid newOwnerGuid);
     HousingResult OfferOwnership(ObjectGuid targetGuid);
     HousingResult AcceptOwnershipTransfer(ObjectGuid acceptorGuid);
@@ -140,17 +140,20 @@ public:
     Optional<PendingOwnershipTransfer> const& GetPendingTransfer() const { return _pendingTransfer; }
 
     // Plot management
-    HousingResult PurchasePlot(ObjectGuid playerGuid, uint8 plotIndex);
+    HousingResult PurchasePlot(ObjectGuid playerGuid, uint8 plotIndex, CharacterDatabaseTransaction const& trans, uint32 joinTime);
+    void FinishPlotPurchase(ObjectGuid playerGuid, uint8 plotIndex, uint32 joinTime, bool committed);
     void UpdatePlotHouseInfo(uint8 plotIndex, ObjectGuid houseGuid, ObjectGuid ownerBnetGuid);
     void UpdatePlotSettingsFlags(ObjectGuid ownerGuid, uint32 settingsFlags);
     void UpdatePlotHousePosition(ObjectGuid ownerGuid, Optional<Position> const& housePosition);
     void UpdatePlotHouseType(ObjectGuid ownerGuid, uint32 houseType);
-    HousingResult MoveHouse(ObjectGuid sourcePlotOwner, uint8 newPlotIndex);
+    HousingResult MoveHouse(ObjectGuid sourcePlotOwner, uint8 oldPlotIndex, uint8 newPlotIndex, CharacterDatabaseTransaction const& trans);
+    void FinishHouseMove(ObjectGuid owner, uint8 oldPlotIndex, uint8 newPlotIndex, bool committed);
     // House went to another character of the same account: the plot follows; a resident membership moves with it.
-    bool TransferPlot(ObjectGuid oldOwnerGuid, ObjectGuid newOwnerGuid, CharacterDatabaseTransaction trans);
+    // Passing a transaction only stages SQL. Publish the confirmed move without a transaction.
+    bool TransferPlot(ObjectGuid oldOwnerGuid, ObjectGuid newOwnerGuid, CharacterDatabaseTransaction trans = {});
     void SetPlotAreaTriggerGuid(uint8 plotIndex, ObjectGuid atGuid);
     // Frees ownerGuid's plot on house delete / kiosk reset; the player stays a member. Returns true if freed.
-    bool ReleasePlot(ObjectGuid ownerGuid);
+    bool ReleasePlot(ObjectGuid ownerGuid, bool alreadyReleased = false);
 
     PlotInfo const* GetPlotInfo(uint8 plotIndex) const
     {
@@ -162,7 +165,6 @@ public:
     uint32 GetOccupiedPlotCount() const;
 
     // Members
-    HousingResult AddResident(ObjectGuid playerGuid);
     Member const* GetMember(ObjectGuid playerGuid) const;
     std::vector<Member> const& GetMembers() const { return _members; }
     bool IsMember(ObjectGuid playerGuid) const;

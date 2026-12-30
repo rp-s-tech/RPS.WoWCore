@@ -127,6 +127,151 @@ RoleplayDatabaseInfo  = "127.0.0.1;3306;trinity;trinity;roleplay"
 # Startup only. Published versions are also checked in the background.
 Roleplay.Reputation.Enable = 0
 
+# RPS interiors, world decor and server collection. Read at startup.
+# Apply sql/custom/<db>/2026_12_27_00_rps_housing.sql in auth, characters
+# and world. Use the corresponding file for each database.
+Roleplay.Properties.Enable = 0
+# GO and NPC entrances, the property list and guest access require the base flag.
+Roleplay.Properties.Market.Enable = 0
+# Purchases, renewals and buybacks require Market. Each character starts with zero test
+# tokens. Player gold and native Housing currencies are unaffected.
+Roleplay.Properties.Trade.Enable = 0
+# Independent addresses, portable scenes and starter homes require Market.
+# Ownership and the archive can be read with Trade disabled.
+Roleplay.Properties.Interiors.Enable = 0
+
+# Let the holder of a paid lease offer its furnishings to the next buyer
+# or invite a specific player at a shared sales point. Requires Market,
+# Trade and Interiors.
+Roleplay.Properties.Handover.Enable = 0
+# Optional fallback for owners of periodic leases, including leases with no
+# surviving routes. The permanent NPC must match all three values. A direct
+# binding on the same address takes precedence. Set Spawn to 0 to disable.
+Roleplay.Properties.Steward.Spawn = 0
+Roleplay.Properties.Steward.Entry = 0
+Roleplay.Properties.Steward.Map = -1
+# Return the contractual refund and archive after grace. Requires Trade,
+# Interiors, an entrance and an NPC offering both renewal and release.
+# Review existing periodic leases before enabling unattended release.
+Roleplay.Properties.Expiry.Enable = 0
+# Admin-confirmed event awards in test tokens only. Requires Trade and the
+# dedicated auth grant permission. The cap is per Battle.net account.
+Roleplay.Properties.Grants.Enable = 0
+Roleplay.Properties.Grants.WeeklyCap = 2
+# Custom map 5001 requires the matching client map, extracted terrain and GO models.
+# At startup the WMO module publishes a Map.db2 hotfix for 5001 as a house interior.
+# Reconnect the client after restarting worldserver. The hotfix does not supply the WDT.
+# The room origin is independent of the arrival point. Place the shell via .gobject add.
+# X/Y bounds cover the rectangular island of extracted tiles containing the origin.
+# MinZ and MaxZ are absolute world heights. The old HalfSize setting is ignored.
+Roleplay.Properties.Wmo.Enable = 0
+Roleplay.Properties.Wmo.X = -1000
+Roleplay.Properties.Wmo.Y = -1000
+Roleplay.Properties.Wmo.Z = -1.9
+Roleplay.Properties.Wmo.Facing = 0
+Roleplay.Properties.Wmo.MinZ = -100
+Roleplay.Properties.Wmo.MaxZ = 1000
+
+# Independent open-world decor. Requires the housing migrations and .worldsettings.
+# Per Battle.net account and real map, across characters, RP phases and layers.
+# Zero blocks new placements and transfers from other accounts. Existing decor is kept.
+# Legacy configurations without this key inherit Roleplay.WorldDecor.MaxPerCharacter.
+Roleplay.WorldDecor.Enable = 0
+Roleplay.WorldDecor.MaxPerAccountPerMap = 500
+# Startup settings. Group links are part of the characters housing schema.
+# Existing attachments remain visible and protected while grouping is disabled.
+Roleplay.WorldDecor.Grouping.Enable = 0
+# With grouping and ServerCollection.Enable, removing one linked item
+# detaches its direct children in place. Their own links are preserved.
+Roleplay.WorldDecor.Grouping.AutoDetach = 0
+# Requires AutoDetach. Removing the root breaks all links in its tree.
+# Switching these options off cannot restore links already removed.
+Roleplay.WorldDecor.Grouping.DissolveRoot = 0
+# With grouping and a confirmed NobleNext Expert session, show attached
+# models as private followers of the selected support until release.
+# 0 keeps native selection only. Both paths echo the original LOCK bit.
+Roleplay.WorldDecor.Grouping.Preview = 1
+# Refresh the world editor from server state after a rejected edit.
+Roleplay.WorldDecor.ResyncOnReject = 0
+
+# Accept world plot dye changes when the characters dye migration is installed.
+# Turning off writes preserves the colors of existing placements.
+Roleplay.WorldDecor.Dyes.Enable = 1
+# Keep the three dye channels per returned world decor instance across logins.
+# Reads existing colors even when applying new dyes is disabled.
+Roleplay.WorldDecor.Dyes.KeepStored = 1
+# World decor queries and precise GM commands. Writes also require RBAC 3112.
+Roleplay.WorldDecor.Commands.Enable = 1
+# Startup only. Enable switches off legacy GO stock even if the new store fails.
+# Reconcile imported stock and apply the characters collection schema before enabling.
+# World editing also requires Roleplay.WorldDecor.Enable and RBAC 3067.
+Roleplay.ServerCollection.Enable = 0
+# Personal decor only. Requires ServerCollection.Enable and WorldDecor.Enable.
+# Install the Characters trade schema and configure
+# rps_collection_vendor before enabling this on Development. Restart required.
+Roleplay.ServerCollection.Trade = 0
+# The world catalog and stock updates require ServerCollection.Enable
+# and WorldDecor.Enable. HousingCatalog controls the home separately.
+# To roll back, set the affected option to 0 and restart worldserver.
+# Leave ServerCollection.Enable on to keep the same stock and writer.
+# Show personal decor in the world plot catalog.
+Roleplay.ServerCollection.WorldCatalog = 0
+# Keep the world editor in sync with personal and service stock changes.
+Roleplay.ServerCollection.StockSync = 0
+# Service library requires Enable, active GM mode, GM level 2+, and RBAC 371 and 3114.
+# With GM mode on, denial never consumes personal stock. Use .gm off for personal stock.
+Roleplay.ServerCollection.Staff = 0
+# Native world editor only. Search M2/WMO paths from a live GM service session.
+# StaffModels controls new offers. Keep the path index for previously placed models.
+# Point StaffModelPaths at a sorted FDID;path list generated by export_model_paths.py.
+# With no file, only paths available from custom GO templates are indexed.
+Roleplay.ServerCollection.StaffModels = 0
+Roleplay.ServerCollection.StaffModelPaths = ""
+# Enable new GO exports and both directions of service conversion.
+# At 0, owners can still turn their bound personal GOs back into decor.
+# Keep Enable, PermanentGO and SpawnBridge on, plus SpawnGroups for groups.
+# Both directions require GM level 2+, RBAC 3115 and the relevant GO permissions.
+# A direct return to storage does not require 3115.
+Roleplay.ServerCollection.Convert = 0
+# Personal collection in the owner's home. Requires Enable and GM mode off.
+Roleplay.ServerCollection.Homes = 0
+# Use the dye payment journal and per-copy stock for ordinary Housing and RPS
+# property furniture. Install 2026_12_27_00_rps_housing.sql in Characters before startup.
+# At 0, legacy dye edits remain active. Keep both stock tables to retain existing variants.
+Roleplay.ServerCollection.NativeDyes = 0
+# Show the owner's collection in the home catalog. Requires Enable and Homes.
+Roleplay.ServerCollection.HousingCatalog = 0
+# Allow guests to move specific items with a valid grant. Requires Enable and Homes.
+Roleplay.ServerCollection.GuestMove = 0
+# Let guests move granted items in the native editor. Requires GuestMove.
+# The editor can run with HousingCatalog disabled.
+Roleplay.ServerCollection.GuestEditor = 0
+# Send granted decor GUIDs to the guest's NobleNext editor to cancel other selections.
+# Requires GuestEditor and a matching addon. Server LOCK and MOVE checks are always enforced.
+Roleplay.ServerCollection.GuestEditorLocks = 0
+# Edit your own permanent service GOs from the world plot.
+# Requires Enable, Staff, active GM mode, service library access and RBAC 3116.
+Roleplay.ServerCollection.PermanentGO = 0
+
+# Convert a world placement to a real gameobject spawn and back.
+# Requires the spawn binding migration and transaction access to the
+# World and Roleplay InnoDB tables via the Characters connection.
+Roleplay.ServerCollection.SpawnBridge = 0
+# Whole-group exchange requires SpawnBridge, WorldDecor.Grouping.Enable and the group metadata migration.
+Roleplay.ServerCollection.SpawnGroups = 0
+# Live GO groups keep their legacy database representation for rollback.
+Roleplay.GobGroup.RigidTransforms.Enable = 0
+# Requires roleplay/2026_12_26_20_gobblueprint_hierarchy.sql and the world housing schema.
+# Preserve member scale, rotation and offsets when saving and placing a blueprint.
+# Enable GobGroup.RigidTransforms.Enable for the same behavior during group editing.
+Roleplay.GobBlueprint.Hierarchy.Enable = 0
+# Private decor templates and whole-group placement, duplication and return.
+# Requires characters/2026_12_27_00_rps_housing.sql, GobBlueprint.Hierarchy.Enable,
+# ServerCollection.Enable, WorldDecor.Enable, WorldDecor.Commands.Enable and
+# WorldDecor.Grouping.Enable. GO sources also require ServerCollection.SpawnGroups.
+# Personal placement uses matching dyed copies. Staff placement never grants stock.
+Roleplay.GobBlueprint.Decor.Enable = 0
+
 #
 #    LoginDatabase.WorkerThreads
 #    WorldDatabase.WorkerThreads

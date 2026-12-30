@@ -16,6 +16,7 @@
  */
 
 #include "HousingPackets.h"
+#include "HousingDefines.h"
 #include "Log.h"
 #include "PacketOperators.h"
 
@@ -449,6 +450,10 @@ WorldPacket const* HousingDecorRemoveResponse::Write()
 
 WorldPacket const* HousingDecorLockResponse::Write()
 {
+    if (Result != HOUSING_RESULT_SUCCESS)
+        TC_LOG_DEBUG("housing", "SMSG_HOUSING_DECOR_LOCK_RESPONSE player={} decor={} result={} replyLocked={} replyBit={}",
+            PlayerGuid.ToString(), DecorGuid.ToString(), uint32(Result), Locked, Field_17);
+
     _worldPacket << DecorGuid;
     _worldPacket << PlayerGuid;
     _worldPacket << uint32(Field_16);
@@ -1502,7 +1507,7 @@ WorldPacket const* NeighborhoodOpenCornerstoneUIResponse::Write()
     _worldPacket << NeighborhoodGuid;           // housing GUID when owned, empty when unclaimed
     _worldPacket << uint64(Cost);               // purchase price
     _worldPacket << uint8(PurchaseStatus);      // 73 = purchasable, 0 = not; client checks == 73
-    _worldPacket << CornerstoneGuid;            // cornerstone game object
+    _worldPacket << NeighborhoodOwnerGuid;     // GetCornerstoneNeighborhoodInfo().ownerGUID
 
     // The hasExistingHouse bit flips the cornerstone button from Buy to Move when the player already owns a house.
     bool const hasExistingHouse = ExistingHouse.has_value();

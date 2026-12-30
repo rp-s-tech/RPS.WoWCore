@@ -20,6 +20,7 @@
 #include "GameObjectSettingsAdapter.h"
 #include "ObjectMgr.h"
 #include "RolePlay.h"
+#include "RoleplayCollectionMode.h"
 #include "RoleplayPhaseMgr.h"
 #include "Unit.h"
 #include "Weather.h"
@@ -32,6 +33,9 @@
  */
 namespace LuaPlayer
 {
+    // The WORLD-only property bridge lives with the RPS module.
+    int PropertyRequest(Eluna* E, Player* player);
+
     /**
      * Returns 'true' if the [Player] can Titan Grip the specific [Item], 'false' otherwise.
      *
@@ -4825,7 +4829,7 @@ namespace LuaPlayer
      * `canSetBehavior` tells whether the type of the spawn takes a teleport or a note, `canPickUp` whether
      * the spawn can be moved and taken into the gameobject collection (`Player:Collection*`).
      *
-     * @return table state : { guid, entry, name, behavior, teleport, noteTitle, noteText, canSetBehavior, canPickUp }, or nil when nothing is picked or the mode is off
+     * @return table state : { guid, entry, name, behavior, teleport, noteTitle, noteText, canSetBehavior, canPickUp, canConvertDecor, canEditGo, grouped }, or nil when nothing is picked or the mode is off
      */
     int WorldSettingsGetState(Eluna* E, Player* player)
     {
@@ -4836,7 +4840,7 @@ namespace LuaPlayer
             return 1;
         }
 
-        lua_createtable(E->L, 0, 9);
+        lua_createtable(E->L, 0, 12);
         int tbl = lua_gettop(E->L);
 
         E->Push("guid");
@@ -4850,6 +4854,21 @@ namespace LuaPlayer
         E->Push("canPickUp");
         E->Push(selected->CanPickUp);
         lua_rawset(E->L, tbl);
+
+        E->Push("canConvertDecor");
+        E->Push(selected->CanConvertDecor);
+        lua_rawset(E->L, tbl);
+
+        E->Push("canEditGo");
+        E->Push(selected->CanEditGo);
+        lua_rawset(E->L, tbl);
+
+        if (selected->Grouped.has_value())
+        {
+            E->Push("grouped");
+            E->Push(*selected->Grouped);
+            lua_rawset(E->L, tbl);
+        }
 
         E->Push("entry");
         E->Push(selected->Entry);
@@ -4973,6 +4992,15 @@ namespace LuaPlayer
         else
             E->Push();
         return 2;
+    }
+
+    /**
+     * @return bool enabled : whether the server collection replaces the legacy gameobject stock
+     */
+    int CollectionUsesServerStorage(Eluna* E, Player* /*player*/)
+    {
+        E->Push(RpsCollection::Enabled());
+        return 1;
     }
 
     /**
@@ -5535,10 +5563,12 @@ namespace LuaPlayer
         { "GetCustomNpcFaceChoicesById", &LuaPlayer::GetCustomNpcFaceChoicesById },
         { "GetCustomNpcModelList", &LuaPlayer::GetCustomNpcModelList },
         { "GetOwnedGameObjectList", &LuaPlayer::GetOwnedGameObjectList },
+        { "PropertyRequest", &LuaPlayer::PropertyRequest, METHOD_REG_WORLD },
         { "WorldSettingsGetState", &LuaPlayer::WorldSettingsGetState },
         { "WorldSettingsSetTeleportHere", &LuaPlayer::WorldSettingsSetTeleportHere },
         { "WorldSettingsSetNote", &LuaPlayer::WorldSettingsSetNote },
         { "WorldSettingsClear", &LuaPlayer::WorldSettingsClear },
+        { "CollectionUsesServerStorage", &LuaPlayer::CollectionUsesServerStorage },
         { "CollectionGetState", &LuaPlayer::CollectionGetState },
         { "CollectionGetSelected", &LuaPlayer::CollectionGetSelected },
         { "CollectionSetFavorite", &LuaPlayer::CollectionSetFavorite },

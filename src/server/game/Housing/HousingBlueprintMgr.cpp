@@ -178,7 +178,14 @@ struct PooledDecor
     std::string SourceValue;
 };
 
-using DecorPool = std::unordered_map<uint32 /*decorEntryId*/, std::vector<PooledDecor>>;
+struct DecorPool
+{
+    explicit DecorPool(Housing const& house) : TrackCopies(house.TracksNativeDyes()) { }
+
+    // Keep the mode stable even when the last painted copy leaves storage.
+    bool const TrackCopies;
+    std::unordered_map<uint32 /*decorEntryId*/, std::vector<PooledDecor>> Entries;
+};
 
 void PlaceBlueprintDecor(Player* player, Housing* housing, HousingBlueprintDecor const& decor, ObjectGuid roomGuid, Frame const& frame,
     DecorPool& pool, HousingBlueprintApplyResult& result)
@@ -187,10 +194,30 @@ void PlaceBlueprintDecor(Player* player, Housing* housing, HousingBlueprintDecor
     Quat rot;
     ToWorld(frame, decor, x, y, z, rot);
 
+    if (pool.TrackCopies)
+    {
+        // RemoveDecor already returned each copy to native storage. Consume
+        // one real slot, never a second pooled GUID or free blueprint dyes.
+        HousingResult status = HOUSING_RESULT_DECOR_NOT_FOUND_IN_STORAGE;
+        ObjectGuid const guid = housing->MintStorageDecorVariant(decor.DecorEntryId, status, decor.DyeSlots);
+        if (status == HOUSING_RESULT_SUCCESS && !guid.IsEmpty())
+        {
+            if (housing->PlaceDecorWithGuid(guid, decor.DecorEntryId, x, y, z, rot.X, rot.Y, rot.Z, rot.W, roomGuid,
+                decor.Scale) == HOUSING_RESULT_SUCCESS)
+            {
+                ++result.PlacedDecor;
+                return;
+            }
+            housing->CancelPendingPlacement(guid);
+        }
+        ++result.SkippedDecor;
+        return;
+    }
+
     // Reuse a pool instance before minting a new one, so storage keeps one entry per owned item.
     bool fromPool = false;
     PooledDecor pooled;
-    std::vector<PooledDecor>& instances = pool[decor.DecorEntryId];
+    std::vector<PooledDecor>& instances = pool.Entries[decor.DecorEntryId];
     if (!instances.empty())
     {
         pooled = std::move(instances.back());
@@ -229,13 +256,19 @@ void PlaceBlueprintDecor(Player* player, Housing* housing, HousingBlueprintDecor
     ++result.PlacedDecor;
 }
 
-void ReturnPoolToStorage(Player* player, DecorPool const& pool)
+void ReturnPoolToStorage(Player* player, Housing* housing, DecorPool const& pool)
 {
     if (!player->GetSession())
         return;
 
+    if (pool.TrackCopies)
+    {
+        housing->PopulateCatalogStorageEntries();
+        return;
+    }
+
     Battlenet::Account& account = player->GetSession()->GetBattlenetAccount();
-    for (auto const& [entryId, instances] : pool)
+    for (auto const& [entryId, instances] : pool.Entries)
         for (PooledDecor const& instance : instances)
             account.SetHousingDecorStorageEntry(instance.Guid, ObjectGuid::Empty, instance.SourceType, instance.SourceValue);
 }
@@ -259,7 +292,8 @@ void TakeDecorOut(Housing* housing, bool exterior, DecorPool& pool, HousingBluep
         if (housing->RemoveDecor(guid) != HOUSING_RESULT_SUCCESS)
             continue;
 
-        pool[entryId].push_back(std::move(pooled));
+        if (!pool.TrackCopies)
+            pool.Entries[entryId].push_back(std::move(pooled));
         result.RemovedDecor.push_back(guid);
     }
 }
@@ -875,6 +909,10 @@ HousingResult HousingBlueprintMgr::ApplyLayout(Player* player, Housing* housing,
 {
     result = {};
 
+    // A partial import must not remove rooms underneath an in-flight dye edit.
+    if (!housing || housing->NativeMutationBlocked())
+        return HOUSING_RESULT_INVALID_INTERACTION;
+
     if (!CoversExterior(blueprint.Type) && blueprint.Type != HousingBlueprintType::Interior)
         return HOUSING_RESULT_BLUEPRINT_TYPE_INVALID;
 
@@ -897,7 +935,7 @@ HousingResult HousingBlueprintMgr::ApplyLayout(Player* player, Housing* housing,
     }
 
     HousingBlueprintContent const& content = blueprint.Content;
-    DecorPool pool;
+    DecorPool pool(*housing);
     std::vector<ObjectGuid> roomGuids(content.Rooms.size());
 
     if (CoversInterior(blueprint.Type))
@@ -1003,7 +1041,7 @@ HousingResult HousingBlueprintMgr::ApplyLayout(Player* player, Housing* housing,
             pool, result);
     }
 
-    ReturnPoolToStorage(player, pool);
+    ReturnPoolToStorage(player, housing, pool);
     housing->RecalculateBudgets();
     housing->SyncUpdateFields();
 
@@ -1013,6 +1051,8 @@ HousingResult HousingBlueprintMgr::ApplyLayout(Player* player, Housing* housing,
 void HousingBlueprintMgr::ApplyRoomDecor(Player* player, Housing* housing, HousingBlueprint const& blueprint, ObjectGuid roomGuid,
     HousingBlueprintApplyResult& result)
 {
+    if (!housing || housing->NativeMutationBlocked())
+        return;
     Housing::Room const* room = housing->GetRoom(roomGuid);
     if (!room || blueprint.Content.Rooms.empty())
         return;
@@ -1034,11 +1074,13 @@ void HousingBlueprintMgr::ApplyRoomDecor(Player* player, Housing* housing, Housi
     housing->SetRoomAppearance(roomGuid, appearance);
 
     Frame const frame = InteriorRoomFrame(room->GridX, room->GridY, room->FloorIndex, room->Orientation);
-    DecorPool pool;
+    DecorPool pool(*housing);
     for (HousingBlueprintDecor const& decor : blueprint.Content.Decor)
         if (decor.RoomIndex == 0)
             PlaceBlueprintDecor(player, housing, decor, roomGuid, frame, pool, result);
 
+    if (pool.TrackCopies)
+        ReturnPoolToStorage(player, housing, pool);
     housing->RecalculateBudgets();
     housing->SyncUpdateFields();
     result.InteriorChanged = true;

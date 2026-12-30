@@ -294,6 +294,10 @@ TEST_CASE("Click state turns into gameobject dynamic flags", "[GameObjectSetting
     REQUIRE(GameObjectSettingsPolicy::ApplyClickState(Base | GO_DYNFLAG_LO_ACTIVATE | GO_DYNFLAG_LO_HIGHLIGHT | GO_DYNFLAG_LO_SPARKLE, ClickState::Inert)
         == (Base | GO_DYNFLAG_LO_INTERACT_COND | GO_DYNFLAG_LO_SPARKLE));
 
+    // A denied world-settings target must not retain any of the core's click hints.
+    REQUIRE(GameObjectSettingsPolicy::ApplyClickState(Base | GO_DYNFLAG_LO_ACTIVATE | GO_DYNFLAG_LO_HIGHLIGHT | GO_DYNFLAG_LO_SPARKLE, ClickState::Filtered)
+        == (Base | GO_DYNFLAG_LO_INTERACT_COND | GO_DYNFLAG_LO_NO_INTERACT));
+
     // Highlighted: the click is offered whatever the core thought.
     REQUIRE(GameObjectSettingsPolicy::ApplyClickState(Base, ClickState::Highlighted) == (Base | GO_DYNFLAG_LO_ACTIVATE | GO_DYNFLAG_LO_HIGHLIGHT));
     REQUIRE(GameObjectSettingsPolicy::ApplyClickState(Base | GO_DYNFLAG_LO_INTERACT_COND | GO_DYNFLAG_LO_NO_INTERACT, ClickState::Highlighted)

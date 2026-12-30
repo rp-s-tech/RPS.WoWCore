@@ -26,6 +26,7 @@
 #include "SharedDefines.h"
 #include "UniqueTrackablePtr.h"
 #include <boost/dynamic_bitset_fwd.hpp>
+#include <limits>
 #include <map>
 #include <shared_mutex>
 
@@ -112,6 +113,13 @@ class TC_GAME_API MapManager
         /// The neighborhood map instance of a neighborhood (instance id = neighborhood GUID counter), created when missing -
         /// PreloadHousingMaps only covers neighborhoods that existed at startup, not ones founded later.
         HousingMap* FindOrCreateHousingMap(uint32 mapId, uint32 neighborhoodId);
+        /// A property is persistent. Its runtime instance id is only valid for the loaded map.
+        static constexpr uint32 PropertyWmoMapId = 5001;
+        static constexpr uint32 FirstPropertyInstanceId = 0x80000000u;
+        HouseInteriorMap* FindOrCreatePropertyMap(uint32 mapId, uint64 propertyId, ObjectGuid owner,
+            ObjectGuid previewer, uint64 unitId, uint32 generation);
+        static uint64 GetMapPropertyId(Map const* map);
+        static bool CanEnterPropertyMap(Map const* map, Player const* player);
 
         /* statistics */
         uint32 GetNumInstances() const;
@@ -162,6 +170,7 @@ class TC_GAME_API MapManager
 
         std::unique_ptr<InstanceIds> _freeInstanceIds;
         uint32 _nextInstanceId;
+        uint32 _nextPropertyInstanceId = FirstPropertyInstanceId;
         MapUpdater m_updater;
 
         // atomic op counter for active scripts amount

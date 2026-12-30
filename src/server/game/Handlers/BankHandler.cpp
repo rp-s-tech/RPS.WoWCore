@@ -441,7 +441,7 @@ void WorldSession::HandleAccountBankWithdrawMoney(WorldPackets::Bank::AccountBan
     if (_player->GetAccountBankCoinage() < accountBankWithdrawMoney.Money)
         return;
 
-    if (_player->GetMoney() > MAX_MONEY_AMOUNT - accountBankWithdrawMoney.Money)
+    if (!_player->CanReceiveMoney(accountBankWithdrawMoney.Money))
     {
         _player->SendEquipError(EQUIP_ERR_TOO_MUCH_GOLD, nullptr, nullptr);
         return;
